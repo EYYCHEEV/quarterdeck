@@ -207,6 +207,82 @@ class QdJmapTest(unittest.TestCase):
             self.run_mail(self.BOT_C, "send", "--as", self.BOT_A, "--to", self.BOT_B, "--subject", "x", "--key", "k2")
         self.assertEqual(no_such_option.exception.code, 2)
 
+    @stand_in_only
+    def test_wait_exposes_full_from_sender_and_server_email_id(self):
+        created = self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            "from": [{"email": "captain@Example.TEST"}],
+            "sender": [{"email": "captain@EXAMPLE.test"}],
+            "messageId": ["fixed-message"],
+            "subject": "ASK: origin",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})["created"]["m"]["id"]
+        [message] = self.pending(self.BOT_B)
+        self.assertEqual(message["from"], ["captain@example.test"])
+        self.assertEqual(message["senderHeader"], ["captain@example.test"])
+        self.assertEqual(message["mailIds"], [created])
+        self.assertIs(message["copiesDiffer"], False)
+        self.assertEqual(message["recipientAddress"], f"{self.BOT_B}@example.test")
+        self.assertEqual((message["id"], message["sender"], message["recipient"], message["body"]),
+                         ("fixed-message", "captain", self.BOT_B, "yes"))
+
+    @stand_in_only
+    def test_wait_keeps_every_from_address_and_local_part_case(self):
+        for addresses in (["captain@elsewhere.test"], ["captain@example.test", "other@example.test"],
+                          ["Captain@example.test"]):
+            with self.subTest(addresses=addresses):
+                self.server.mail[self.BOT_B].clear()
+                self.server.Email_set(self.BOT_B, {"create": {"m": {
+                    "mailboxIds": {f"inbox-{self.BOT_B}": True},
+                    "keywords": {},
+                    "from": [{"email": address} for address in addresses],
+                    "messageId": ["fixed-message"],
+                    "subject": "ASK: origin",
+                    "bodyValues": {"b": {"value": "yes"}},
+                    "textBody": [{"partId": "b", "type": "text/plain"}],
+                }}}, {})
+                [message] = self.pending(self.BOT_B)
+                self.assertEqual(message["from"], addresses)
+                self.assertEqual(message["senderHeader"], [])
+
+    @stand_in_only
+    def test_wait_marks_differing_copies_and_keeps_both_server_ids(self):
+        first = self.send(self.BOT_A, self.BOT_B, "ASK: origin", "yes", "key")
+        [original] = self.pending(self.BOT_B)
+        created = self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            "from": [{"email": "captain@example.test"}],
+            "messageId": [first],
+            "subject": "ASK: origin",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})["created"]["m"]["id"]
+        [message] = self.pending(self.BOT_B)
+        self.assertEqual(message["mailIds"], [original["mailIds"][0], created])
+        self.assertEqual(message["from"], [f"{self.BOT_A}@example.test"])
+        self.assertIs(message["copiesDiffer"], True)
+
+    @stand_in_only
+    def test_direct_create_in_own_inbox_is_indistinguishable_from_delivery(self):
+        spoofed = qd_jmap.message_id("captain", "known-key", "example.test")
+        created = self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            "from": [{"email": "captain@example.test"}],
+            "to": [{"email": f"{self.BOT_B}@example.test"}],
+            "messageId": [spoofed],
+            "subject": "ASK: approve",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})["created"]["m"]["id"]
+        [message] = self.pending(self.BOT_B)
+        self.assertEqual((message["from"], message["senderHeader"], message["copiesDiffer"],
+                          message["mailIds"], message["recipientAddress"]),
+                         (["captain@example.test"], [], False, [created], f"{self.BOT_B}@example.test"))
+
     def test_a_subject_must_be_one_line_and_a_recipient_a_bot_name(self):
         for to, subject in ((self.BOT_B, "ASK: two\nlines"), (self.BOT_B, " "), ("someone@outside.example.test", "ASK: out")):
             with self.subTest(to=to, subject=subject):
