@@ -267,8 +267,10 @@ def addresses_of(email, field):
         if not isinstance(address, str):
             addresses.append("")
             continue
-        local, separator, domain = address.partition("@")
-        addresses.append(local + separator + domain.lower())
+        local, separator, domain = address.rpartition("@")
+        if separator and domain.isascii():
+            domain = domain.lower()
+        addresses.append(local + separator + domain)
     return addresses
 
 
