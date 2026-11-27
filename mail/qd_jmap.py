@@ -255,6 +255,23 @@ def sender_of(email):
     return (email.get("from") or [{}])[0].get("email", "").partition("@")[0]
 
 
+def addresses_of(email, field):
+    entries = email.get(field)
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        return [""]
+    addresses = []
+    for entry in entries:
+        address = entry.get("email") if isinstance(entry, dict) else None
+        if not isinstance(address, str):
+            addresses.append("")
+            continue
+        local, separator, domain = address.partition("@")
+        addresses.append(local + separator + domain.lower())
+    return addresses
+
+
 def _is_captain_chat_header(email, subject, captain):
     if email.get("subject") != subject:
         return False
@@ -377,7 +394,8 @@ class Mailbox:
                              "a resend with this key would wrongly pass as sent")
 
     def pending(self, after=None):
-        emails = self.inbox(True, ["id", "messageId", "from", "subject", "receivedAt", "textBody", "bodyValues"])
+        emails = self.inbox(True, ["id", "messageId", "from", "sender", "subject", "receivedAt",
+                                   "textBody", "bodyValues"])
         if after is not None:
             ids = [first_id(e) for e in emails]
             if after in ids:
@@ -388,20 +406,34 @@ class Mailbox:
                 if cursor is None:
                     raise Refused(f"{self.bot}'s inbox has no message {after}")
                 emails = [e for e in emails if e["receivedAt"] >= cursor["receivedAt"]]
-        seen, messages = set(), []
+        seen, messages = {}, []
         for email in emails:
             mail_id = first_id(email)
-            if not mail_id or mail_id in seen:
+            if not mail_id:
                 continue
-            seen.add(mail_id)
-            messages.append({
+            from_addresses = addresses_of(email, "from")
+            sender_addresses = addresses_of(email, "sender")
+            if mail_id in seen:
+                message = seen[mail_id]
+                message["mailIds"].append(email["id"])
+                if message["from"] != from_addresses or message["senderHeader"] != sender_addresses:
+                    message["copiesDiffer"] = True
+                continue
+            message = {
                 "id": mail_id,
                 "sender": sender_of(email),
                 "recipient": self.bot,
                 "subject": email.get("subject", ""),
                 "body": body_of(email),
                 "sent": local_time(email["receivedAt"]),
-            })
+                "from": from_addresses,
+                "senderHeader": sender_addresses,
+                "mailIds": [email["id"]],
+                "copiesDiffer": False,
+                "recipientAddress": self.address,
+            }
+            seen[mail_id] = message
+            messages.append(message)
         return messages
 
     def inbox_copies(self, mail_id, properties):
