@@ -247,6 +247,47 @@ class QdJmapTest(unittest.TestCase):
                 self.assertEqual(message["from"], addresses)
                 self.assertEqual(message["senderHeader"], [])
 
+    def pending_with_address(self, field, address):
+        self.server.mail[self.BOT_B].clear()
+        headers = {"from": [{"email": "captain@example.test"}], field: [{"email": address}]}
+        self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            **headers,
+            "messageId": ["fixed-message"],
+            "subject": "ASK: origin",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})
+        [message] = self.pending(self.BOT_B)
+        return message["from" if field == "from" else "senderHeader"]
+
+    @stand_in_only
+    def test_wait_from_splits_at_last_at_and_preserves_non_ascii_domain(self):
+        for address, expected in (
+            ('"Capt@In"@EXAMPLE.test', '"Capt@In"@example.test'),
+            ("captain@\u212a.example.test", "captain@\u212a.example.test"),
+            ("CAPTAIN", "CAPTAIN"),
+        ):
+            with self.subTest(address=address):
+                actual = self.pending_with_address("from", address)
+                self.assertEqual(actual, [expected])
+                if "\u212a" in address:
+                    self.assertNotEqual(actual, ["captain@k.example.test"])
+
+    @stand_in_only
+    def test_wait_sender_splits_at_last_at_and_preserves_non_ascii_domain(self):
+        for address, expected in (
+            ('"Capt@In"@EXAMPLE.test', '"Capt@In"@example.test'),
+            ("captain@\u212a.example.test", "captain@\u212a.example.test"),
+            ("CAPTAIN", "CAPTAIN"),
+        ):
+            with self.subTest(address=address):
+                actual = self.pending_with_address("sender", address)
+                self.assertEqual(actual, [expected])
+                if "\u212a" in address:
+                    self.assertNotEqual(actual, ["captain@k.example.test"])
+
     @stand_in_only
     def test_wait_marks_differing_copies_and_keeps_both_server_ids(self):
         first = self.send(self.BOT_A, self.BOT_B, "ASK: origin", "yes", "key")
