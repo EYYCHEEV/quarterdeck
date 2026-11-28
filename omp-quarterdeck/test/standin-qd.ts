@@ -30,6 +30,10 @@ type Scenario = {
   owedLogPath?: string;
   owedEnvPath?: string;
   owedStoppedPath?: string;
+  unacked?: unknown[];
+  unackedExit?: number;
+  unackedHoldMs?: number;
+  unackedLogPath?: string;
 };
 
 type State = {
@@ -42,6 +46,10 @@ if (configIndex < 0 || !process.argv[configIndex + 1]) process.exit(64);
 
 const loadScenario = () => JSON.parse(readFileSync(process.argv[configIndex + 1], "utf8")) as Scenario;
 const scenario = loadScenario();
+const argumentAfter = (name: string) => {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+};
 
 if (process.argv[configIndex + 2] === "owed") {
   const answer = scenario.owed ?? {};
@@ -59,6 +67,18 @@ if (process.argv[configIndex + 2] === "owed") {
   process.stdout.write(text, () => written.resolve());
   await written.promise;
   process.exit(answer.exitCode ?? 0);
+}
+
+if (scenario.unacked !== undefined && process.argv[configIndex + 2] === "wait" && argumentAfter("--timeout") === "0" && argumentAfter("--after") === undefined) {
+  if (scenario.unackedLogPath) {
+    appendFileSync(scenario.unackedLogPath, `${JSON.stringify({ argv: process.argv.slice(2), at: Date.now() })}\n`, { mode: 0o600 });
+  }
+  process.on("SIGTERM", () => process.exit(0));
+  if (scenario.unackedHoldMs) await Bun.sleep(scenario.unackedHoldMs);
+  const written = Promise.withResolvers<void>();
+  process.stdout.write(scenario.unacked.map((message) => `${JSON.stringify(message)}\n`).join(""), () => written.resolve());
+  await written.promise;
+  process.exit(scenario.unackedExit ?? 0);
 }
 
 let state: State = { calls: 0, invocations: [] };
@@ -104,10 +124,6 @@ const writeOut = (text: string) => {
 };
 const writeChunks = async (text: string) => {
   for (let at = 0; at < text.length; at += 32_768) await writeOut(text.slice(at, at + 32_768));
-};
-const argumentAfter = (name: string) => {
-  const index = process.argv.indexOf(name);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 };
 const serveMailbox = async () => {
   const after = argumentAfter("--after");
