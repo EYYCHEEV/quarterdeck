@@ -1,3 +1,4 @@
+import hashlib
 import itertools
 import json
 from datetime import datetime, timedelta, timezone
@@ -97,7 +98,15 @@ class FakeStalwart:
         if "anchor" in args:
             raise ValueError("the client no longer uses anchors")
         position = args.get("position", 0)
-        return {"ids": ids[position:position + args.get("limit", len(ids))], "position": position}
+        digest = hashlib.sha256("\0".join(ids).encode()).hexdigest()[:16]
+        answer = {
+            "ids": ids[position:position + args.get("limit", len(ids))],
+            "position": position,
+            "queryState": f"{len(ids)}-{digest}",
+        }
+        if args.get("calculateTotal"):
+            answer["total"] = len(ids)
+        return answer
 
     def Email_get(self, bot, args, created):
         found = []

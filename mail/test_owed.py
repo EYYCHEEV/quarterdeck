@@ -68,20 +68,40 @@ class OwedTest(unittest.TestCase):
         return sum(1 + len(args.get("ids", ())) for name, args in self.calls_since(before)
                    if name in ("Email/query", "Email/get"))
 
-    def test_unrelated_mail_does_not_increase_owed_reads(self):
+    def test_unrelated_mail_adds_header_reads_and_no_body_reads(self):
+        def read_counts(expected):
+            box = self.mailbox(OWN)
+            before = len(self.server.requests)
+            self.assertEqual([entry["id"] for entry in box.owed()], [expected])
+            inbox_ids = {i for i, email in self.server.mail[OWN].items()
+                         if email["mailboxIds"].get(box.inbox_id)}
+            header_reads, body_reads = 0, 0
+            for name, args in self.calls_since(before):
+                if name != "Email/get":
+                    continue
+                fetched = [i for i in args.get("ids", ()) if i in inbox_ids]
+                if "bodyValues" in args.get("properties", ()):
+                    body_reads += len(fetched)
+                else:
+                    header_reads += len(fetched)
+            return header_reads, body_reads
+
         first = self.his()
         self.add_unrelated_mail(1024)
-        no_reply = self.owed_read_work(first)
+        no_reply_headers, no_reply_bodies = read_counts(first)
         self.add_unrelated_mail(1024)
-        no_reply_growth = self.owed_read_work(first) - no_reply
+        more_headers, more_bodies = read_counts(first)
+        self.assertGreaterEqual(more_headers - no_reply_headers, 1024)
+        self.assertEqual((no_reply_bodies, more_bodies), (1, 1))
 
         self.reply()
         latest = self.his()
         self.add_unrelated_mail(1024)
-        old_reply = self.owed_read_work(latest)
+        old_reply_headers, old_reply_bodies = read_counts(latest)
         self.add_unrelated_mail(1024)
-        old_reply_growth = self.owed_read_work(latest) - old_reply
-        self.assertLessEqual(max(no_reply_growth, old_reply_growth), 16)
+        later_headers, later_bodies = read_counts(latest)
+        self.assertGreaterEqual(later_headers - old_reply_headers, 1024)
+        self.assertEqual((old_reply_bodies, later_bodies), (1, 1))
 
     def test_an_unindexed_reply_counts_even_with_an_older_indexed_reply(self):
         self.reply("older")
@@ -152,7 +172,7 @@ class OwedTest(unittest.TestCase):
                 self.send(OWN, OTHER, f"STATUS: {number}", "plain")
             self.assertEqual(self.owed_ids(), [])
 
-    def test_it_stops_reading_the_inbox_at_the_newest_reply(self):
+    def test_it_scans_inbox_headers_and_reads_bodies_only_for_unanswered_captain_chats(self):
         with mock.patch.object(qd_jmap, "PAGE", 2):
             for number in range(5):
                 self.his(f"old {number}")
@@ -161,11 +181,19 @@ class OwedTest(unittest.TestCase):
             box = self.mailbox(OWN)
             before = len(self.server.requests)
             self.assertEqual([entry["id"] for entry in box.owed()], [newest])
-            inbox_queries = [
-                args for name, args in self.calls_since(before)
-                if name == "Email/query" and args["filter"] == {"inMailbox": box.inbox_id}
-            ]
-            self.assertEqual(len(inbox_queries), 1)
+            inbox_ids = {i for i, email in self.server.mail[OWN].items()
+                         if email["mailboxIds"].get(box.inbox_id)}
+            newest_id = next(i for i, email in self.server.mail[OWN].items()
+                             if email["messageId"] == [newest])
+            calls = self.calls_since(before)
+            header_ids = {i for name, args in calls if name == "Email/get"
+                          and "bodyValues" not in args.get("properties", ())
+                          for i in args.get("ids", ()) if i in inbox_ids}
+            body_ids = [i for name, args in calls if name == "Email/get"
+                        and "bodyValues" in args.get("properties", ())
+                        for i in args.get("ids", ()) if i in inbox_ids]
+            self.assertEqual(header_ids, inbox_ids)
+            self.assertEqual(body_ids, [newest_id])
 
     def test_it_reads_every_inbox_page_when_the_bot_never_replied(self):
         with mock.patch.object(qd_jmap, "PAGE", 2):

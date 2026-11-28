@@ -544,6 +544,113 @@ class CaptainChatTest(unittest.TestCase):
         self.assertIsNotNone(self.mailbox.newest_reply())
         self.assertEqual(self.owed_ids(), [])
 
+    def wrap_inbox_query(self, transform):
+        original = self.server.Email_query
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if args.get("filter") == {"inMailbox": self.mailbox.inbox_id}:
+                return transform(args, answer)
+            return answer
+
+        patch = mock.patch.object(self.server, "Email_query", side_effect=wrapped)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_unindexed_conflicting_copy_past_default_page_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN])
+        self.server.index_lag = True
+        self.chat([self.OTHER])
+        for number in range(qd_jmap.PAGE):
+            self.chat([self.OTHER], message_id=f"filler-{number}")
+        self.assert_chat_obligation(False)
+
+    def test_unindexed_conflicting_copy_past_small_page_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN])
+        self.server.index_lag = True
+        self.chat([self.OTHER])
+        with mock.patch.object(qd_jmap, "PAGE", 3):
+            for number in range(3):
+                self.chat([self.OTHER], message_id=f"filler-{number}")
+            self.assert_chat_obligation(False)
+
+    def test_unindexed_captain_chat_older_than_recent_page_is_owed_and_acked(self):
+        self.server.index_lag = True
+        self.chat([self.CAPTAIN])
+        self.chat([self.CAPTAIN])
+        with mock.patch.object(qd_jmap, "PAGE", 3):
+            for number in range(3):
+                self.chat([self.OTHER], message_id=f"filler-{number}")
+            self.assert_chat_obligation(True)
+
+    def test_failed_inbox_page_part_way_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        self.chat([self.OTHER], message_id="filler-1")
+
+        def transport(method, url, headers, body=None):
+            if method == "POST" and body:
+                request = json.loads(body)
+                for name, args, call_id in request["methodCalls"]:
+                    if (name == "Email/query"
+                            and args.get("filter") == {"inMailbox": self.mailbox.inbox_id}
+                            and args.get("position", 0) > 0):
+                        return 200, json.dumps({"methodResponses": [
+                            ["error", {"type": "serverFail"}, call_id],
+                        ]}).encode()
+            return self.server(method, url, headers, body)
+
+        self.mailbox.jmap.transport = transport
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.assert_chat_obligation(False)
+
+    def test_reported_total_not_reached_by_pages_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        self.wrap_inbox_query(lambda args, answer: {**answer, "total": 5})
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.assert_chat_obligation(False)
+
+    def test_query_without_total_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.wrap_inbox_query(lambda args, answer: {k: v for k, v in answer.items() if k != "total"})
+        self.assert_chat_obligation(False)
+
+    def test_query_without_query_state_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.wrap_inbox_query(lambda args, answer: {k: v for k, v in answer.items() if k != "queryState"})
+        self.assert_chat_obligation(False)
+
+    def test_query_state_change_part_way_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        self.chat([self.OTHER], message_id="filler-1")
+        self.wrap_inbox_query(lambda args, answer: {
+            **answer,
+            "queryState": "state-1" if args.get("position", 0) == 0 else "state-2",
+        })
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.assert_chat_obligation(False)
+
+    def test_missing_email_get_entry_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        filler_id = next(i for i, email in self.server.mail[self.BOT].items()
+                         if email["messageId"] == ["filler-0"])
+        original = self.server.Email_get
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if filler_id in args["ids"]:
+                return {
+                    "list": [email for email in answer["list"] if email["id"] != filler_id],
+                    "notFound": [filler_id],
+                }
+            return answer
+
+        with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
+            self.assert_chat_obligation(False)
+
 
 class OriginAndCredentialTest(unittest.TestCase):
     SESSION = "https://mail.example.test/jmap/session"
