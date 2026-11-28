@@ -255,6 +255,13 @@ def sender_of(email):
     return (email.get("from") or [{}])[0].get("email", "").partition("@")[0]
 
 
+def _canonical_address(address):
+    local, separator, domain = address.rpartition("@")
+    if separator and domain.isascii():
+        return local + separator + domain.lower()
+    return address
+
+
 def addresses_of(email, field):
     entries = email.get(field)
     if entries is None:
@@ -267,18 +274,22 @@ def addresses_of(email, field):
         if not isinstance(address, str):
             addresses.append("")
             continue
-        local, separator, domain = address.rpartition("@")
-        if separator and domain.isascii():
-            domain = domain.lower()
-        addresses.append(local + separator + domain)
+        addresses.append(_canonical_address(address))
     return addresses
 
 
-def _is_captain_chat_header(email, subject, captain):
+def _chat_origin(email):
+    return addresses_of(email, "from"), addresses_of(email, "sender")
+
+
+def _captain_chat_origin(email, subject, captain):
     if email.get("subject") != subject:
-        return False
-    sender = (email.get("from") or [{}])[0].get("email") or ""
-    return sender.lower() == captain
+        return None
+    origin = _chat_origin(email)
+    from_addresses, sender = origin
+    if from_addresses == [captain] and (not sender or sender == from_addresses):
+        return origin
+    return None
 
 
 def is_chat(bot, subject, body):
@@ -307,8 +318,10 @@ class Mailbox:
         if len(identities.get("list", [])) != 1:
             raise MailFailed("this key must have exactly one sending identity")
         self.identity = identities["list"][0]["id"]
-        self.address = identities["list"][0]["email"].lower()
+        identity_address = identities["list"][0]["email"]
+        self.address = identity_address.lower()
         self.bot, _, self.domain = self.address.partition("@")
+        self._captain_address = _canonical_address(f"{CAPTAIN}@{identity_address.rpartition('@')[2]}")
         roles = {box.get("role"): box["id"] for box in mailboxes.get("list", [])}
         try:
             self.inbox_id, self.drafts, self.sent = roles["inbox"], roles["drafts"], roles["sent"]
@@ -450,17 +463,26 @@ class Mailbox:
         return [e for e in self.inbox(False, properties) if first_id(e) == mail_id]
 
     def ack(self, mail_id):
-        properties = ["id", "messageId", "keywords", "from", "subject"]
+        properties = ["id", "messageId", "keywords", "from", "sender", "subject"]
         copies = self.inbox_copies(mail_id, properties)
         if not copies:
             raise Refused(f"{self.bot}'s inbox has no message {mail_id}")
+        subject, captain = f"CHAT: {self.bot}", self._captain_address
+        remaining = iter(copies)
+        origin = _captain_chat_origin(next(remaining), subject, captain)
+        chat = origin is not None and all(_captain_chat_origin(email, subject, captain) == origin
+                                          for email in remaining)
+        if chat:
+            recent_ids = self._newest_ids({"inMailbox": self.inbox_id}, 0)
+            recent = self._email_page(recent_ids, properties) if recent_ids else ()
+            chat = all(first_id(email) != mail_id or _captain_chat_origin(email, subject, captain) == origin
+                       for email in recent)
         todo = [e["id"] for e in copies if not (e.get("keywords") or {}).get(HANDLED)]
         if todo:
             [done] = self.jmap.call(("Email/set", {"update": {c: {f"keywords/{HANDLED}": True} for c in todo}}))
             if set(done.get("updated") or {}) != set(todo):
                 raise MailFailed("Stalwart did not mark every copy handled")
-        subject, captain = f"CHAT: {self.bot}", f"{CAPTAIN}@{self.domain}"
-        return any(_is_captain_chat_header(email, subject, captain) for email in copies)
+        return chat
 
     def _newest_ids(self, flt, position):
         [found] = self.jmap.call(("Email/query", {"filter": flt, "position": position, "limit": PAGE,
@@ -502,11 +524,11 @@ class Mailbox:
 
     def newest_reply(self):
         subject = f"CHAT: {self.bot}"
-        captain = f"{CAPTAIN}@{self.domain}"
+        captain = self._captain_address
         for page in self._chat_pages(self.sent, ["id", "to", "subject", "receivedAt"],
                                      {"to": captain}, {"subject": subject}):
             to_him = [e for e in page if e.get("subject") == subject and
-                      any((a.get("email") or "").lower() == captain for a in e.get("to") or ())]
+                      captain in addresses_of(e, "to")]
             for start in range(0, len(to_him), CHAT_CHUNK):
                 chunk = to_him[start:start + CHAT_CHUNK]
                 bodies = self.chat_bodies(chunk)
@@ -516,18 +538,21 @@ class Mailbox:
         return None
 
     def owed(self):
-        subject, captain = f"CHAT: {self.bot}", f"{CAPTAIN}@{self.domain}"
+        subject, captain = f"CHAT: {self.bot}", self._captain_address
         replied = self.newest_reply()
-        asked, answered = {}, set()
-        for page in self._chat_pages(self.inbox_id, ["id", "messageId", "from", "subject", "receivedAt"],
+        asked, answered, recent = {}, set(), ()
+        copy_headers = ["id", "messageId", "from", "sender"]
+        for page in self._chat_pages(self.inbox_id, [*copy_headers, "subject", "receivedAt"],
                                      {"from": captain}, {"subject": subject}):
+            if not recent:
+                recent = page
             reached, from_him = False, []
             for email in page:
                 mail_id = first_id(email)
                 if replied is not None and parse_time(email["receivedAt"]) <= replied:
                     reached = True
                     answered.add(mail_id)
-                elif mail_id and _is_captain_chat_header(email, subject, captain):
+                elif mail_id and _captain_chat_origin(email, subject, captain) is not None:
                     from_him.append(email)
             bodies = self.chat_bodies(from_him)
             for email in from_him:
@@ -537,7 +562,18 @@ class Mailbox:
                     asked[mail_id] = email
             if reached:
                 break
-        still = [email for mail_id, email in asked.items() if mail_id not in answered]
+        for copy in recent:
+            mail_id = first_id(copy)
+            original = asked.get(mail_id)
+            if original is not None and _chat_origin(copy) != _chat_origin(original):
+                del asked[mail_id]
+        still = []
+        for mail_id, email in asked.items():
+            if mail_id in answered:
+                continue
+            origin = _chat_origin(email)
+            if all(_chat_origin(copy) == origin for copy in self.inbox_copies(mail_id, copy_headers)):
+                still.append(email)
         return [{"id": first_id(email), "sent": local_time(email["receivedAt"])}
                 for email in sorted(reversed(still), key=lambda email: parse_time(email["receivedAt"]))]
 

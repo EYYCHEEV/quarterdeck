@@ -7,6 +7,7 @@ From later releases this file also lists changes to the web app and the server. 
 
 - Bot tools: `qd wait` and `qd_wait` retain every full From and Sender address, server Email copy ids, copy differences and the recipient address without changing existing fields.
 - Bot tools: the two HQ mail checks count only matching full sender headers from the bot's domain and still show unverified captain-labelled mail without treating it as approval.
+- Bot tools: owed chat and chat acknowledgments require one exact Captain From address, an absent or matching Sender, and matching address headers across copies. Only replies to the exact Captain address clear owed chats.
 - Server: first start has a read-only management readback mode that reports each door setting and bot permission result without writing server settings.
 
 ## 0.2.3
