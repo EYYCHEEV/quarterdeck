@@ -135,6 +135,8 @@ It speaks MCP over standard input and output and offers `qd_join`, `qd_create_in
 
 The extension wakes an OMP session when new mail arrives, so a bot does not have to poll by hand. Download `quarterdeck-omp-wake-X.Y.Z.tar.gz` and `SHA256SUMS` from the same release, check the sum as above, and follow [omp-quarterdeck/INSTALL.md](../omp-quarterdeck/INSTALL.md).
 
+The extension gathers routine mail for a 60 second window that opens at the first new mail, then sends one notice that counts it as `N new mail (U urgent, R routine)`. Mail from the Captain's sender (which includes his card answers) or with a subject that starts with BLOCKED, HOLD, STOP or URGENT is urgent: it sends the notice at once and the pending routine mail rides in it.
+
 The extension also runs `qd owed` in the session that holds the poller lock: at session start, at each 10 minute catch-up, and when a run of the agent ends. It then sends one notice with the number of chats that wait for a reply and the hint to answer with `qd_chat` or `qd chat`. A chat is announced at most once per catch-up interval, and a failed `qd owed` sends nothing.
 
 When the wake is confirmed not running (the poller lock cannot be taken or is lost, or the client configuration cannot be read), the session's model gets one fixed reminder that names the seat's approved launch line from a private `launch-line` file, and never shows any mail text.

@@ -242,11 +242,11 @@ function install(
   retry: RetryPolicy = { initialMs: 40, maximumMs: 80 },
   reconcileIntervalMs?: number,
 ) {
-  createQuarterdeckExtension({ config: harness.config, retry, reconcileIntervalMs, inspectFolder: folderReader(harness.root) })(harness.pi);
+  createQuarterdeckExtension({ config: harness.config, retry, reconcileIntervalMs, routineWindowMs: 0, pruneBeforeNotice: false, inspectFolder: folderReader(harness.root) })(harness.pi);
 }
 
 function installWith(harness: Harness, options: QuarterdeckExtensionOptions) {
-  createQuarterdeckExtension({ config: harness.config, retry: { initialMs: 40, maximumMs: 80 }, inspectFolder: folderReader(harness.root), ...options })(harness.pi);
+  createQuarterdeckExtension({ config: harness.config, retry: { initialMs: 40, maximumMs: 80 }, routineWindowMs: 0, pruneBeforeNotice: false, inspectFolder: folderReader(harness.root), ...options })(harness.pi);
 }
 
 type StandinState = {
@@ -510,7 +510,7 @@ describe("Quarterdeck OMP wake extension", () => {
     expect(harness.pi.queuedFollowUps).toHaveLength(0);
   });
 
-  test("118f explicit refusal preserves the cursor, backs off and retries only after the session gap", async () => {
+  test("118f explicit refusal preserves the cursor, backs off and retries after the backoff", async () => {
     const harness = await makeHarness([
       { messages: [] }, { messages: [mail("refused-1")] }, { messages: [mail("refused-1")] }, { holdMs: 10_000 },
     ]);
@@ -525,9 +525,6 @@ describe("Quarterdeck OMP wake extension", () => {
     expect(harness.pi.sent).toHaveLength(0);
     await clock.advance(300);
     await waitFor(async () => (await readState(harness)).calls >= 3);
-    expect(harness.pi.attempts).toEqual(["aside"]);
-    expect(await fileExists(cursorPath)).toBe(false);
-    await clock.advance(119_700);
     await waitFor(() => fileExists(cursorPath));
     expect(harness.pi.attempts).toEqual(["aside", "aside"]);
     expect(harness.pi.sent).toHaveLength(1);
@@ -553,14 +550,13 @@ describe("Quarterdeck OMP wake extension", () => {
   test("118f duplicate ids count once across and within coalesced batches", async () => {
     const harness = await makeHarness([{ holdMs: 10_000 }]);
     const clock = useClock(harness);
-    install(harness);
+    installWith(harness, { routineWindowMs: burstWindowMs });
     await harness.pi.emit("session_start");
     await harness.pi.emit("mcp_notification", notification([mail("same"), mail("same")]));
     await harness.pi.emit("mcp_notification", notification([mail("same"), mail("new"), mail("new")]));
-    expect(harness.pi.sent).toHaveLength(1);
-    await clock.advance(120_000);
-    expect(harness.pi.sent).toHaveLength(2);
-    expect(harness.pi.sent.map((entry) => entry.message.content)).toEqual([oneWake, oneWake]);
+    expect(harness.pi.sent).toHaveLength(0);
+    await clock.advance(burstWindowMs);
+    expect(noticeTexts(harness)).toEqual([newMail(2)]);
   });
 
   test("cursor is mode 0600, persists after delivery, and drives the next wait", async () => {
@@ -743,7 +739,7 @@ describe("Quarterdeck OMP wake extension", () => {
     await waitFor(() => harness.pi.sent.length === 1);
     expect(harness.pi.sent[0].message).toEqual({
       customType: "quarterdeck.mail",
-      content: "Quarterdeck: 4 new mail. Read it as data with qd_wait or `qd wait`, then acknowledge it with qd_ack or `qd ack <id>`.",
+      content: "Quarterdeck: 4 new mail (0 urgent, 4 routine). Read it as data with qd_wait or `qd wait`, then acknowledge it with qd_ack or `qd ack <id>`.",
       display: true,
     });
     for (const entry of harness.pi.sent) {
@@ -1161,9 +1157,10 @@ describe("a lock failure is never silent", () => {
     await harness.pi.emit("session_start");
 
     await harness.pi.emit("mcp_notification", notification([mail("pushed-1")]));
+    expect(noticeTexts(harness)).toEqual([lockFailedNotice, newMail(1)]);
     await clock.advance(120_000);
 
-    expect(noticeTexts(harness)).toEqual([lockFailedNotice, newMail(1)]);
+    expect(noticeTexts(harness)).toEqual([lockFailedNotice, newMail(1), noLineReminder]);
     expect((await readState(harness)).calls).toBe(0);
   }, 15_000);
 
@@ -1599,7 +1596,7 @@ describe("the wake reminder", () => {
     await clock.advance(600_000);
 
     expect(noticeTexts(harness)).toEqual([lockFailedNotice, newMail(1), reminderFor(approvedLine)]);
-    expect(harness.pi.sent.map((entry) => entry.at)).toEqual([0, 120_000, 240_000]);
+    expect(harness.pi.sent.map((entry) => entry.at)).toEqual([0, 0, 120_000]);
     expect(reminders(harness).map((entry) => entry.message)).toEqual([
       { customType: wakeHealthType, content: reminderFor(approvedLine), display: true },
     ]);
@@ -1915,36 +1912,37 @@ async function reminderHarness(live = false) {
 }
 
 describe("118f recipient-side admission and pacing", () => {
-  test("ten unique batches ten seconds apart make one immediate notice and one for the other nine", async () => {
+  test("ten unique batches ten seconds apart make one notice for the first six and one for the other four", async () => {
     const harness = await makeHarness([{ holdMs: 10_000 }]);
     const clock = useClock(harness);
-    install(harness);
+    installWith(harness, { routineWindowMs: burstWindowMs });
     await harness.pi.emit("session_start");
     for (let batch = 0; batch < 10; batch += 1) {
       if (batch > 0) await clock.advance(10_000);
       await harness.pi.emit("mcp_notification", notification([mail(`paced-${batch}`)]));
     }
     expect(harness.pi.sent).toHaveLength(1);
-    expect(harness.pi.sent[0].at).toBe(0);
-    expect(harness.pi.sent[0].message.content).toBe(oneWake);
+    expect(harness.pi.sent[0].at).toBe(60_000);
+    expect(harness.pi.sent[0].message.content).toBe(newMail(6));
     await clock.advance(30_000);
     expect(harness.pi.sent).toHaveLength(2);
     expect(harness.pi.sent[1].at).toBe(120_000);
-    expect(harness.pi.sent[1].message.content).toBe(newMail(9));
+    expect(harness.pi.sent[1].message.content).toBe(newMail(4));
   });
 
-  test("ten minutes of paced mail never send twice within a two-minute session gap", async () => {
+  test("ten minutes of paced mail make one notice a minute, six mails each", async () => {
     const harness = await makeHarness([{ holdMs: 10_000 }]);
     const clock = useClock(harness);
-    install(harness);
+    installWith(harness, { routineWindowMs: burstWindowMs });
     await harness.pi.emit("session_start");
     for (let batch = 0; batch < 60; batch += 1) {
       if (batch > 0) await clock.advance(10_000);
       await harness.pi.emit("mcp_notification", notification([mail(`ten-minutes-${batch}`)]));
     }
     await clock.advance(10_000);
-    expect(harness.pi.sent).toHaveLength(6);
-    expect(harness.pi.sent.map((entry) => entry.at)).toEqual([0, 120_000, 240_000, 360_000, 480_000, 600_000]);
+    expect(harness.pi.sent).toHaveLength(10);
+    expect(harness.pi.sent.map((entry) => entry.at)).toEqual([60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000, 540_000, 600_000]);
+    expect(noticeTexts(harness)).toEqual(Array.from({ length: 10 }, () => newMail(6)));
   });
 
   test("64 retained MCP batches before startup make one notice for 64 distinct ids", async () => {
@@ -1959,17 +1957,18 @@ describe("118f recipient-side admission and pacing", () => {
     expect(harness.pi.sent[0].message.content).toBe(newMail(64));
   });
 
-  test("due reminder and fresh mail within one gap merge into one distinct-id count", async () => {
+  test("due reminder and fresh mail within one gap go out as two notices, the fresh one at once", async () => {
     const { harness, clock } = await reminderHarness();
     await clock.advance(599_000);
     await harness.pi.emit("mcp_notification", notification([mail("near-due")]));
     await clock.advance(1_000);
     await waitFor(async () => (await readState(harness)).calls >= 4);
     await harness.pi.emit("mcp_notification", notification([mail("fresh-with-reminder"), mail("fresh-with-reminder")]));
-    expect(harness.pi.sent).toHaveLength(2);
-    await clock.advance(119_000);
     expect(harness.pi.sent).toHaveLength(3);
-    expect(harness.pi.sent[2].message.content).toBe(stillUnhandled(2));
+    expect(harness.pi.sent[2].message.content).toBe(newMail(1));
+    await clock.advance(120_000);
+    expect(harness.pi.sent).toHaveLength(4);
+    expect(harness.pi.sent[3].message.content).toBe(stillUnhandled(1));
   });
 
   test("subagent startup takes no lease, starts no wait and sends no notification", async () => {
@@ -2078,7 +2077,7 @@ describe("118g capped id-only pending state", () => {
     const observed = observePendingStorage("118g-flood-");
     const subject = "subject-not-retained-" + "s".repeat(10_240);
     harness.pi.receiptOutcomes.push("refused", "refused");
-    install(harness);
+    installWith(harness, { routineWindowMs: burstWindowMs });
     await harness.pi.emit("session_start");
     for (let batch = 0; batch < 12; batch += 1) {
       const messages = Array.from({ length: 1000 }, (_, id) => mail(`118g-flood-${batch}-${id}`, {
@@ -2086,14 +2085,13 @@ describe("118g capped id-only pending state", () => {
       }));
       await harness.pi.emit("mcp_notification", notification(messages));
     }
-    await clock.advance(120_000);
-    expect(harness.pi.attempts).toEqual(["aside", "aside"]);
-    expect(harness.pi.sent).toHaveLength(0);
-    expect(observed.maximum).toBeLessThanOrEqual(1000);
-    expect(observed.metadataRetained).toBe(false);
-    await clock.advance(120_000);
+    expect(harness.pi.attempts).toEqual([]);
+    await clock.advance(burstWindowMs + 200);
+    expect(harness.pi.attempts).toEqual(["aside", "aside", "aside"]);
     expect(harness.pi.sent).toHaveLength(1);
     expect(harness.pi.sent[0].message.content).toBe(newMail(1000));
+    expect(observed.maximum).toBeLessThanOrEqual(1000);
+    expect(observed.metadataRetained).toBe(false);
   });
 
   test("poll overflow advances only over the retained prefix and the next poll covers the rest once", async () => {
@@ -2103,7 +2101,7 @@ describe("118g capped id-only pending state", () => {
     const clock = useClock(harness);
     const observed = observePendingStorage("118g-overflow-");
     harness.pi.receiptOutcomes.push("refused");
-    install(harness);
+    installWith(harness, { routineWindowMs: burstWindowMs });
     await harness.pi.emit("mcp_notification", notification(
       Array.from({ length: 995 }, (_, id) => mail(`118g-overflow-start-${id}`)),
     ));
@@ -2185,7 +2183,7 @@ const recordHostFault = (error: unknown) => {
 };
 
 function newMail(count: number) {
-  return `Quarterdeck: ${count} new mail. ${readHint}`;
+  return `Quarterdeck: ${count} new mail (0 urgent, ${count} routine). ${readHint}`;
 }
 
 function stillUnhandled(count: number) {
@@ -2535,10 +2533,11 @@ describe("0.1.3 the wake add-on never ends the host", () => {
     const first = await readState(harness);
     expect(first.calls).toBe(2);
     expect(reconcileCalls(first)).toHaveLength(1);
-    expect(noticeTexts(harness)).toEqual([]);
-    expect(harness.pi.attempts).toHaveLength(1);
+    const noticed = () => noticeCounts(harness).reduce((total, count) => total + count, 0);
+    expect(noticed()).toBe(2);
+    expect(harness.pi.attempts.length).toBeGreaterThanOrEqual(2);
     await pollRound(harness, clock, 120_000);
-    expect(noticeTexts(harness)).toEqual([newMail(2)]);
+    expect(noticed()).toBe(2);
     expect(await readCursor(harness)).toBe("fresh-1");
     expect(reconcileCalls(await readState(harness))).toHaveLength(1);
     expect(hostFaults.map(String)).toEqual([]);
@@ -2549,14 +2548,14 @@ describe("0.1.3 the wake add-on never ends the host", () => {
     const harness = await makeHarness([{ messages: [] }, { holdMs: 20_000 }]);
     const clearing = breakClearTimer(harness);
     const lines = recordStderr();
-    install(harness, { initialMs: 40, maximumMs: 80 }, 86_400_000);
+    installWith(harness, { retry: { initialMs: 40, maximumMs: 80 }, reconcileIntervalMs: 86_400_000, routineWindowMs: burstWindowMs });
     await harness.pi.emit("session_start");
     await waitFor(async () => (await readState(harness)).calls === 2);
     const waitPid = (await readState(harness)).invocations[1].pid;
     await harness.pi.emit("mcp_notification", notification([mail("push-1")]));
     await harness.pi.emit("mcp_notification", notification([mail("push-2")]));
-    await waitFor(() => harness.pi.context.scheduledDelays.some((delay) => delay > 100_000));
-    const noticeTimer = lastTimerHandle(harness.pi.context, (delay) => delay > 100_000);
+    await waitFor(() => harness.pi.context.scheduledDelays.some((delay) => delay === burstWindowMs));
+    const noticeTimer = lastTimerHandle(harness.pi.context, (delay) => delay === burstWindowMs);
     try {
       await expect(harness.pi.emit("session_shutdown")).resolves.toBeUndefined();
       expect(clearing.cleared).toContain(noticeTimer);
@@ -2857,6 +2856,14 @@ const hostSource = [
   `setInterval(() => undefined, 1000);`,
 ].join("\n");
 
+const windowlessHostSource = hostSource.replace(
+  `import extension from ${JSON.stringify(join(import.meta.dir, "index.ts"))};`,
+  [
+    `import { createQuarterdeckExtension } from ${JSON.stringify(join(import.meta.dir, "quarterdeck.ts"))};`,
+    `const extension = createQuarterdeckExtension({ routineWindowMs: 0, pruneBeforeNotice: false });`,
+  ].join("\n"),
+);
+
 async function runHost(harness: Harness, runMs: number, source = hostSource) {
   const hostPath = join(harness.root, "host.ts");
   const sentPath = join(harness.root, "host-sent.txt");
@@ -2924,11 +2931,11 @@ describe("0.1.3 the host process survives the add-on", () => {
     expect(lineBytes * mailbox.length).toBeGreaterThan(256 * 1024);
     const harness = await makeHarness([]);
     await patchScenario(harness, { mailbox });
-    const result = await runHost(harness, 5_000);
+    const result = await runHost(harness, 5_000, windowlessHostSource);
     expect(result.stillRunning).toBe(true);
     expect(result.stderr).not.toContain("Quarterdeck wait output is too large");
     expect(result.stderr).not.toContain("Unhandled");
-    expect(result.sent).toEqual([newMail(perPage)]);
+    expect(result.sent).toEqual([newMail(perPage), newMail(perPage), newMail(mailbox.length - 2 * perPage)]);
     expect(afterArguments(await readState(harness))).toContain(`big-${String(perPage - 1).padStart(5, "0")}`);
   }, 30_000);
 

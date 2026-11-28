@@ -18,6 +18,11 @@ const SEEN_MESSAGE_IDS = 2_048;
 const RECONCILE_INTERVAL_MS = 10 * 60 * 1_000;
 const NOTICE_INTERVAL_MS = 120_000;
 const MAX_PENDING_IDS = 1000;
+const ROUTINE_WINDOW_MS = 60_000;
+const UNACKED_READ_TIMEOUT_MS = 30_000;
+const CAPTAIN_SENDER = "captain";
+const URGENT_SUBJECT_WORD = /^\s*(?:BLOCKED|HOLD|STOP|URGENT)/i;
+const LETTER = /^\p{L}/u;
 const UNREADABLE_NOTICE_INTERVAL_MS = 10 * 60 * 1_000;
 const STALLED_AFTER_MS = 30 * 60 * 1_000;
 const STALLED_NOTICE_INTERVAL_MS = 60 * 60 * 1_000;
@@ -83,6 +88,9 @@ export interface QuarterdeckExtensionOptions {
   reconcileIntervalMs?: number;
   owedTimeoutMs?: number;
   inspectFolder?: FolderInspector;
+  routineWindowMs?: number;
+  unackedReadTimeoutMs?: number;
+  pruneBeforeNotice?: boolean;
 }
 
 type MailMessage = {
@@ -90,6 +98,8 @@ type MailMessage = {
   sender: string;
   subject: string;
 };
+
+type MailClass = "urgent" | "routine";
 
 type WaitPage = {
   messages: MailMessage[];
@@ -132,12 +142,15 @@ export function createQuarterdeckExtension(options: QuarterdeckExtensionOptions 
     const retry = normalizeRetry(options.retry ?? DEFAULT_RETRY);
     const reconcileIntervalMs = normalizeReconcileInterval(options.reconcileIntervalMs ?? RECONCILE_INTERVAL_MS);
     const owedTimeoutMs = normalizeOwedTimeout(options.owedTimeoutMs ?? OWED_TIMEOUT_MS);
+    const routineWindowMs = normalizeRoutineWindow(options.routineWindowMs ?? ROUTINE_WINDOW_MS);
+    const unackedReadTimeoutMs = normalizeUnackedReadTimeout(options.unackedReadTimeoutMs ?? UNACKED_READ_TIMEOUT_MS);
+    const pruneBeforeNotice = options.pruneBeforeNotice ?? true;
     const pythonExecutable = options.pythonExecutable ?? process.env.QUARTERDECK_PYTHON ?? "python3";
     const lockHolderPath = options.lockHolderPath ?? join(import.meta.dir, "lock-holder.py");
     const inspectFolder = options.inspectFolder ?? lstat;
     let session: WakeSession | undefined;
     let subagent = false;
-    const pendingNotifications = new Set<string>();
+    const pendingNotifications = new Map<string, MailClass>();
     let containedReported = false;
     let noSettings = false;
     let noSettingsReminded = false;
@@ -180,8 +193,8 @@ export function createQuarterdeckExtension(options: QuarterdeckExtensionOptions 
       const messages = parseNotificationMessages(notification.params);
       if (messages.length === 0) return;
       if (!session) {
-        for (const id of messages) {
-          if (!retainPendingId(pendingNotifications, id)) break;
+        for (const message of messages) {
+          if (!retainFreshMail(pendingNotifications, message)) break;
         }
         return;
       }
@@ -217,7 +230,7 @@ export function createQuarterdeckExtension(options: QuarterdeckExtensionOptions 
       const lease = acquired.kind === "lease" ? acquired.lease : undefined;
       const lockFailed = acquired.kind === "failed";
       const launchLinePath = config.launchLinePath ?? join(botDirectory, LAUNCH_LINE_FILE);
-      const current = new WakeSession({ config, context, cursorStore, lease, lockFailed, launchLinePath, inspectFolder, pi, reconcileIntervalMs, owedTimeoutMs, retry, pendingIds: pendingNotifications });
+      const current = new WakeSession({ config, context, cursorStore, lease, lockFailed, launchLinePath, inspectFolder, pi, reconcileIntervalMs, owedTimeoutMs, retry, routineWindowMs, unackedReadTimeoutMs, pruneBeforeNotice, pendingIds: pendingNotifications });
       session = current;
       try {
         await current.start();
@@ -262,7 +275,7 @@ class WakeSession {
   private deliveryTail: Promise<void> = Promise.resolve();
   private readonly seenOrder: string[] = [];
   private readonly wakeRecords = new Map<string, WakeRecord>();
-  private readonly pendingFresh: Set<string>;
+  private readonly pendingFresh: Map<string, MailClass>;
   private readonly pendingReminders = new Set<string>();
   private readonly pendingOwed = new Set<string>();
   private readonly owedNoticedAt = new Map<string, number>();
@@ -270,6 +283,9 @@ class WakeSession {
   private pendingCursor: string | undefined;
   private lastNoticeAt = Number.NEGATIVE_INFINITY;
   private noticeTimer: unknown;
+  private windowTimer: unknown;
+  private windowElapsed = false;
+  private refusalBackoffMs: number;
   private nextReconcileAt = 0;
   private reconcileBackoffMs: number;
   private lastWaitSuccessAt = 0;
@@ -285,6 +301,7 @@ class WakeSession {
   private timer: unknown;
   private readonly waiter: QdCliWaiter | undefined;
   private readonly owedReader: QdCliOwed | undefined;
+  private readonly pruneReader: QdCliWaiter | undefined;
 
   constructor(private readonly state: {
     config: QuarterdeckConfig;
@@ -298,13 +315,18 @@ class WakeSession {
     retry: RetryPolicy;
     reconcileIntervalMs: number;
     owedTimeoutMs: number;
-    pendingIds: Set<string>;
+    routineWindowMs: number;
+    unackedReadTimeoutMs: number;
+    pruneBeforeNotice: boolean;
+    pendingIds: Map<string, MailClass>;
   }) {
     this.backoffMs = state.retry.initialMs;
     this.reconcileBackoffMs = state.retry.initialMs;
+    this.refusalBackoffMs = state.retry.initialMs;
     this.pendingFresh = state.pendingIds;
     this.waiter = state.lease ? new QdCliWaiter(state.config) : undefined;
     this.owedReader = state.lease ? new QdCliOwed(state.config, state.context, state.owedTimeoutMs) : undefined;
+    this.pruneReader = state.lease && state.pruneBeforeNotice ? new QdCliWaiter(state.config) : undefined;
     this.lockFailedPending = state.lockFailed;
     state.lease?.onLoss(() => this.stopPolling());
   }
@@ -315,8 +337,8 @@ class WakeSession {
     if (this.waiter) this.schedule(0);
   }
 
-  deliver(ids: string[], advanceCursor = false) {
-    this.addToNotice(ids, advanceCursor);
+  deliver(messages: MailMessage[], advanceCursor = false) {
+    this.addToNotice(messages, advanceCursor);
     return this.queueDelivery(() => this.flushNotice());
   }
 
@@ -350,8 +372,13 @@ class WakeSession {
     } catch {
     }
     this.noticeTimer = undefined;
+    this.closeWindow();
     try {
       await this.waiter?.stop();
+    } catch {
+    }
+    try {
+      await this.pruneReader?.stop();
     } catch {
     }
     try {
@@ -384,7 +411,7 @@ class WakeSession {
       });
       if (this.stopped || this.pollerLost) return;
       this.noteSuccess();
-      await this.deliver(page.messages.map((message) => message.id), true);
+      await this.deliver(page.messages, true);
       this.backoffMs = this.state.retry.initialMs;
       this.schedule(this.state.retry.successMs ?? 250);
     } catch {
@@ -403,6 +430,7 @@ class WakeSession {
     }
     this.timer = undefined;
     void this.waiter?.stop().catch(() => undefined);
+    void this.pruneReader?.stop().catch(() => undefined);
     void this.owedReader?.stop().catch(() => undefined);
     void this.remindIfAbsent().catch(() => undefined);
   }
@@ -443,7 +471,7 @@ class WakeSession {
     this.reconcileBackoffMs = this.state.retry.initialMs;
     this.nextReconcileAt = Date.now() + this.state.reconcileIntervalMs;
     await this.queueDelivery(async () => {
-      this.addToNotice(page.messages.map((message) => message.id), false);
+      this.addToNotice(page.messages, false);
       this.remindNow(page.messages);
       await this.flushNotice();
     }).catch(() => undefined);
@@ -456,12 +484,13 @@ class WakeSession {
     return delivery;
   }
 
-  private addToNotice(ids: string[], advanceCursor: boolean) {
+  private addToNotice(messages: MailMessage[], advanceCursor: boolean) {
     if (this.stopped) return;
-    for (const id of ids) {
-      if (!this.wakeRecords.has(id) && !retainPendingId(this.pendingFresh, id, this.pendingReminders.size)) break;
-      if (advanceCursor) this.pendingCursor = id;
+    for (const message of messages) {
+      if (!this.wakeRecords.has(message.id) && !retainFreshMail(this.pendingFresh, message, this.pendingReminders.size)) break;
+      if (advanceCursor) this.pendingCursor = message.id;
     }
+    this.ensureWindow();
   }
 
   private remindNow(messages: MailMessage[]) {
@@ -557,7 +586,9 @@ class WakeSession {
 
   private async flushNotice() {
     if (this.stopped) return;
-    const count = this.pendingFresh.size + this.pendingReminders.size;
+    await this.flushFresh();
+    if (this.stopped) return;
+    const count = this.pendingReminders.size;
     const owedCount = this.pendingOwed.size;
     const special = this.lockFailedPending
       ? LOCK_FAILED_NOTICE
@@ -571,16 +602,13 @@ class WakeSession {
       if (this.noticeTimer !== undefined) this.state.context.clearTimer(this.noticeTimer);
       this.noticeTimer = undefined;
       this.lastNoticeAt = Date.now();
-      const fresh = [...this.pendingFresh];
       const reminders = [...this.pendingReminders];
       const owed = count === 0 && special === undefined ? [...this.pendingOwed] : [];
       const admitted = await sendWake(this.state.pi, {
         customType: CUSTOM_MESSAGE_TYPE,
         content: special ?? (owed.length > 0
           ? owedNotice(owed.length)
-          : reminders.length > 0
-            ? `Quarterdeck: ${count} mail still unhandled after 10 minutes. ${READ_AND_ACK}`
-            : `Quarterdeck: ${count} new mail. ${READ_AND_ACK}`),
+          : `Quarterdeck: ${count} mail still unhandled after 10 minutes. ${READ_AND_ACK}`),
         display: true,
       });
       if (!admitted) {
@@ -599,10 +627,6 @@ class WakeSession {
       } else if (owed.length > 0) {
         this.stampOwed(owed, now);
       } else {
-        for (const id of fresh) {
-          this.remember(id, now);
-          this.pendingFresh.delete(id);
-        }
         for (const id of reminders) {
           const record = this.wakeRecords.get(id);
           if (record) record.remindedAt = now;
@@ -612,10 +636,11 @@ class WakeSession {
     } else if (this.reminderDue && this.lastNoticeAt + NOTICE_INTERVAL_MS <= Date.now()) {
       await this.sendReminder();
     }
-    if (this.pendingFresh.size + this.pendingReminders.size > 0 || this.lockFailedPending || this.unreadablePending || this.stalledPending) {
+    if (this.pendingReminders.size > 0 || this.lockFailedPending || this.unreadablePending || this.stalledPending) {
       this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
       return;
     }
+    if (this.pendingFresh.size > 0) return;
     if (this.pendingOwed.size > 0) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.reminderDue) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.pendingCursor !== undefined) {
@@ -623,6 +648,113 @@ class WakeSession {
       await this.state.cursorStore.write(written);
       this.cursor = written;
       if (this.pendingCursor === written) this.pendingCursor = undefined;
+    }
+  }
+
+  private async flushFresh() {
+    if (this.pendingFresh.size === 0) {
+      this.closeWindow();
+      return;
+    }
+    if (!this.freshDue()) {
+      this.ensureWindow();
+      return;
+    }
+    await this.pruneAcked();
+    if (this.stopped) return;
+    if (this.pendingFresh.size === 0) {
+      this.closeWindow();
+      return;
+    }
+    const ids = [...this.pendingFresh.keys()];
+    let urgent = 0;
+    for (const id of ids) {
+      if (this.pendingFresh.get(id) === "urgent") urgent += 1;
+    }
+    this.closeWindow();
+    const admitted = await sendWake(this.state.pi, {
+      customType: CUSTOM_MESSAGE_TYPE,
+      content: freshNotice(urgent, ids.length - urgent),
+      display: true,
+    });
+    if (!admitted) {
+      this.windowElapsed = true;
+      this.scheduleNotice(this.refusalDelay());
+      throw new Error("Quarterdeck notice was refused before admission");
+    }
+    const now = Date.now();
+    this.lastNoticeAt = now;
+    this.refusalBackoffMs = this.state.retry.initialMs;
+    for (const id of ids) {
+      this.remember(id, now);
+      this.pendingFresh.delete(id);
+    }
+  }
+
+  private freshDue() {
+    if (this.pendingFresh.size === 0) return false;
+    if (this.windowElapsed || this.state.routineWindowMs === 0) return true;
+    for (const urgency of this.pendingFresh.values()) {
+      if (urgency === "urgent") return true;
+    }
+    return false;
+  }
+
+  private ensureWindow() {
+    if (this.stopped || this.windowTimer !== undefined || this.pendingFresh.size === 0 || this.freshDue()) return;
+    this.windowTimer = this.state.context.setTimeout(() => {
+      this.windowTimer = undefined;
+      this.windowElapsed = true;
+      return this.queueDelivery(() => this.flushNotice()).catch(() => this.scheduleNotice(this.backoffMs));
+    }, this.state.routineWindowMs);
+  }
+
+  private closeWindow() {
+    this.windowElapsed = false;
+    if (this.windowTimer === undefined) return;
+    const timer = this.windowTimer;
+    this.windowTimer = undefined;
+    try {
+      this.state.context.clearTimer(timer);
+    } catch {
+    }
+  }
+
+  private refusalDelay() {
+    const delay = this.refusalBackoffMs;
+    this.refusalBackoffMs = Math.min(this.state.retry.maximumMs, Math.max(delay + 1, delay * 2));
+    return delay;
+  }
+
+  private async pruneAcked() {
+    const reader = this.pruneReader;
+    if (!reader || this.pollerLost) return;
+    const candidates = [...this.pendingFresh.keys()];
+    const page = await this.readUnacked(reader);
+    if (!page || page.more || this.stopped) return;
+    const unacked = new Set(page.messages.map((message) => message.id));
+    for (const id of candidates) {
+      if (!unacked.has(id)) this.pendingFresh.delete(id);
+    }
+  }
+
+  private async readUnacked(reader: QdCliWaiter) {
+    let timedOut = false;
+    let timer: unknown;
+    try {
+      timer = this.state.context.setTimeout(() => {
+        timedOut = true;
+        void reader.stop().catch(() => undefined);
+      }, this.state.unackedReadTimeoutMs);
+      const page = await reader.wait(undefined, 0);
+      return timedOut ? undefined : page;
+    } catch {
+      return undefined;
+    } finally {
+      try {
+        if (timer !== undefined) this.state.context.clearTimer(timer);
+      } catch {
+      }
     }
   }
 
@@ -983,7 +1115,7 @@ function parseNotificationMessages(params: unknown) {
   if (typeof params !== "object" || params === null || Array.isArray(params) || !("messages" in params)) return [];
   if (!Array.isArray(params.messages) || params.messages.length > MAX_BATCH_MESSAGES) return [];
   try {
-    return params.messages.map((message) => parseMessage(message).id);
+    return params.messages.map(parseMessage);
   } catch {
     return [];
   }
@@ -1052,6 +1184,16 @@ function owedNotice(count: number) {
   return `Quarterdeck: ${count} ${subject} still waiting for your reply. ${REPLY_HINT}`;
 }
 
+function freshNotice(urgent: number, routine: number) {
+  return `Quarterdeck: ${urgent + routine} new mail (${urgent} urgent, ${routine} routine). ${READ_AND_ACK}`;
+}
+
+function classify(message: MailMessage): MailClass {
+  if (message.sender.split("@", 1)[0].toLowerCase() === CAPTAIN_SENDER) return "urgent";
+  const word = URGENT_SUBJECT_WORD.exec(message.subject);
+  return word !== null && !LETTER.test(message.subject.slice(word[0].length)) ? "urgent" : "routine";
+}
+
 function isCompletedRun(event: unknown) {
   return typeof event === "object" && event !== null
     && "state" in event && event.state === "settled"
@@ -1063,6 +1205,17 @@ function retainPendingId(pending: Set<string>, id: string, otherPending = 0) {
   if (pending.has(id)) return true;
   if (pending.size + otherPending >= MAX_PENDING_IDS) return false;
   pending.add(id);
+  return true;
+}
+
+function retainFreshMail(pending: Map<string, MailClass>, message: MailMessage, otherPending = 0) {
+  const urgency = classify(message);
+  if (pending.has(message.id)) {
+    if (urgency === "urgent") pending.set(message.id, urgency);
+    return true;
+  }
+  if (pending.size + otherPending >= MAX_PENDING_IDS) return false;
+  pending.set(message.id, urgency);
   return true;
 }
 
@@ -1124,6 +1277,16 @@ function normalizeReconcileInterval(value: number) {
 
 function normalizeOwedTimeout(value: number) {
   if (!Number.isSafeInteger(value) || value < 1) throw new Error("owed timeout is invalid");
+  return value;
+}
+
+function normalizeRoutineWindow(value: number) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error("routine window is invalid");
+  return value;
+}
+
+function normalizeUnackedReadTimeout(value: number) {
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error("unacked read timeout is invalid");
   return value;
 }
 
