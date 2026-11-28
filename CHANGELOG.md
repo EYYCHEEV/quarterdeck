@@ -6,6 +6,11 @@ From later releases this file also lists changes to the web app and the server. 
 ## 0.2.4
 
 - Bot tools: the wake extension for OMP now sends fewer wakes for the same mail. Routine mail is gathered for a 60 second window that starts at the first new mail, and one notice then counts it. Mail from the Captain's sender, which includes his card answers, and mail whose subject starts with BLOCKED, HOLD, STOP or URGENT goes at once, with the pending routine mail counted in the same notice. Just before a notice goes, the extension reads the unacknowledged mail once and leaves out mail the bot has already acknowledged; if none is left, no notice goes. The notice now reads `Quarterdeck: N new mail (U urgent, R routine).` and still shows no title, sender or id. A fresh-mail notice no longer waits for the 2 minute gap; the owed-chat notice, the health notices and the 10 minute reminder are unchanged.
+- Bot tools: `qd wait` and `qd_wait` retain every full From and Sender address, server Email copy ids, copy differences and the recipient address without changing existing fields.
+- Bot tools: the two HQ mail checks count only matching full sender headers from the bot's domain and still show unverified captain-labelled mail without treating it as approval.
+- Bot tools: owed chat and chat acknowledgments require one exact Captain From address, an absent or matching Sender, and matching address headers across copies. Only replies to the exact Captain address clear owed chats.
+- Bot tools: known limit in owed chat and chat acknowledgments: both read a bounded view of the inbox, so a second copy of a Captain chat's Message-ID that the search index has not caught up with and that 256 newer messages have pushed past the recent page is not seen; only the bot's own key, the Captain's own mail side or server admin can create such a copy. If a bot ever passes a Captain chat's id to another bot, or a mail port ever opens, this limit reopens as a fix.
+- Server: first start has a read-only management readback mode that reports each door setting and bot permission result without writing server settings.
 
 ## 0.2.3
 

@@ -189,6 +189,55 @@ def verify_installed(client: Any, policy: dict[str, Any]) -> None:
 
 
 
+def readback_only(client: Any, policy: dict[str, Any]) -> int:
+    names = ("NetworkListener", "MtaStageAuth", "MtaStageData",
+             "SieveSystemScript", "Domain", "ApiKey")
+    expected: dict[str, Any] = {
+        **policy["singletons"],
+        "EventTracingLevel": policy["eventLevels"],
+        "SieveSystemScript": [policy["senderPolicy"]["systemScript"]],
+        "NetworkListener": [door_policy.listener_settings(policy, item) for item in policy["listeners"]],
+        "Domain": {"name": policy["mailDomain"], **policy["localDomainPolicy"]},
+        "Application": [policy["webUi"]],
+    }
+    try:
+        state = capture_state(client)
+        actual = _verification_view(state, policy["mailDomain"])
+    except (FirstStartError, KeyError, TypeError, ValueError):
+        actual = {}
+    passed = True
+    for name in names[:-1]:
+        view = {**expected, name: actual.get(name)}
+        try:
+            door_policy.verify_readback(policy, view)
+            valid = True
+        except (door_policy.PolicyError, KeyError, TypeError, ValueError):
+            valid = False
+        print(f"{'PASS' if valid else 'FAIL'} {name}")
+        passed = valid and passed
+    try:
+        response = client.call(
+            "x:ApiKey/get",
+            {"ids": None, "properties": ["id", "permissions", "permissionsType"]},
+            "readback-ApiKey",
+        )
+        keys = _require_list(response.get("list"), "ApiKey") if isinstance(response, dict) else []
+        expected_permissions = policy["botApiKey"]["permissions"]
+        valid_keys = bool(keys) and all(
+            isinstance(key.get("id"), str)
+            and key["id"]
+            and key.get("permissionsType") == policy["botApiKey"]["permissionsType"]
+            and isinstance(key.get("permissions"), list)
+            and len(key["permissions"]) == len(expected_permissions)
+            and set(key["permissions"]) == set(expected_permissions)
+            for key in keys
+        )
+    except (FirstStartError, KeyError, TypeError, ValueError):
+        valid_keys = False
+    print(f"{'PASS' if valid_keys else 'FAIL'} ApiKey")
+    return 0 if passed and valid_keys else 1
+
+
 
 def apply_policy(client: Any, policy: dict[str, Any]) -> dict[str, Any]:
     snapshot = capture_state(client)
@@ -344,6 +393,19 @@ def retire_password(active_path: str, retired_path: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "--readback":
+        if len(args) != 4:
+            raise FirstStartError("expected --readback POLICY PASSWORD PORT")
+        _, policy_path, password_path, port_text = args
+        if not os.path.isabs(policy_path) or not os.path.isabs(password_path):
+            raise FirstStartError("readback file paths must be absolute")
+        policy = door_policy.load_policy(policy_path)
+        password = recovery_launcher.read_private_password(password_path)
+        client = RecoveryManagement(password, int(port_text, 10))
+        try:
+            return readback_only(client, policy)
+        finally:
+            client.close()
     if len(args) != 5:
         raise FirstStartError("expected absolute POLICY PASSWORD RETIRED MARKER paths and PORT")
     policy_path, password_path, retired_path, marker_path, port_text = args

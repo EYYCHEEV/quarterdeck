@@ -1,8 +1,9 @@
 import copy
+import io
 import json
 import unittest
 from pathlib import Path
-
+from unittest import mock
 import first_start
 
 
@@ -171,6 +172,47 @@ class FirstStartTests(unittest.TestCase):
             first_start.apply_policy(client, policy)
         self.assertEqual(semantic(client.state), semantic(empty_application))
 
+
+    def test_readback_reports_each_collection_without_a_write(self):
+        client = FakeManagement(old_state())
+        first_start.apply_policy(client, copy.deepcopy(POLICY))
+        installed = copy.deepcopy(client.state)
+        installed["ApiKey"] = [{
+            "id": "bot-key",
+            "permissions": copy.deepcopy(POLICY["botApiKey"]["permissions"]),
+            "permissionsType": "Replace",
+        }]
+        names = ("NetworkListener", "MtaStageAuth", "MtaStageData",
+                 "SieveSystemScript", "Domain", "ApiKey")
+        for broken in (None, *names, "invalid-shape"):
+            with self.subTest(broken=broken):
+                state = copy.deepcopy(installed)
+                if broken == "NetworkListener":
+                    state[broken][0]["maxConnections"] = 0
+                elif broken == "MtaStageAuth":
+                    state[broken][0]["mustMatchSender"]["else"] = "false"
+                elif broken == "MtaStageData":
+                    state[broken][0]["script"]["else"] = "''"
+                elif broken == "SieveSystemScript":
+                    state[broken][0]["name"] = "not-the-rule"
+                elif broken == "Domain":
+                    state[broken][0]["subAddressing"] = {"@type": "Plus"}
+                elif broken == "ApiKey":
+                    state[broken][0]["permissions"].pop()
+                elif broken == "invalid-shape":
+                    state["NetworkListener"] = {"unexpected": True}
+                checking = FakeManagement(state)
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    code = first_start.readback_only(checking, copy.deepcopy(POLICY))
+                self.assertEqual(code, 0 if broken is None else 1)
+                self.assertEqual(checking.write_count, 0)
+                lines = output.getvalue().splitlines()
+                self.assertEqual(len(lines), len(names))
+                self.assertTrue(all(line.startswith(("PASS ", "FAIL ")) for line in lines))
+                if broken is None:
+                    self.assertEqual(lines, [f"PASS {name}" for name in names])
+                else:
+                    self.assertIn(f"FAIL {broken if broken in names else 'NetworkListener'}", lines)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
