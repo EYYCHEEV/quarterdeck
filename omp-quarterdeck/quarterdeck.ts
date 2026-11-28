@@ -285,6 +285,9 @@ class WakeSession {
   private noticeTimer: unknown;
   private windowTimer: unknown;
   private windowElapsed = false;
+  private freshRetryTimer: unknown;
+  private nextFreshRetryAt = Number.NEGATIVE_INFINITY;
+  private pollPaused = false;
   private refusalBackoffMs: number;
   private nextReconcileAt = 0;
   private reconcileBackoffMs: number;
@@ -402,10 +405,14 @@ class WakeSession {
 
   private async pollOnce() {
     if (this.stopped || this.pollerLost || !this.waiter) return;
+    if (this.pendingFresh.size + this.pendingReminders.size >= MAX_PENDING_IDS) {
+      this.pollPaused = true;
+      return;
+    }
     try {
       if (Date.now() >= this.nextReconcileAt) await this.reconcile();
       if (this.stopped || this.pollerLost) return;
-      const page = await this.waiter.wait(this.cursor).catch((error: unknown) => {
+      const page = await this.waiter.wait(this.pendingCursor ?? this.cursor).catch((error: unknown) => {
         this.noteFailure(error);
         throw error;
       });
@@ -482,6 +489,12 @@ class WakeSession {
     const delivery = this.deliveryTail.then(operation);
     this.deliveryTail = delivery.catch(() => undefined);
     return delivery;
+  }
+
+  private resumePolling() {
+    if (!this.pollPaused || this.pendingFresh.size + this.pendingReminders.size >= MAX_PENDING_IDS) return;
+    this.pollPaused = false;
+    this.schedule(0);
   }
 
   private addToNotice(messages: MailMessage[], advanceCursor: boolean) {
@@ -632,6 +645,7 @@ class WakeSession {
           if (record) record.remindedAt = now;
           this.pendingReminders.delete(id);
         }
+        this.resumePolling();
       }
     } else if (this.reminderDue && this.lastNoticeAt + NOTICE_INTERVAL_MS <= Date.now()) {
       await this.sendReminder();
@@ -640,9 +654,9 @@ class WakeSession {
       this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
       return;
     }
-    if (this.pendingFresh.size > 0) return;
     if (this.pendingOwed.size > 0) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.reminderDue) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
+    if (this.pendingFresh.size > 0) return;
     if (this.pendingCursor !== undefined) {
       const written = this.pendingCursor;
       await this.state.cursorStore.write(written);
@@ -654,6 +668,11 @@ class WakeSession {
   private async flushFresh() {
     if (this.pendingFresh.size === 0) {
       this.closeWindow();
+      return;
+    }
+    const retryIn = this.nextFreshRetryAt - Date.now();
+    if (retryIn > 0) {
+      this.scheduleFreshRetry(retryIn);
       return;
     }
     if (!this.freshDue()) {
@@ -679,16 +698,19 @@ class WakeSession {
     });
     if (!admitted) {
       this.windowElapsed = true;
-      this.scheduleNotice(this.refusalDelay());
+      const delay = this.refusalDelay();
+      this.nextFreshRetryAt = Date.now() + delay;
+      this.scheduleFreshRetry(delay);
       throw new Error("Quarterdeck notice was refused before admission");
     }
     const now = Date.now();
-    this.lastNoticeAt = now;
+    this.nextFreshRetryAt = Number.NEGATIVE_INFINITY;
     this.refusalBackoffMs = this.state.retry.initialMs;
     for (const id of ids) {
       this.remember(id, now);
       this.pendingFresh.delete(id);
     }
+    this.resumePolling();
   }
 
   private freshDue() {
@@ -711,9 +733,28 @@ class WakeSession {
 
   private closeWindow() {
     this.windowElapsed = false;
+    this.clearFreshRetry();
     if (this.windowTimer === undefined) return;
     const timer = this.windowTimer;
     this.windowTimer = undefined;
+    try {
+      this.state.context.clearTimer(timer);
+    } catch {
+    }
+  }
+
+  private scheduleFreshRetry(delay: number) {
+    if (this.stopped || this.freshRetryTimer !== undefined) return;
+    this.freshRetryTimer = this.state.context.setTimeout(() => {
+      this.freshRetryTimer = undefined;
+      return this.queueDelivery(() => this.flushNotice()).catch(() => this.scheduleNotice(this.backoffMs));
+    }, delay);
+  }
+
+  private clearFreshRetry() {
+    if (this.freshRetryTimer === undefined) return;
+    const timer = this.freshRetryTimer;
+    this.freshRetryTimer = undefined;
     try {
       this.state.context.clearTimer(timer);
     } catch {
@@ -736,6 +777,7 @@ class WakeSession {
     for (const id of candidates) {
       if (!unacked.has(id)) this.pendingFresh.delete(id);
     }
+    this.resumePolling();
   }
 
   private async readUnacked(reader: QdCliWaiter) {
