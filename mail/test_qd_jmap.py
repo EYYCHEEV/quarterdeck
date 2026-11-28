@@ -455,6 +455,96 @@ class QdJmapTest(unittest.TestCase):
                     self.assertRaises(qd_jmap.Refused, qd_jmap.check_session_url, url)
 
 
+class CaptainChatTest(unittest.TestCase):
+    BOT = "bot-a"
+    DOMAIN = "k.example.test"
+    CAPTAIN = f"captain@{DOMAIN}"
+    LOOKALIKE = "captain@\u212a.example.test"
+    OTHER = f"bot-b@{DOMAIN}"
+    MESSAGE = "captain-chat"
+
+    def setUp(self):
+        self.server = FakeStalwart([self.BOT])
+        self.credential = qd_jmap.Credential(bytearray(self.server.key_of(self.BOT).encode()))
+        self.addCleanup(self.credential.clear)
+        with mock.patch("fake_stalwart.DOMAIN", self.DOMAIN):
+            self.mailbox = qd_jmap.Mailbox(qd_jmap.Jmap(
+                "http://127.0.0.1:18080/jmap/session", self.credential, self.server))
+
+    def chat(self, from_addresses, *, sender=(), to=(), role="inbox", message_id=MESSAGE):
+        self.server.Email_set(self.BOT, {"create": {"chat": {
+            "mailboxIds": {f"{role}-{self.BOT}": True},
+            "keywords": {},
+            "from": [{"email": address} for address in from_addresses],
+            "sender": [{"email": address} for address in sender],
+            "to": [{"email": address} for address in to],
+            "messageId": [message_id],
+            "subject": f"CHAT: {self.BOT}",
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+            "bodyValues": {"b": {"value": json.dumps({"qd": "chat/1", "bot": self.BOT, "text": "Hello"})}},
+        }}}, {})
+
+    def owed_ids(self):
+        return [message["id"] for message in self.mailbox.owed()]
+
+    def assert_chat_obligation(self, expected):
+        self.assertEqual((self.owed_ids(), self.mailbox.ack(self.MESSAGE)),
+                         ([self.MESSAGE] if expected else [], expected))
+
+    def test_exact_captain_chat_is_owed_and_acknowledged_as_chat(self):
+        self.chat([self.CAPTAIN])
+        self.assert_chat_obligation(True)
+
+    def test_agreeing_copies_with_matching_sender_and_ascii_domain_case_count(self):
+        self.chat([self.CAPTAIN], sender=[self.CAPTAIN])
+        uppercase_domain = "captain@K.Example.Test"
+        self.chat([uppercase_domain], sender=[uppercase_domain])
+        self.assert_chat_obligation(True)
+
+    def test_unicode_lookalike_from_is_not_captain_chat(self):
+        self.chat([self.LOOKALIKE])
+        self.assert_chat_obligation(False)
+
+    def test_additional_from_address_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN, self.OTHER])
+        self.assert_chat_obligation(False)
+
+    def test_different_sender_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN], sender=[self.OTHER])
+        self.assert_chat_obligation(False)
+
+    def test_different_local_part_case_is_not_captain_chat(self):
+        self.chat([f"Captain@{self.DOMAIN}"])
+        self.assert_chat_obligation(False)
+
+    def test_disagreeing_from_on_an_older_copy_is_not_captain_chat(self):
+        self.chat([self.OTHER])
+        self.chat([self.CAPTAIN])
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.chat([self.OTHER], message_id="other-chat")
+            self.assert_chat_obligation(False)
+
+    def test_disagreeing_from_on_a_recent_unindexed_copy_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN])
+        self.server.index_lag = True
+        self.chat([self.OTHER])
+        self.assert_chat_obligation(False)
+
+    def test_copies_with_and_without_sender_do_not_agree(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.CAPTAIN], sender=[self.CAPTAIN])
+        self.assert_chat_obligation(False)
+
+    def test_only_an_exact_captain_reply_clears_the_chat(self):
+        self.chat([self.CAPTAIN])
+        own_address = f"{self.BOT}@{self.DOMAIN}"
+        self.chat([own_address], to=[self.LOOKALIKE], role="sent", message_id="other-reply")
+        self.assertEqual((self.mailbox.newest_reply(), self.owed_ids()), (None, [self.MESSAGE]))
+        self.chat([own_address], to=[self.CAPTAIN], role="sent", message_id="captain-reply")
+        self.assertIsNotNone(self.mailbox.newest_reply())
+        self.assertEqual(self.owed_ids(), [])
+
+
 class OriginAndCredentialTest(unittest.TestCase):
     SESSION = "https://mail.example.test/jmap/session"
 
