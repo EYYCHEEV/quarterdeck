@@ -2079,19 +2079,30 @@ describe("118g capped id-only pending state", () => {
     harness.pi.receiptOutcomes.push("refused", "refused");
     installWith(harness, { routineWindowMs: burstWindowMs });
     await harness.pi.emit("session_start");
-    for (let batch = 0; batch < 12; batch += 1) {
-      const messages = Array.from({ length: 1000 }, (_, id) => mail(`118g-flood-${batch}-${id}`, {
-        sender: "sender-not-retained", subject,
-      }));
-      await harness.pi.emit("mcp_notification", notification(messages));
-    }
+    const flood = async (first: number, last: number) => {
+      for (let batch = first; batch <= last; batch += 1) {
+        const messages = Array.from({ length: 1000 }, (_, id) => mail(`118g-flood-${batch}-${id}`, {
+          sender: "sender-not-retained", subject,
+        }));
+        await harness.pi.emit("mcp_notification", notification(messages));
+      }
+    };
+    await flood(0, 11);
     expect(harness.pi.attempts).toEqual([]);
-    await clock.advance(burstWindowMs + 200);
+    await clock.advance(burstWindowMs);
+    expect(harness.pi.attempts).toEqual(["aside"]);
+    await flood(12, 14);
+    expect(harness.pi.attempts).toEqual(["aside"]);
+    await clock.advance(40);
+    expect(harness.pi.attempts).toEqual(["aside", "aside"]);
+    expect(harness.pi.sent).toHaveLength(0);
+    expect(observed.maximum).toBeGreaterThan(0);
+    expect(observed.maximum).toBeLessThanOrEqual(1000);
+    expect(observed.metadataRetained).toBe(false);
+    await clock.advance(80);
     expect(harness.pi.attempts).toEqual(["aside", "aside", "aside"]);
     expect(harness.pi.sent).toHaveLength(1);
     expect(harness.pi.sent[0].message.content).toBe(newMail(1000));
-    expect(observed.maximum).toBeLessThanOrEqual(1000);
-    expect(observed.metadataRetained).toBe(false);
   });
 
   test("poll overflow advances only over the retained prefix and the next poll covers the rest once", async () => {
@@ -2129,6 +2140,7 @@ describe("118g capped id-only pending state", () => {
       newMail(1000),
       newMail(5),
     ]);
+    expect(observed.maximum).toBeGreaterThan(0);
     expect(observed.maximum).toBeLessThanOrEqual(1000);
     expect(observed.metadataRetained).toBe(false);
     expect(observed.announced.size).toBe(1005);
@@ -2145,6 +2157,7 @@ describe("118g capped id-only pending state", () => {
     for (let batch = 0; batch < 64; batch += 1) {
       await harness.pi.emit("mcp_notification", notification(messages.slice(batch * 1000, (batch + 1) * 1000)));
     }
+    expect(observed.maximum).toBeGreaterThan(0);
     expect(observed.maximum).toBeLessThanOrEqual(1000);
     expect(observed.metadataRetained).toBe(false);
     await harness.pi.emit("session_start");
@@ -2533,11 +2546,10 @@ describe("0.1.3 the wake add-on never ends the host", () => {
     const first = await readState(harness);
     expect(first.calls).toBe(2);
     expect(reconcileCalls(first)).toHaveLength(1);
-    const noticed = () => noticeCounts(harness).reduce((total, count) => total + count, 0);
-    expect(noticed()).toBe(2);
-    expect(harness.pi.attempts.length).toBeGreaterThanOrEqual(2);
+    expect(noticeTexts(harness)).toEqual([]);
+    expect(harness.pi.attempts).toHaveLength(1);
     await pollRound(harness, clock, 120_000);
-    expect(noticed()).toBe(2);
+    expect(noticeTexts(harness)).toEqual([newMail(2)]);
     expect(await readCursor(harness)).toBe("fresh-1");
     expect(reconcileCalls(await readState(harness))).toHaveLength(1);
     expect(hostFaults.map(String)).toEqual([]);
@@ -2856,14 +2868,6 @@ const hostSource = [
   `setInterval(() => undefined, 1000);`,
 ].join("\n");
 
-const windowlessHostSource = hostSource.replace(
-  `import extension from ${JSON.stringify(join(import.meta.dir, "index.ts"))};`,
-  [
-    `import { createQuarterdeckExtension } from ${JSON.stringify(join(import.meta.dir, "quarterdeck.ts"))};`,
-    `const extension = createQuarterdeckExtension({ routineWindowMs: 0, pruneBeforeNotice: false });`,
-  ].join("\n"),
-);
-
 async function runHost(harness: Harness, runMs: number, source = hostSource) {
   const hostPath = join(harness.root, "host.ts");
   const sentPath = join(harness.root, "host-sent.txt");
@@ -2931,12 +2935,27 @@ describe("0.1.3 the host process survives the add-on", () => {
     expect(lineBytes * mailbox.length).toBeGreaterThan(256 * 1024);
     const harness = await makeHarness([]);
     await patchScenario(harness, { mailbox });
-    const result = await runHost(harness, 5_000, windowlessHostSource);
+    const result = await runHost(harness, 5_000);
     expect(result.stillRunning).toBe(true);
     expect(result.stderr).not.toContain("Quarterdeck wait output is too large");
     expect(result.stderr).not.toContain("Unhandled");
-    expect(result.sent).toEqual([newMail(perPage), newMail(perPage), newMail(mailbox.length - 2 * perPage)]);
-    expect(afterArguments(await readState(harness))).toContain(`big-${String(perPage - 1).padStart(5, "0")}`);
+    expect(result.sent).toEqual([]);
+    const state = await readState(harness);
+    const pageEnds = [perPage - 1, 2 * perPage - 1, mailbox.length - 1].map((index) => `big-${String(index).padStart(5, "0")}`);
+    expect(afterArguments(state)).toEqual(pageEnds);
+    expect(longPollCalls(state).length).toBeLessThanOrEqual(pageEnds.length + 1);
+  }, 30_000);
+
+  test("host process: one polled routine mail waits quietly for its window and is not polled again every quarter second", async () => {
+    const harness = await makeHarness([]);
+    await patchScenario(harness, { mailbox: [mail("quiet-1")] });
+    const result = await runHost(harness, 5_000);
+    expect(result.stillRunning).toBe(true);
+    expect(result.stderr).not.toContain("Unhandled");
+    expect(result.sent).toEqual([]);
+    const state = await readState(harness);
+    expect(longPollCalls(state).length).toBeLessThanOrEqual(2);
+    expect(afterArguments(state)).toEqual(["quiet-1"]);
   }, 30_000);
 
   test("host process: invalid JSON mid-stream leaves the host running and the wake keeps working", async () => {
@@ -3497,4 +3516,232 @@ describe("batched and urgent-first mail notices", () => {
     expect(everything).not.toContain("marker-sender-7q");
     expect(everything).not.toContain("marker-subject-7q");
   });
+});
+
+const productionRetry = { initialMs: 1_000, maximumMs: 60_000, successMs: 250 };
+const slowRetry = { initialMs: 1_000, maximumMs: 8_000, successMs: 600_000 };
+
+function longPollCalls(state: StandinState) {
+  return state.invocations.filter((call) => call.argv[call.argv.indexOf("--timeout") + 1] !== "0");
+}
+
+describe("fresh mail and the notice budget are independent, fresh refusals retry on their own, polling stays quiet", () => {
+  test("FINDING-1a routine mail every 60 seconds holds back neither the 10-minute reminder nor the owed chat notice", async () => {
+    const seat = await startSeat([{ messages: [] }, { holdMs: 600_000 }]);
+    await waitFor(() => seat.clock.scheduledDelays.includes(600_000));
+    await arrive(seat, burstMail(1, { subject: "STOP: needs attention" }));
+    expect(noticeTexts(seat.harness)).toEqual([batchNotice(1, 0)]);
+    await seat.clock.advance(500_000);
+    await arrive(seat, burstMail(2));
+    await seat.clock.advance(60_000);
+    expect(noticeTexts(seat.harness)).toEqual([batchNotice(1, 0), batchNotice(0, 1)]);
+    await patchScenario(seat.harness, { owed: { lines: [{ id: "owed-chat-1", sent: "2026-11-28T12:00:00Z" }] } });
+    const callsBefore = (await readState(seat.harness)).calls;
+    const owedBefore = (await owedCalls(seat.harness)).length;
+    await seat.clock.advance(40_000);
+    await waitFor(async () => (await readState(seat.harness)).calls > callsBefore);
+    await waitFor(async () => (await owedCalls(seat.harness)).length > owedBefore);
+    await settle(seat.harness, seat.clock);
+    for (let minute = 0; minute < 10; minute += 1) {
+      await arrive(seat, burstMail(3 + minute));
+      await seat.clock.advance(60_000);
+    }
+    const texts = noticeTexts(seat.harness);
+    expect(texts.filter((text) => text === stillUnhandled(1))).toHaveLength(1);
+    expect(texts.filter((text) => text === owedNotice(1))).toHaveLength(1);
+    expect(texts.filter((text) => text.includes(" new mail ("))).toEqual([batchNotice(1, 0), ...Array.from({ length: 11 }, () => batchNotice(0, 1))]);
+  }, 30_000);
+
+  test("FINDING-1b routine mail every 60 seconds does not hold back the wake-absent reminder", async () => {
+    const harness = await makeHarness([{ holdMs: 600_000 }]);
+    const clock = useClock(harness);
+    installLive(harness, { pythonExecutable: join(harness.root, "no-such-python") });
+    await harness.pi.emit("session_start");
+    expect(noticeTexts(harness)).toEqual([lockFailedNotice]);
+    for (let minute = 0; minute < 10; minute += 1) {
+      await harness.pi.emit("mcp_notification", notification([mail(`health-paced-${minute}`)]));
+      await clock.advance(60_000);
+    }
+    const texts = noticeTexts(harness);
+    expect(texts.filter((text) => text === noLineReminder)).toHaveLength(1);
+    expect(texts.filter((text) => text === lockFailedNotice)).toHaveLength(1);
+    expect(texts.filter((text) => text.includes(" new mail ("))).toEqual(Array.from({ length: 10 }, () => newMail(1)));
+  }, 15_000);
+
+  test("FINDING-2a notifications during the refusal backoff make no new read and no new attempt, and the retry counts every mail once", async () => {
+    const seat = await startSeat([{ holdMs: 600_000 }], { retry: slowRetry });
+    seat.harness.pi.receiptOutcomes.push("refused", "refused", "refused", "refused", "refused", "refused");
+    await arrive(seat, burstMail(0));
+    await seat.clock.advance(burstWindowMs);
+    expect(seat.harness.pi.attempts).toEqual(["aside"]);
+    const readsAfterRefusal = (await unackedReads(seat.harness)).length;
+    for (let index = 1; index <= 5; index += 1) {
+      await seat.clock.advance(100);
+      await arrive(seat, burstMail(index));
+    }
+    expect(seat.harness.pi.attempts).toEqual(["aside"]);
+    expect((await unackedReads(seat.harness)).length).toBe(readsAfterRefusal);
+    expect(seat.harness.pi.sent).toHaveLength(0);
+    seat.harness.pi.receiptOutcomes.splice(0);
+    await seat.clock.advance(500);
+    expect(noticeTexts(seat.harness)).toEqual([batchNotice(0, 6)]);
+    expect(seat.harness.pi.attempts).toEqual(["aside", "aside"]);
+    expect(seat.harness.pi.sent[0].at).toBe(burstWindowMs + 1_000);
+    await seat.clock.advance(burstWindowMs * 3);
+    expect(seat.harness.pi.sent).toHaveLength(1);
+  }, 15_000);
+
+  test("FINDING-2b an owed read that ends after a refused urgent notice does not retry before the backoff", async () => {
+    const urgent = burstMail(1, { subject: "STOP: check" });
+    const harness = await makeHarness([{ messages: [urgent] }, { holdMs: 600_000 }]);
+    await patchScenario(harness, { unacked: [urgent], owed: { holdMs: 150, lines: [] } });
+    const clock = useClock(harness);
+    harness.pi.receiptOutcomes.push("refused");
+    installLive(harness, { retry: slowRetry });
+    await harness.pi.emit("session_start");
+    await clock.advance(0);
+    await waitFor(() => harness.pi.attempts.length >= 1);
+    await Bun.sleep(250);
+    expect({ attempts: harness.pi.attempts.length, sent: harness.pi.sent.length }).toEqual({ attempts: 1, sent: 0 });
+    await clock.advance(1_000);
+    expect(noticeTexts(harness)).toEqual([batchNotice(1, 0)]);
+    expect(harness.pi.attempts).toEqual(["aside", "aside"]);
+    await clock.advance(burstWindowMs);
+    expect(harness.pi.sent).toHaveLength(1);
+  }, 15_000);
+
+  test("FINDING-2c a refused urgent mail retries on the refusal delay while a health notice owns the notice timer", async () => {
+    const harness = await makeHarness([{ holdMs: 600_000 }]);
+    const clock = useClock(harness);
+    installLive(harness, { pythonExecutable: join(harness.root, "no-such-python"), retry: slowRetry });
+    await harness.pi.emit("session_start");
+    expect(noticeTexts(harness)).toEqual([lockFailedNotice]);
+    await clock.advance(5_000);
+    harness.pi.receiptOutcomes.push("refused");
+    await harness.pi.emit("mcp_notification", notification([mail("u-1", { sender: "captain", subject: "CHAT: bot-a" })]));
+    expect(noticeTexts(harness)).toEqual([lockFailedNotice]);
+    await clock.advance(1_000);
+    expect(harness.pi.sent.map((entry) => ({ text: entry.message.content, at: entry.at }))).toEqual([
+      { text: lockFailedNotice, at: 0 },
+      { text: batchNotice(1, 0), at: 6_000 },
+    ]);
+    await clock.advance(114_000);
+    expect(harness.pi.sent.map((entry) => ({ text: entry.message.content, at: entry.at }))).toEqual([
+      { text: lockFailedNotice, at: 0 },
+      { text: batchNotice(1, 0), at: 6_000 },
+      { text: noLineReminder, at: 120_000 },
+    ]);
+  }, 15_000);
+
+  test("FINDING-3 one polled routine mail makes at most two long polls in five seconds and one notice at the window", async () => {
+    const harness = await makeHarness([]);
+    await patchScenario(harness, { mailbox: [burstMail(1)] });
+    const clock = useClock(harness);
+    installLive(harness, { retry: productionRetry });
+    await harness.pi.emit("session_start");
+    await clock.advance(0);
+    await waitFor(async () => (await readState(harness)).calls >= 2);
+    for (let step = 0; step < 20; step += 1) {
+      const before = (await readState(harness)).calls;
+      await clock.advance(250);
+      await waitFor(async () => (await readState(harness)).calls > before, 120).catch(() => undefined);
+    }
+    expect(longPollCalls(await readState(harness)).length).toBeLessThanOrEqual(2);
+    expect(harness.pi.sent).toHaveLength(0);
+    await clock.advance(burstWindowMs);
+    expect(noticeTexts(harness)).toEqual([batchNotice(0, 1)]);
+    expect(await readCursor(harness)).toBe("burst-1");
+    await clock.advance(burstWindowMs * 3);
+    expect(harness.pi.sent).toHaveLength(1);
+  }, 30_000);
+
+  test("FINDING-3 at the cap polling waits for space, then the mail that did not fit is counted once", async () => {
+    const harness = await makeHarness([]);
+    await patchScenario(harness, { mailbox: [burstMail(1001)], unacked: [...burstMails(1, 1000), burstMail(1001)] });
+    const clock = useClock(harness);
+    installLive(harness, { retry: productionRetry });
+    await harness.pi.emit("mcp_notification", notification(burstMails(1, 1000)));
+    await harness.pi.emit("session_start");
+    await clock.advance(0);
+    await waitFor(async () => (await readState(harness)).calls >= 1);
+    for (let step = 0; step < 20; step += 1) {
+      const before = (await readState(harness)).calls;
+      await clock.advance(250);
+      await waitFor(async () => (await readState(harness)).calls > before, 120).catch(() => undefined);
+    }
+    expect(longPollCalls(await readState(harness))).toHaveLength(1);
+    expect(harness.pi.sent).toHaveLength(0);
+    await clock.advance(burstWindowMs);
+    expect(noticeTexts(harness)).toEqual([batchNotice(0, 1000)]);
+    await waitFor(() => clock.scheduledDelays.filter((delay) => delay === burstWindowMs).length >= 2);
+    await clock.advance(burstWindowMs);
+    expect(noticeTexts(harness)).toEqual([batchNotice(0, 1000), batchNotice(0, 1)]);
+    expect(await readCursor(harness)).toBe("burst-1001");
+    await clock.advance(burstWindowMs * 3);
+    expect(harness.pi.sent).toHaveLength(2);
+  }, 30_000);
+
+  test("FINDING-4 the storage spy counts the maps that hold the pending ids", async () => {
+    const observed = observePendingStorage("cap-");
+    const seat = await startSeat();
+    await arrive(seat, ...Array.from({ length: 1_000 }, (_, index) => mail(`cap-${index}`)));
+    expect(observed.maximum).toBe(1_000);
+    expect(observed.metadataRetained).toBe(false);
+  }, 15_000);
+
+  test("SAFETY-FACT-1 mail arriving while the unacked read runs is never dropped, and an all-acked read moves the cursor without a notice", async () => {
+    const harness = await makeHarness([{ messages: [mail("a-1")] }, { holdMs: 600_000 }]);
+    await patchScenario(harness, { unacked: [] });
+    installLive(harness, { retry: { initialMs: 1_000, maximumMs: 60_000, successMs: 600_000 }, routineWindowMs: 50 });
+    await harness.pi.emit("session_start");
+    await waitFor(async () => (await readState(harness)).calls >= 1);
+    await waitFor(async () => (await readCursor(harness)) === "a-1", 2_000);
+    expect(harness.pi.sent).toHaveLength(0);
+    await patchScenario(harness, { unacked: [], unackedHoldMs: 200 });
+    await harness.pi.emit("mcp_notification", notification([mail("b-1")]));
+    await Bun.sleep(100);
+    await harness.pi.emit("mcp_notification", notification([mail("b-2")]));
+    await waitFor(() => harness.pi.sent.length === 1, 2_000);
+    expect(noticeTexts(harness)).toEqual([newMail(1)]);
+    await Bun.sleep(300);
+    expect(harness.pi.sent).toHaveLength(1);
+  }, 15_000);
+
+  test("SAFETY-FACT-2 stopping and starting again over a polling mailbox loses no unacked mail and repeats no counted mail", async () => {
+    const first = await makeHarness([]);
+    await patchScenario(first, { mailbox: [mail("p-1"), mail("p-2")] });
+    const clock1 = useClock(first);
+    installLive(first, { retry: productionRetry });
+    await first.pi.emit("session_start");
+    await clock1.advance(0);
+    await waitFor(async () => (await readState(first)).calls >= 2);
+    expect(first.pi.sent).toHaveLength(0);
+    await first.pi.emit("session_shutdown");
+    await patchScenario(first, { mailbox: [mail("p-1"), mail("p-2"), mail("p-3")] });
+
+    const second = await makeHarness([], { shared: first });
+    second.pi.context.now = clock1.now;
+    const clock2 = useClock(second);
+    const callsBeforeSecond = (await readState(second)).calls;
+    installLive(second, { retry: productionRetry });
+    await second.pi.emit("session_start");
+    await clock2.advance(0);
+    await waitFor(async () => (await readState(second)).calls >= callsBeforeSecond + 2);
+    await clock2.advance(burstWindowMs);
+    expect(noticeTexts(second)).toEqual([batchNotice(0, 3)]);
+    await waitFor(async () => (await readCursor(second)) === "p-3");
+
+    await second.pi.emit("session_shutdown");
+    await patchScenario(second, { mailbox: [mail("p-3")] });
+    const third = await makeHarness([], { shared: second });
+    third.pi.context.now = clock2.now;
+    const clock3 = useClock(third);
+    const callsBeforeThird = (await readState(third)).calls;
+    installLive(third, { retry: productionRetry });
+    await third.pi.emit("session_start");
+    await clock3.advance(0);
+    await waitFor(async () => (await readState(third)).calls >= callsBeforeThird + 2);
+    await clock3.advance(burstWindowMs);
+    expect(noticeTexts(third)).toEqual([batchNotice(0, 1)]);
+  }, 30_000);
 });
