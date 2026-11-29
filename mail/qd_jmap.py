@@ -456,8 +456,7 @@ class Mailbox:
             {"inMailbox": self.inbox_id}, {"header": ["Message-ID", mail_id]}]}, "limit": PAGE}))
         ids = found.get("ids", [])
         if 0 < len(ids) < PAGE:
-            [got] = self.jmap.call(("Email/get", {"ids": ids, "properties": properties}))
-            copies = [e for e in got.get("list", []) if first_id(e) == mail_id]
+            copies = [e for e in self._email_page(ids, properties) if first_id(e) == mail_id]
             if copies:
                 return copies
         return [e for e in self.inbox(False, properties) if first_id(e) == mail_id]
@@ -490,9 +489,28 @@ class Mailbox:
         return found.get("ids", [])
 
     def _email_page(self, ids, properties):
+        if type(ids) is not list or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
+            raise MailFailed("Stalwart returned malformed message ids")
         [got] = self.jmap.call(("Email/get", {"ids": ids, "properties": properties}))
-        by_id = {m["id"]: m for m in got.get("list", [])}
-        return [by_id[i] for i in ids if i in by_id]
+        if not isinstance(got, dict):
+            raise MailFailed("Stalwart returned a malformed Email/get answer")
+        not_found = got.get("notFound", [])
+        if type(not_found) is not list or not_found:
+            raise MailFailed("Stalwart reported requested messages as not found")
+        entries = got.get("list")
+        if type(entries) is not list:
+            raise MailFailed("Stalwart returned a malformed message list")
+        by_id = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise MailFailed("Stalwart returned a malformed message entry")
+            email_id = entry.get("id")
+            if not isinstance(email_id, str) or email_id in by_id:
+                raise MailFailed("Stalwart returned a missing or duplicate message id")
+            by_id[email_id] = entry
+        if set(by_id) != set(ids):
+            raise MailFailed("Stalwart did not return every requested message")
+        return [by_id[i] for i in ids]
 
     def _chat_pages(self, mailbox_id, properties, *indexed_conditions):
         in_mailbox = {"inMailbox": mailbox_id}

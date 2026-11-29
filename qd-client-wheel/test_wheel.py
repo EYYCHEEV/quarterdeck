@@ -21,7 +21,7 @@ PINS = {
     "golive/connect/qd.py": "2a2771b90b0ce427c14b47763b551bf103c0124a0031a50a72e9bc1d28432a01",
     "golive/connect/qd_connect.py": "663db0a258caa610d98e79d2e926a36f334bb403ecd2e3c46824a431e4f4661e",
     "golive/connect/qd_mcp.py": "22524b67ed0aa3efc8857a0b74227f3f19d89631244a8eeb01f6f1709559a3a8",
-    "mail/qd_jmap.py": "b6398ef58d33b58ccf1441b3b3032883d0821f7360fe9c99a740084a55b3c967",
+    "mail/qd_jmap.py": "8fa8c807527b1730bcd3bfdb038f75867e389781ff7f7026ac96575cde65ff40",
     "signup/signup_flow.py": "286ca5d749e98a82bd8a73545393ffe506b265887ff923f272905e6cd87a6bab",
     "signup/helper_contract.py": "15b688cbcfde84bbbd0418fc5ac8606ab3a92acb651fa9bec0d9716cf8a55c1f",
     "signup/adapter_registry.py": "26dd59aebc5f1ee1e35e934e87bfccd4c4b5e2cf3397a38d050f1ef5839a4265",
