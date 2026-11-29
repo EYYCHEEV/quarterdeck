@@ -1,0 +1,15 @@
+[Unit]
+Description=Quarterdeck isolated verifier socket
+
+[Socket]
+ListenStream=/run/qd-wake-verify/verify.sock
+SocketUser=qd-wake-verify
+SocketGroup=qd-wake-intake
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Accept=no
+Service=qd-wake-verify.service
+
+[Install]
+WantedBy=sockets.target

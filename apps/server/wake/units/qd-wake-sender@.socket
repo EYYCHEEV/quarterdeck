@@ -1,0 +1,15 @@
+[Unit]
+Description=Quarterdeck verifier dispatch socket for %i
+
+[Socket]
+ListenStream=/run/qd-wake/%i.sock
+SocketUser=qdw-%i
+SocketGroup=qd-wake-verify
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Accept=no
+Service=qd-wake-sender@%i.service
+
+[Install]
+WantedBy=sockets.target

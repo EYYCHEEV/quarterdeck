@@ -535,6 +535,17 @@ class CaptainChatTest(unittest.TestCase):
         self.chat([self.CAPTAIN], sender=[self.CAPTAIN])
         self.assert_chat_obligation(False)
 
+    def test_a_mail_from_another_bot_carrying_a_captain_chat_id_is_neither_owed_nor_acked_as_chat(self):
+        self.chat([f"bot-c@{self.DOMAIN}"])
+        self.assertFalse(self.server.index_lag)
+        with mock.patch.object(qd_jmap, "_captain_chat_origin", lambda email, subject, captain: ((captain,), ())):
+            self.assertEqual(self.owed_ids(), [self.MESSAGE])
+        self.assert_chat_obligation(False)
+        self.chat([self.CAPTAIN])
+        self.chat([f"bot-c@{self.DOMAIN}"])
+        self.assertFalse(self.server.index_lag)
+        self.assert_chat_obligation(False)
+
     def test_only_an_exact_captain_reply_clears_the_chat(self):
         self.chat([self.CAPTAIN])
         own_address = f"{self.BOT}@{self.DOMAIN}"

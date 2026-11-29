@@ -57,6 +57,18 @@ ACTIVE_KEY_PERMISSIONS = {
     "@type": "Replace",
     "permissions": {permission: True for permission in ALLOWED_PERMISSIONS},
 }
+COPIER_ACCOUNT = "qd-copier"
+EMAIL_DESTROY = "jmapEmailDestroy"
+COPIER_PERMISSIONS = (*ALLOWED_PERMISSIONS, EMAIL_DESTROY)
+COPIER_ACTIVE_PERMISSIONS = {
+    "@type": "Replace",
+    "enabledPermissions": {permission: True for permission in COPIER_PERMISSIONS},
+    "disabledPermissions": {},
+}
+COPIER_ACTIVE_KEY_PERMISSIONS = {
+    "@type": "Replace",
+    "permissions": {permission: True for permission in COPIER_PERMISSIONS},
+}
 
 
 
@@ -76,12 +88,16 @@ def members(value: object) -> set[str]:
     return set()
 
 
+def is_bot_name(value: object) -> bool:
+    return isinstance(value, str) and BOT_NAME.fullmatch(value) is not None and value != COPIER_ACCOUNT
+
+
 def _require(condition: bool) -> None:
     if not condition:
         raise AdminRefused("Stalwart administrator action refused")
 
 
-def _permissions_are(value: object, active: bool) -> bool:
+def _permissions_are(value: object, active: bool, allowed: tuple[str, ...] = ALLOWED_PERMISSIONS) -> bool:
     if (
         not isinstance(value, dict)
         or set(value) != {"@type", "enabledPermissions", "disabledPermissions"}
@@ -90,7 +106,7 @@ def _permissions_are(value: object, active: bool) -> bool:
         return False
     enabled = members(value.get("enabledPermissions"))
     disabled = members(value.get("disabledPermissions"))
-    expected = set(ALLOWED_PERMISSIONS) if active else set()
+    expected = set(allowed) if active else set()
     return (
         enabled == expected
         and not disabled
@@ -99,7 +115,7 @@ def _permissions_are(value: object, active: bool) -> bool:
     )
 
 
-def _key_permissions_are(value: object, active: bool) -> bool:
+def _key_permissions_are(value: object, active: bool, allowed: tuple[str, ...] = ALLOWED_PERMISSIONS) -> bool:
     if (
         not isinstance(value, dict)
         or set(value) != {"@type", "permissions"}
@@ -107,7 +123,7 @@ def _key_permissions_are(value: object, active: bool) -> bool:
     ):
         return False
     enabled = members(value.get("permissions"))
-    expected = set(ALLOWED_PERMISSIONS) if active else set()
+    expected = set(allowed) if active else set()
     return (
         enabled == expected
         and not enabled.intersection(FORBIDDEN_PERMISSIONS)
@@ -196,14 +212,20 @@ class StalwartAdmin:
         _require(not response.get(failure_field))
 
     def create_account(self, bot_name: str) -> str:
-        _require(isinstance(bot_name, str) and BOT_NAME.fullmatch(bot_name) is not None)
-        existing = self._call("x:Account/query", {"filter": {"name": bot_name}}, "account-query")
+        _require(is_bot_name(bot_name))
+        return self._create_account(bot_name, "Quarterdeck restricted bot account")
+
+    def create_copier_account(self) -> str:
+        return self._create_account(COPIER_ACCOUNT, "Quarterdeck copier account, never a bot")
+
+    def _create_account(self, name: str, description: str) -> str:
+        existing = self._call("x:Account/query", {"filter": {"name": name}}, "account-query")
         _require(existing.get("ids") == [])
         value = {
             "@type": "User",
-            "name": bot_name,
+            "name": name,
             "domainId": self._domain_id(),
-            "description": "Quarterdeck restricted bot account",
+            "description": description,
             "credentials": {},
             "aliases": {},
             "memberGroupIds": {},
@@ -225,7 +247,8 @@ class StalwartAdmin:
         _require(value is not None)
         _require(value.get("name") == bot_name)
         _require(value.get("roles") == {"@type": "User"})
-        _require(_permissions_are(value.get("permissions"), active))
+        allowed = COPIER_PERMISSIONS if bot_name == COPIER_ACCOUNT else ALLOWED_PERMISSIONS
+        _require(_permissions_are(value.get("permissions"), active, allowed))
         _require(value.get("quotas") == ACCOUNT_QUOTAS)
         _require(value.get("encryptionAtRest") == {"@type": "Disabled"})
     def account_exists(self, account_id: str) -> bool:
@@ -284,7 +307,19 @@ class StalwartAdmin:
         _require(value.get("allowedIps") == {})
         _require(_key_permissions_are(value.get("permissions"), active))
 
+    def verify_copier_key(self, account_id: str, key_id: str) -> None:
+        value = self._key(account_id, key_id)
+        _require(value is not None)
+        _require(value.get("allowedIps") == {})
+        _require(_key_permissions_are(value.get("permissions"), True, COPIER_PERMISSIONS))
+
+    def _destroy_only_for_the_copier(self, account_id: str, enabled: set[str]) -> None:
+        if EMAIL_DESTROY in enabled:
+            account = self._account(account_id)
+            _require(account is not None and account.get("name") == COPIER_ACCOUNT)
+
     def _update_account_permissions(self, account_id: str, permissions: dict[str, Any], stem: str) -> None:
+        self._destroy_only_for_the_copier(account_id, members(permissions.get("enabledPermissions")))
         response = self._call(
             "x:Account/set",
             {"update": {account_id: {"permissions": copy.deepcopy(permissions)}}},
@@ -298,7 +333,12 @@ class StalwartAdmin:
     def deactivate_account(self, account_id: str) -> None:
         self._update_account_permissions(account_id, EMPTY_PERMISSIONS, "account-deactivate")
 
+    def activate_copier(self, account_id: str, key_id: str) -> None:
+        self._update_account_permissions(account_id, COPIER_ACTIVE_PERMISSIONS, "copier-activate")
+        self._update_key_permissions(account_id, key_id, COPIER_ACTIVE_KEY_PERMISSIONS, "copier-key-activate")
+
     def _update_key_permissions(self, account_id: str, key_id: str, permissions: dict[str, Any], stem: str) -> None:
+        self._destroy_only_for_the_copier(account_id, members(permissions.get("permissions")))
         response = self._call(
             "x:ApiKey/set",
             {

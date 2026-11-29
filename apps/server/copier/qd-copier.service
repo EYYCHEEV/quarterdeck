@@ -1,0 +1,30 @@
+[Unit]
+Description=Quarterdeck copier of the Captain pairs for the reader
+After=network.target
+
+[Service]
+Type=simple
+User=qd-copier
+Group=qd-copier
+WorkingDirectory=/usr/local/lib/qd-copier
+ExecStart=/usr/bin/python3 -B -m copier --config /etc/quarterdeck/copier/copier.json
+LoadCredential=qd-copier-key:/etc/quarterdeck/secrets/copier/qd-copier-key
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SocketBindDeny=any
+InaccessiblePaths=/etc/quarterdeck/secrets -/var/lib/qd-wake-verify -/var/lib/qd-wake-broker -/var/spool/qd-notify
+UMask=0077
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

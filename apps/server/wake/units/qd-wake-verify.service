@@ -1,0 +1,37 @@
+[Unit]
+Description=Quarterdeck isolated mail signature verifier
+Requires=qd-wake-verify.socket
+After=qd-wake-verify.socket
+
+[Service]
+Type=simple
+User=qd-wake-verify
+Group=qd-wake-verify
+WorkingDirectory=/usr/local/lib/qd-wake
+ExecStart=/usr/bin/python3 -B -m verify.service
+LoadCredential=inbound:/etc/quarterdeck/secrets/wake-intake/inbound
+LoadCredential=recipients:/etc/quarterdeck/wake/recipients.json
+Sockets=qd-wake-verify.socket
+StateDirectory=qd-wake-verify
+StateDirectoryMode=0700
+ReadWritePaths=-/var/spool/qd-notify/wake-verify
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+InaccessiblePaths=-/var/spool/qd-notify/wake-broker -/var/spool/qd-notify/backup /etc/quarterdeck/secrets /var/lib/qd-wake-broker /run/qd-wake-broker
+UMask=0077
+Restart=on-failure
+RestartSec=120
+StandardOutput=journal
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

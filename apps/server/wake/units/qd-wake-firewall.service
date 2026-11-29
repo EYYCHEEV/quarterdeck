@@ -1,0 +1,13 @@
+[Unit]
+Description=Quarterdeck wake firewall table
+Before=qd-wake-intake.service qd-wake-broker.service
+ConditionPathExists=/etc/quarterdeck/wake/qd-wake.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/quarterdeck/wake/qd-wake.nft
+ExecStop=/usr/sbin/nft delete table inet qd_wake
+
+[Install]
+WantedBy=multi-user.target

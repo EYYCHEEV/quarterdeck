@@ -362,6 +362,17 @@ EXPECTED_SCRIPT = {
     ),
 }
 
+COPY_SCRIPT_NAME = "quarterdeck-from-match-v2"
+COPY_REQUIRE = (
+    'require ["variables", "envelope", "reject", "relational", '
+    '"comparator-i;ascii-numeric", "copy"];'
+)
+V1_RULES = EXPECTED_SCRIPT["contents"].split("\n", 1)[1]
+COPY_ROLES = ("first_bot", "second_bot", "captain", "reader", "copier")
+BOT_TO_CAPTAIN_PAIRS = (("first_bot", "captain"), ("second_bot", "captain"))
+CAPTAIN_TO_BOT_PAIRS = (("captain", "first_bot"), ("captain", "second_bot"))
+ACCOUNT_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}\Z")
+
 EXPECTED_DOMAIN_POLICY = {
     "allowRelaying": False,
     "catchAllAddress": None,
@@ -439,6 +450,83 @@ def _domain_name(value: object) -> bool:
         is not None
         for label in labels
     )
+
+
+def _copy_addresses(copies: object) -> tuple[dict[str, str], bool]:
+    _require(
+        isinstance(copies, dict)
+        and {"mail_domain", *COPY_ROLES} <= set(copies) <= {"mail_domain", "captain_side", *COPY_ROLES},
+        "copies",
+    )
+    names = [copies[role] for role in COPY_ROLES]
+    _require(
+        _domain_name(copies["mail_domain"])
+        and all(isinstance(name, str) and ACCOUNT_NAME.fullmatch(name) is not None for name in names)
+        and len(set(names)) == len(names),
+        "copies accounts",
+    )
+    captain_side = copies.get("captain_side", True)
+    _require(isinstance(captain_side, bool), "copies.captain_side")
+    return {role: f"{copies[role]}@{copies['mail_domain']}" for role in COPY_ROLES}, captain_side
+
+
+def _envelope(part: str, addresses: Iterable[str]) -> str:
+    keys = [f'"{address}"' for address in addresses]
+    listed = keys[0] if len(keys) == 1 else f"[{', '.join(keys)}]"
+    return f'envelope :all :is "{part}" {listed}'
+
+
+def render_copy_script(copies: object) -> dict[str, Any]:
+    address, captain_side = _copy_addresses(copies)
+    pairs = BOT_TO_CAPTAIN_PAIRS + (CAPTAIN_TO_BOT_PAIRS if captain_side else ())
+    never_copied = (address["reader"], address["copier"])
+    pair_tests = ",\n".join(
+        f'        allof ({_envelope("from", [address[sender]])}, {_envelope("to", [address[recipient]])})'
+        for sender, recipient in pairs
+    )
+    copier_lock = (
+        f'if allof ({_envelope("from", [address["copier"]])}, not {_envelope("to", [address["reader"]])}) {{\n'
+        '    reject "550 5.7.1 Copies go to the reader only.";\n'
+        "}"
+    )
+    copy_pairs = (
+        "if not anyof (\n"
+        f'    {_envelope("from", never_copied)},\n'
+        f'    {_envelope("to", never_copied)}\n'
+        ") {\n"
+        "    if anyof (\n"
+        f"{pair_tests}\n"
+        "    ) {\n"
+        f'        redirect :copy "{address["copier"]}";\n'
+        "    }\n"
+        "}"
+    )
+    return {
+        "name": COPY_SCRIPT_NAME,
+        "description": "Require one From address matching the verified envelope sender and copy the Captain pairs",
+        "isActive": True,
+        "contents": f"{COPY_REQUIRE}\n{V1_RULES}\n\n{copier_lock}\n\n{copy_pairs}",
+    }
+
+
+def _expected_script(policy: dict[str, Any]) -> dict[str, Any]:
+    if "copies" not in policy:
+        return EXPECTED_SCRIPT
+    copies = policy["copies"]
+    _require(
+        isinstance(copies, dict) and copies.get("mail_domain") == policy.get("mailDomain"),
+        "copies.mail_domain",
+    )
+    return render_copy_script(copies)
+
+
+def _expected_singletons(policy: dict[str, Any]) -> dict[str, Any]:
+    if "copies" not in policy:
+        return EXPECTED_SINGLETONS
+    return {
+        **EXPECTED_SINGLETONS,
+        "MtaStageData": {"script": {"match": {}, "else": f"'{COPY_SCRIPT_NAME}'"}},
+    }
 
 
 def _endpoint(policy: dict[str, Any], name: str) -> dict[str, Any]:
@@ -564,7 +652,7 @@ def _validate_deployment(policy: dict[str, Any]) -> None:
 
 def validate_policy(policy: dict[str, Any]) -> dict[str, int]:
     _require(
-        set(policy)
+        set(policy) - {"copies"}
         == {
             "version",
             "hostname",
@@ -622,8 +710,8 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, int]:
     )
     _require(policy.get("frontProxy") == EXPECTED_FRONT_PROXY, "frontProxy")
     _require(policy.get("listeners") == EXPECTED_LISTENERS, "listeners")
-    _require(policy.get("singletons") == EXPECTED_SINGLETONS, "singletons")
-    _require(policy.get("senderPolicy") == {"systemScript": EXPECTED_SCRIPT}, "senderPolicy")
+    _require(policy.get("singletons") == _expected_singletons(policy), "singletons")
+    _require(policy.get("senderPolicy") == {"systemScript": _expected_script(policy)}, "senderPolicy")
     _require(policy.get("localDomainPolicy") == EXPECTED_DOMAIN_POLICY, "localDomainPolicy")
     _require(policy.get("eventLevels") == [{"event": "auth.failed", "level": "info"}], "eventLevels")
     _require(policy.get("webUi") == EXPECTED_WEB_UI, "webUi")
@@ -878,8 +966,9 @@ def verify_readback(
 
     scripts = readback.get("SieveSystemScript")
     _require(isinstance(scripts, list) and len(scripts) == 1, "readback SieveSystemScript")
+    script = _expected_script(policy)
     _require(
-        {field: scripts[0].get(field) for field in EXPECTED_SCRIPT} == EXPECTED_SCRIPT,
+        {field: scripts[0].get(field) for field in script} == script,
         "readback SieveSystemScript",
     )
 

@@ -1,0 +1,30 @@
+[Unit]
+Description=Quarterdeck keyless mail wake front
+Requires=qd-wake-verify.socket qd-wake-keycheck.service
+After=network.target qd-wake-verify.socket qd-wake-keycheck.service
+
+[Service]
+Type=simple
+User=qd-wake-intake
+Group=qd-wake-intake
+WorkingDirectory=/usr/local/lib/qd-wake
+ExecStart=/usr/bin/python3 -B -m intake.service
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+InaccessiblePaths=/etc/quarterdeck/secrets /run/qd-wake-broker /var/lib/qd-wake-broker /run/qd-wake /var/lib/qd-wake-verify /var/spool/qd-notify
+UMask=0027
+Restart=on-failure
+RestartSec=120
+StandardOutput=journal
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

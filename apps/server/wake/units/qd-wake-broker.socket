@@ -1,0 +1,15 @@
+[Unit]
+Description=Quarterdeck sender CONNECT socket
+
+[Socket]
+ListenStream=/run/qd-wake-broker/broker.sock
+SocketUser=qd-wake-broker
+SocketGroup=qd-wake-senders
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Accept=no
+Service=qd-wake-broker.service
+
+[Install]
+WantedBy=sockets.target

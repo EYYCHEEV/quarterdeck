@@ -1,0 +1,11 @@
+[Unit]
+Description=Quarterdeck copier expiry every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=1s
+Unit=qd-copier-expire.service
+
+[Install]
+WantedBy=timers.target
