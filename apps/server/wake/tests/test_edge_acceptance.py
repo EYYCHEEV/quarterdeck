@@ -33,6 +33,8 @@ class EdgeAcceptance(SafeTest):
                 Broker(hosts, Ledger(seed_ledger(self.directory / "ledger"), clock=self.clock), lambda host: [], log=lambda line: None)
 
     def test_broker_reads_so_peercred_and_rejects_client_supplied_identity(self):
+        if os.getuid() == 0:
+            self.skipTest("needs a non-root user: the broker refuses uid 0 as a bot identity by design")
         broker = Broker({"bot-a": {"host": "wake.example.invalid", "budget": "grok"}}, Ledger(seed_ledger(self.directory / "ledger"), clock=self.clock), lambda host: [], identities={os.getuid(): "bot-a"}, log=lambda line: None)
         for raw in (b"CONNECT other.example.invalid:443 HTTP/1.1\r\n\r\n", b"CONNECT wake.example.invalid:443 HTTP/1.1\r\nBot: bot-b\r\n\r\n", b"RESERVE bot-b HTTP/1.1\r\n\r\n"):
             local, remote = socket.socketpair()

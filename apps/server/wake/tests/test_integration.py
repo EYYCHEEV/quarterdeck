@@ -57,6 +57,8 @@ class IntegrationAcceptance(SafeTest):
             self.assertEqual(bytes(wire.output).split(b"\r\n\r\n", 1)[1], b"")
 
     def test_complete_standin_flow_through_real_unix_sockets(self):
+        if os.getuid() == 0:
+            self.skipTest("needs a non-root user: the broker refuses uid 0 as a bot identity by design")
         intake = self.intake()
         self.assertEqual(intake.receive(*self.signed([self.event()])), 204)
         wake = intake.take()
