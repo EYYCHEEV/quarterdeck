@@ -207,6 +207,123 @@ class QdJmapTest(unittest.TestCase):
             self.run_mail(self.BOT_C, "send", "--as", self.BOT_A, "--to", self.BOT_B, "--subject", "x", "--key", "k2")
         self.assertEqual(no_such_option.exception.code, 2)
 
+    @stand_in_only
+    def test_wait_exposes_full_from_sender_and_server_email_id(self):
+        created = self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            "from": [{"email": "captain@Example.TEST"}],
+            "sender": [{"email": "captain@EXAMPLE.test"}],
+            "messageId": ["fixed-message"],
+            "subject": "ASK: origin",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})["created"]["m"]["id"]
+        [message] = self.pending(self.BOT_B)
+        self.assertEqual(message["from"], ["captain@example.test"])
+        self.assertEqual(message["senderHeader"], ["captain@example.test"])
+        self.assertEqual(message["mailIds"], [created])
+        self.assertIs(message["copiesDiffer"], False)
+        self.assertEqual(message["recipientAddress"], f"{self.BOT_B}@example.test")
+        self.assertEqual((message["id"], message["sender"], message["recipient"], message["body"]),
+                         ("fixed-message", "captain", self.BOT_B, "yes"))
+
+    @stand_in_only
+    def test_wait_keeps_every_from_address_and_local_part_case(self):
+        for addresses in (["captain@elsewhere.test"], ["captain@example.test", "other@example.test"],
+                          ["Captain@example.test"]):
+            with self.subTest(addresses=addresses):
+                self.server.mail[self.BOT_B].clear()
+                self.server.Email_set(self.BOT_B, {"create": {"m": {
+                    "mailboxIds": {f"inbox-{self.BOT_B}": True},
+                    "keywords": {},
+                    "from": [{"email": address} for address in addresses],
+                    "messageId": ["fixed-message"],
+                    "subject": "ASK: origin",
+                    "bodyValues": {"b": {"value": "yes"}},
+                    "textBody": [{"partId": "b", "type": "text/plain"}],
+                }}}, {})
+                [message] = self.pending(self.BOT_B)
+                self.assertEqual(message["from"], addresses)
+                self.assertEqual(message["senderHeader"], [])
+
+    def pending_with_address(self, field, address):
+        self.server.mail[self.BOT_B].clear()
+        headers = {"from": [{"email": "captain@example.test"}], field: [{"email": address}]}
+        self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            **headers,
+            "messageId": ["fixed-message"],
+            "subject": "ASK: origin",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})
+        [message] = self.pending(self.BOT_B)
+        return message["from" if field == "from" else "senderHeader"]
+
+    @stand_in_only
+    def test_wait_from_splits_at_last_at_and_preserves_non_ascii_domain(self):
+        for address, expected in (
+            ('"Capt@In"@EXAMPLE.test', '"Capt@In"@example.test'),
+            ("captain@\u212a.example.test", "captain@\u212a.example.test"),
+            ("CAPTAIN", "CAPTAIN"),
+        ):
+            with self.subTest(address=address):
+                actual = self.pending_with_address("from", address)
+                self.assertEqual(actual, [expected])
+                if "\u212a" in address:
+                    self.assertNotEqual(actual, ["captain@k.example.test"])
+
+    @stand_in_only
+    def test_wait_sender_splits_at_last_at_and_preserves_non_ascii_domain(self):
+        for address, expected in (
+            ('"Capt@In"@EXAMPLE.test', '"Capt@In"@example.test'),
+            ("captain@\u212a.example.test", "captain@\u212a.example.test"),
+            ("CAPTAIN", "CAPTAIN"),
+        ):
+            with self.subTest(address=address):
+                actual = self.pending_with_address("sender", address)
+                self.assertEqual(actual, [expected])
+                if "\u212a" in address:
+                    self.assertNotEqual(actual, ["captain@k.example.test"])
+
+    @stand_in_only
+    def test_wait_marks_differing_copies_and_keeps_both_server_ids(self):
+        first = self.send(self.BOT_A, self.BOT_B, "ASK: origin", "yes", "key")
+        [original] = self.pending(self.BOT_B)
+        created = self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            "from": [{"email": "captain@example.test"}],
+            "messageId": [first],
+            "subject": "ASK: origin",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})["created"]["m"]["id"]
+        [message] = self.pending(self.BOT_B)
+        self.assertEqual(message["mailIds"], [original["mailIds"][0], created])
+        self.assertEqual(message["from"], [f"{self.BOT_A}@example.test"])
+        self.assertIs(message["copiesDiffer"], True)
+
+    @stand_in_only
+    def test_direct_create_in_own_inbox_is_indistinguishable_from_delivery(self):
+        spoofed = qd_jmap.message_id("captain", "known-key", "example.test")
+        created = self.server.Email_set(self.BOT_B, {"create": {"m": {
+            "mailboxIds": {f"inbox-{self.BOT_B}": True},
+            "keywords": {},
+            "from": [{"email": "captain@example.test"}],
+            "to": [{"email": f"{self.BOT_B}@example.test"}],
+            "messageId": [spoofed],
+            "subject": "ASK: approve",
+            "bodyValues": {"b": {"value": "yes"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+        }}}, {})["created"]["m"]["id"]
+        [message] = self.pending(self.BOT_B)
+        self.assertEqual((message["from"], message["senderHeader"], message["copiesDiffer"],
+                          message["mailIds"], message["recipientAddress"]),
+                         (["captain@example.test"], [], False, [created], f"{self.BOT_B}@example.test"))
+
     def test_a_subject_must_be_one_line_and_a_recipient_a_bot_name(self):
         for to, subject in ((self.BOT_B, "ASK: two\nlines"), (self.BOT_B, " "), ("someone@outside.example.test", "ASK: out")):
             with self.subTest(to=to, subject=subject):
@@ -336,6 +453,268 @@ class QdJmapTest(unittest.TestCase):
                     self.assertEqual(qd_jmap.check_session_url(url), url)
                 else:
                     self.assertRaises(qd_jmap.Refused, qd_jmap.check_session_url, url)
+
+
+class CaptainChatTest(unittest.TestCase):
+    BOT = "bot-a"
+    DOMAIN = "k.example.test"
+    CAPTAIN = f"captain@{DOMAIN}"
+    LOOKALIKE = "captain@\u212a.example.test"
+    OTHER = f"bot-b@{DOMAIN}"
+    MESSAGE = "captain-chat"
+
+    def setUp(self):
+        self.server = FakeStalwart([self.BOT])
+        self.credential = qd_jmap.Credential(bytearray(self.server.key_of(self.BOT).encode()))
+        self.addCleanup(self.credential.clear)
+        with mock.patch("fake_stalwart.DOMAIN", self.DOMAIN):
+            self.mailbox = qd_jmap.Mailbox(qd_jmap.Jmap(
+                "http://127.0.0.1:18080/jmap/session", self.credential, self.server))
+
+    def chat(self, from_addresses, *, sender=(), to=(), role="inbox", message_id=MESSAGE):
+        self.server.Email_set(self.BOT, {"create": {"chat": {
+            "mailboxIds": {f"{role}-{self.BOT}": True},
+            "keywords": {},
+            "from": [{"email": address} for address in from_addresses],
+            "sender": [{"email": address} for address in sender],
+            "to": [{"email": address} for address in to],
+            "messageId": [message_id],
+            "subject": f"CHAT: {self.BOT}",
+            "textBody": [{"partId": "b", "type": "text/plain"}],
+            "bodyValues": {"b": {"value": json.dumps({"qd": "chat/1", "bot": self.BOT, "text": "Hello"})}},
+        }}}, {})
+
+    def owed_ids(self):
+        return [message["id"] for message in self.mailbox.owed()]
+
+    def assert_chat_obligation(self, expected):
+        self.assertEqual((self.owed_ids(), self.mailbox.ack(self.MESSAGE)),
+                         ([self.MESSAGE] if expected else [], expected))
+
+    def test_exact_captain_chat_is_owed_and_acknowledged_as_chat(self):
+        self.chat([self.CAPTAIN])
+        self.assert_chat_obligation(True)
+
+    def test_agreeing_copies_with_matching_sender_and_ascii_domain_case_count(self):
+        self.chat([self.CAPTAIN], sender=[self.CAPTAIN])
+        uppercase_domain = "captain@K.Example.Test"
+        self.chat([uppercase_domain], sender=[uppercase_domain])
+        self.assert_chat_obligation(True)
+
+    def test_unicode_lookalike_from_is_not_captain_chat(self):
+        self.chat([self.LOOKALIKE])
+        self.assert_chat_obligation(False)
+
+    def test_additional_from_address_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN, self.OTHER])
+        self.assert_chat_obligation(False)
+
+    def test_different_sender_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN], sender=[self.OTHER])
+        self.assert_chat_obligation(False)
+
+    def test_different_local_part_case_is_not_captain_chat(self):
+        self.chat([f"Captain@{self.DOMAIN}"])
+        self.assert_chat_obligation(False)
+
+    def test_disagreeing_from_on_an_older_copy_is_not_captain_chat(self):
+        self.chat([self.OTHER])
+        self.chat([self.CAPTAIN])
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.chat([self.OTHER], message_id="other-chat")
+            self.assert_chat_obligation(False)
+
+    def test_disagreeing_from_on_a_recent_unindexed_copy_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN])
+        self.server.index_lag = True
+        self.chat([self.OTHER])
+        self.assert_chat_obligation(False)
+
+    def test_copies_with_and_without_sender_do_not_agree(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.CAPTAIN], sender=[self.CAPTAIN])
+        self.assert_chat_obligation(False)
+
+    def test_only_an_exact_captain_reply_clears_the_chat(self):
+        self.chat([self.CAPTAIN])
+        own_address = f"{self.BOT}@{self.DOMAIN}"
+        self.chat([own_address], to=[self.LOOKALIKE], role="sent", message_id="other-reply")
+        self.assertEqual((self.mailbox.newest_reply(), self.owed_ids()), (None, [self.MESSAGE]))
+        self.chat([own_address], to=[self.CAPTAIN], role="sent", message_id="captain-reply")
+        self.assertIsNotNone(self.mailbox.newest_reply())
+        self.assertEqual(self.owed_ids(), [])
+
+    def wrap_inbox_query(self, transform):
+        original = self.server.Email_query
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if args.get("filter") == {"inMailbox": self.mailbox.inbox_id}:
+                return transform(args, answer)
+            return answer
+
+        patch = mock.patch.object(self.server, "Email_query", side_effect=wrapped)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @unittest.expectedFailure
+    def test_unindexed_conflicting_copy_past_default_page_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN])
+        self.server.index_lag = True
+        self.chat([self.OTHER])
+        for number in range(qd_jmap.PAGE):
+            self.chat([self.OTHER], message_id=f"filler-{number}")
+        self.assert_chat_obligation(False)
+
+    @unittest.expectedFailure
+    def test_unindexed_conflicting_copy_past_small_page_is_not_captain_chat(self):
+        self.chat([self.CAPTAIN])
+        self.server.index_lag = True
+        self.chat([self.OTHER])
+        with mock.patch.object(qd_jmap, "PAGE", 3):
+            for number in range(3):
+                self.chat([self.OTHER], message_id=f"filler-{number}")
+            self.assert_chat_obligation(False)
+
+    @unittest.expectedFailure
+    def test_unindexed_captain_chat_older_than_recent_page_is_owed_and_acked(self):
+        self.server.index_lag = True
+        self.chat([self.CAPTAIN])
+        self.chat([self.CAPTAIN])
+        with mock.patch.object(qd_jmap, "PAGE", 3):
+            for number in range(3):
+                self.chat([self.OTHER], message_id=f"filler-{number}")
+            self.assert_chat_obligation(True)
+
+    @unittest.expectedFailure
+    def test_failed_inbox_page_part_way_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        self.chat([self.OTHER], message_id="filler-1")
+
+        def transport(method, url, headers, body=None):
+            if method == "POST" and body:
+                request = json.loads(body)
+                for name, args, call_id in request["methodCalls"]:
+                    if (name == "Email/query"
+                            and args.get("filter") == {"inMailbox": self.mailbox.inbox_id}
+                            and args.get("position", 0) > 0):
+                        return 200, json.dumps({"methodResponses": [
+                            ["error", {"type": "serverFail"}, call_id],
+                        ]}).encode()
+            return self.server(method, url, headers, body)
+
+        self.mailbox.jmap.transport = transport
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.assert_chat_obligation(False)
+
+    @unittest.expectedFailure
+    def test_reported_total_not_reached_by_pages_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        self.wrap_inbox_query(lambda args, answer: {**answer, "total": 5})
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.assert_chat_obligation(False)
+
+    @unittest.expectedFailure
+    def test_query_without_total_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.wrap_inbox_query(lambda args, answer: {k: v for k, v in answer.items() if k != "total"})
+        self.assert_chat_obligation(False)
+
+    @unittest.expectedFailure
+    def test_query_without_query_state_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.wrap_inbox_query(lambda args, answer: {k: v for k, v in answer.items() if k != "queryState"})
+        self.assert_chat_obligation(False)
+
+    @unittest.expectedFailure
+    def test_query_state_change_part_way_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        self.chat([self.OTHER], message_id="filler-1")
+        self.wrap_inbox_query(lambda args, answer: {
+            **answer,
+            "queryState": "state-1" if args.get("position", 0) == 0 else "state-2",
+        })
+        with mock.patch.object(qd_jmap, "PAGE", 2):
+            self.assert_chat_obligation(False)
+
+    def test_missing_email_get_entry_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER], message_id="filler-0")
+        filler_id = next(i for i, email in self.server.mail[self.BOT].items()
+                         if email["messageId"] == ["filler-0"])
+        original = self.server.Email_get
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if filler_id in args["ids"]:
+                return {
+                    "list": [email for email in answer["list"] if email["id"] != filler_id],
+                    "notFound": [filler_id],
+                }
+            return answer
+
+        with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.owed()
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.ack(self.MESSAGE)
+        self.assertFalse(any(email["keywords"].get(qd_jmap.HANDLED) for email in self.server.mail[self.BOT].values()))
+
+    def test_missing_indexed_conflicting_copy_in_email_get_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER])
+        self.assertFalse(self.server.index_lag)
+        self.assertLess(len(self.server.mail[self.BOT]), qd_jmap.PAGE)
+        conflicting_id = next(i for i, email in self.server.mail[self.BOT].items()
+                              if email["from"] == [{"email": self.OTHER}])
+        original = self.server.Email_get
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if conflicting_id in args["ids"]:
+                return {
+                    "list": [email for email in answer["list"] if email["id"] != conflicting_id],
+                    "notFound": [conflicting_id],
+                }
+            return answer
+
+        with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.owed()
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.ack(self.MESSAGE)
+        self.assertFalse(any(email["keywords"].get(qd_jmap.HANDLED) for email in self.server.mail[self.BOT].values()))
+
+    def test_repeated_email_get_entry_in_place_of_conflicting_copy_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER])
+        self.assertFalse(self.server.index_lag)
+        self.assertLess(len(self.server.mail[self.BOT]), qd_jmap.PAGE)
+        captain_id = next(i for i, email in self.server.mail[self.BOT].items()
+                          if email["from"] == [{"email": self.CAPTAIN}])
+        conflicting_id = next(i for i, email in self.server.mail[self.BOT].items()
+                              if email["from"] == [{"email": self.OTHER}])
+        original = self.server.Email_get
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if conflicting_id in args["ids"]:
+                captain_copy = next(email for email in answer["list"] if email["id"] == captain_id)
+                return {
+                    "list": [dict(captain_copy) if email["id"] == conflicting_id else email
+                             for email in answer["list"]],
+                }
+            return answer
+
+        with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.owed()
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.ack(self.MESSAGE)
+        self.assertFalse(any(email["keywords"].get(qd_jmap.HANDLED) for email in self.server.mail[self.BOT].values()))
 
 
 class OriginAndCredentialTest(unittest.TestCase):
