@@ -1,0 +1,34 @@
+[Unit]
+Description=Quarterdeck webhook sender for %i
+Requires=qd-wake-sender@%i.socket qd-wake-broker.socket
+After=qd-wake-sender@%i.socket qd-wake-broker.socket
+
+[Service]
+Type=simple
+User=qdw-%i
+Group=qdw-%i
+SupplementaryGroups=qd-wake-senders
+WorkingDirectory=/usr/local/lib/qd-wake
+ExecStart=/usr/bin/python3 -B -m sender.service --bot %i
+LoadCredential=outbound:/etc/quarterdeck/secrets/wake-sender/%i
+Sockets=qd-wake-sender@%i.socket
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+InaccessiblePaths=/etc/quarterdeck/secrets /var/lib/qd-wake-verify /var/lib/qd-wake-broker -/var/spool/qd-notify
+UMask=0077
+Restart=on-failure
+RestartSec=120
+StandardOutput=journal
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

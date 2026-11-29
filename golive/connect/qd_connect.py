@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator, Protocol
 from urllib.parse import urlsplit
 
 import qd_jmap
+from adapter_registry import RegistryFailure, load_target
 from signup_flow import confirmation_mac
 
 
@@ -63,6 +64,22 @@ CARD_FIELDS = frozenset(
 
 class ConnectRefused(RuntimeError):
     pass
+
+
+class NamedRefusal(ConnectRefused):
+    line: str
+
+
+class FoldersTooOpen(NamedRefusal):
+    line = "qd: connect folders too open (folders 0700, files 0600)"
+
+
+class ConfigInvalid(NamedRefusal):
+    line = "qd: connect configuration is invalid"
+
+
+class KeyUnreadable(NamedRefusal):
+    line = "qd: connect key could not be read"
 
 
 class KeyAdapter(Protocol):
@@ -681,6 +698,19 @@ class PublicJoinClient:
             clear(body)
 
 
+def _too_open(path: Path, *, folder: bool) -> bool:
+    try:
+        details = os.lstat(path)
+    except OSError:
+        return False
+    kind = stat.S_ISDIR(details.st_mode) if folder else stat.S_ISREG(details.st_mode)
+    return kind and (
+        details.st_uid != os.getuid()
+        or bool(stat.S_IMODE(details.st_mode) & 0o077)
+        or (not folder and details.st_nlink != 1)
+    )
+
+
 class FileV1Adapter:
     def __init__(
         self,
@@ -769,18 +799,35 @@ class FileV1Adapter:
             if process.stdin is not None and not process.stdin.closed:
                 process.stdin.close()
 
+    def _setup_too_open(self) -> bool:
+        if _too_open(Path(self.registry), folder=False):
+            return True
+        try:
+            target = load_target(self.registry, self.bot_name, self.entry)
+        except RegistryFailure:
+            return False
+        return (
+            _too_open(target.pointer.parent, folder=True)
+            or _too_open(target.pointer, folder=False)
+            or _too_open(target.root, folder=True)
+            or _too_open(target.root / target.item, folder=False)
+        )
+
     def read(self) -> bytearray:
         argv, environment, cwd = self.invocation("read")
-        process = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=environment,
-            cwd=cwd,
-            close_fds=True,
-            start_new_session=True,
-        )
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=environment,
+                cwd=cwd,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise KeyUnreadable("file-v1 could not start") from error
         key = bytearray(MAX_API_KEY_BYTES + 1)
         size = 0
         try:
@@ -793,12 +840,15 @@ class FileV1Adapter:
                         break
                     size += got
             process.stdout.close()
-            if self._wait(process) != 0 or size > MAX_API_KEY_BYTES:
-                raise ConnectRefused("file-v1 refused the read")
+            status = self._wait(process)
+            if status != 0 and self._setup_too_open():
+                raise FoldersTooOpen("file-v1 refused the read")
+            if status != 0 or size > MAX_API_KEY_BYTES:
+                raise KeyUnreadable("file-v1 refused the read")
             del key[size:]
             validate_api_key(key)
             return key
-        except Exception:
+        except Exception as error:
             clear(key)
             if process.poll() is None:
                 process.terminate()
@@ -807,7 +857,9 @@ class FileV1Adapter:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
-            raise
+            if isinstance(error, NamedRefusal):
+                raise
+            raise KeyUnreadable("file-v1 refused the read") from error
         finally:
             if process.stdout is not None and not process.stdout.closed:
                 process.stdout.close()
@@ -1008,16 +1060,17 @@ def _read_private_config(path: Path) -> bytes:
             os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
         )
     except OSError as error:
-        raise ConnectRefused("connect configuration is invalid") from error
+        raise ConfigInvalid("connect configuration is invalid") from error
     try:
         details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode):
+            raise ConfigInvalid("connect configuration is invalid")
         if (
-            not stat.S_ISREG(details.st_mode)
-            or details.st_uid != os.geteuid()
+            details.st_uid != os.geteuid()
             or stat.S_IMODE(details.st_mode) & 0o077
             or details.st_nlink != 1
         ):
-            raise ConnectRefused("connect configuration is invalid")
+            raise FoldersTooOpen("connect configuration is invalid")
         content = bytearray()
         while len(content) <= MAX_CONFIG_BYTES:
             chunk = os.read(
@@ -1028,11 +1081,11 @@ def _read_private_config(path: Path) -> bytes:
                 break
             content.extend(chunk)
     except OSError as error:
-        raise ConnectRefused("connect configuration is invalid") from error
+        raise ConfigInvalid("connect configuration is invalid") from error
     finally:
         os.close(descriptor)
     if len(content) > MAX_CONFIG_BYTES:
-        raise ConnectRefused("connect configuration is invalid")
+        raise ConfigInvalid("connect configuration is invalid")
     return bytes(content)
 
 
@@ -1040,7 +1093,7 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
     try:
         document = json.loads(_read_private_config(Path(path)))
     except (UnicodeDecodeError, ValueError) as error:
-        raise ConnectRefused("connect configuration is invalid") from error
+        raise ConfigInvalid("connect configuration is invalid") from error
     if (
         not isinstance(document, dict)
         or set(document) != {"format", "session", "join", "adapter"}
@@ -1048,7 +1101,7 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
         or not isinstance(document.get("session"), str)
         or not isinstance(document.get("join"), str)
     ):
-        raise ConnectRefused("connect configuration is invalid")
+        raise ConfigInvalid("connect configuration is invalid")
     adapter = document.get("adapter")
     if (
         not isinstance(adapter, dict)
@@ -1056,15 +1109,18 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
         or adapter.get("name") != "file-v1"
         or any(not isinstance(value, str) for value in adapter.values())
     ):
-        raise ConnectRefused("connect adapter configuration is invalid")
-    qd_jmap.check_session_url(document["session"])
-    PublicJoinClient(document["join"])
-    FileV1Adapter(
-        adapter["executable"],
-        adapter["registry"],
-        adapter["bot"],
-        adapter["entry"],
-    )
+        raise ConfigInvalid("connect adapter configuration is invalid")
+    try:
+        qd_jmap.check_session_url(document["session"])
+        PublicJoinClient(document["join"])
+        FileV1Adapter(
+            adapter["executable"],
+            adapter["registry"],
+            adapter["bot"],
+            adapter["entry"],
+        )
+    except (ConnectRefused, qd_jmap.Refused) as error:
+        raise ConfigInvalid("connect configuration is invalid") from error
     return document
 
 

@@ -1,0 +1,1 @@
+iifname "qd-svc0" ip saddr 192.0.2.3 ip daddr 192.0.2.2 tcp dport 8877 accept

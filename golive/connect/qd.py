@@ -103,6 +103,9 @@ def main(
     except qd_connect.MailRefused as refusal:
         print(refusal.text("cli"), file=sys.stderr)
         return 2
+    except qd_connect.NamedRefusal as refusal:
+        print(refusal.line, file=sys.stderr)
+        return 2
     except Exception:
         print(PUBLIC_FAILURE, file=sys.stderr)
         return 2

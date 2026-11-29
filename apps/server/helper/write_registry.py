@@ -79,9 +79,9 @@ def _validate(document: dict[str, object]) -> None:
     projects = document.get("projects")
     if (
         not isinstance(steward, str)
-        or stalwart_admin.BOT_NAME.fullmatch(steward) is None
+        or not stalwart_admin.is_bot_name(steward)
         or not isinstance(captain, str)
-        or stalwart_admin.BOT_NAME.fullmatch(captain) is None
+        or not stalwart_admin.is_bot_name(captain)
         or steward == captain
         or not isinstance(projects, dict)
         or not projects
@@ -91,7 +91,7 @@ def _validate(document: dict[str, object]) -> None:
             or "\n" in project
             or "\r" in project
             or not isinstance(lead, str)
-            or stalwart_admin.BOT_NAME.fullmatch(lead) is None
+            or not stalwart_admin.is_bot_name(lead)
             for project, lead in projects.items()
         )
     ):

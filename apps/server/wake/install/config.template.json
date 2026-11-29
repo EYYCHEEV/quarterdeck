@@ -1,0 +1,21 @@
+{
+  "mail_address": "REPLACE-with-the-mail-network-address",
+  "mail_subnet": "REPLACE-with-the-mail-network-subnet",
+  "resolver": "REPLACE-with-the-resolver-address",
+  "broker_uid": 0,
+  "port": 0,
+  "bots": ["bot-a", "bot-b", "bot-c"],
+  "intake_url": "REPLACE-with-http://mail-address:port/wake",
+  "restart_command": [],
+  "stalwart_inbound_file": "REPLACE-with-the-mail-copy-folder/inbound",
+  "mail_container": "REPLACE",
+  "helper_container": "REPLACE",
+  "compose_project": "REPLACE",
+  "helper_service": "REPLACE",
+  "helper_image_id": "sha256:REPLACE",
+  "mail_copy_dir": "REPLACE",
+  "compose_files": [],
+  "stalwart_address": "REPLACE-with-the-mail-server-address",
+  "recipients": {},
+  "classes": {}
+}

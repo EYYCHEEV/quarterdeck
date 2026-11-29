@@ -33,6 +33,7 @@ APP_FOLDERS = (
     ("golive/approval", (SERVER / "approval", DEPLOY / "approval")),
     ("golive/shared", (SERVER / "shared",)),
     ("golive/door", (SERVER / "door",)),
+    ("golive/copier", (SERVER / "copier",)),
     ("golive/containers", (DEPLOY / "containers",)),
     ("golive/first_start", (DEPLOY / "first_start",)),
     ("golive/helper", (SERVER / "helper", DEPLOY / "helper")),
@@ -185,6 +186,11 @@ def suites(root):
             discover,
         ),
         "door": (app / "golive" / "door", paths(app, "golive/door"), discover),
+        "copier": (
+            app / "golive" / "copier",
+            paths(app, "golive/copier", "qd-mail-stalwart") + ":" + str(SERVER / "wake"),
+            discover,
+        ),
         "shared": (app / "golive" / "shared", paths(app, "golive/shared"), discover),
         "integration": (
             app / "golive" / "integration",
@@ -198,6 +204,7 @@ def suites(root):
         ),
         "api-mail-v1": (SERVER / "api" / "mail-v1", paths(qd_web, "qd-web", "."), discover),
         "package-guard": (DEPLOY, str(DEPLOY), ["test_package_guard"]),
+        "wake": (REPOSITORY, str(SERVER / "wake"), ["discover", "-s", str(SERVER / "wake" / "tests"), "-p", "test_*.py"]),
     }
 
 
@@ -239,6 +246,7 @@ def run_all(root, args):
     extra = {
         "QD_SAMPLES": str(SERVER / "api" / "chat-v2" / "samples"),
         "QD_WEB": str(root / "qd-web"),
+        "TMPDIR": tempfile.gettempdir(),
     }
     failed = 0
     for name in chosen:

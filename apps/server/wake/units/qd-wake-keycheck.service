@@ -1,0 +1,21 @@
+[Unit]
+Description=Quarterdeck wake key pair check
+Before=qd-wake-intake.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/lib/qd-wake/wake_key.py keycheck
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/quarterdeck/secrets/wake-intake /etc/quarterdeck/secrets/wake-mail /etc/quarterdeck/wake
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+StandardOutput=journal
+StandardError=null

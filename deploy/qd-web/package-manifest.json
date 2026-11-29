@@ -16,7 +16,7 @@
     "chat_api.py": "e4dc66165c774e443a1a847173336d8602e09e961793b08a513ae1635cda2c35",
     "checker_adapter.py": "cdfe31b63c432e631a0d51d8b4620b2fb11af4c913ad1a9a375b92700e92ec25",
     "compose-fragment.json": "4121ec16737c41c91d9dc762feca256752a424b3566c30cb311dca51426a86f4",
-    "door_policy.py": "6a5f8c6dd5ed260e6949b3b0734aaa2eec9b0056178cd051bbbefcae3dc8352a",
+    "door_policy.py": "a62e47ae77b308e3c173c674bbb5eecbd3e6464f1e873b900c63495b0de253c4",
     "invite_prompt.py": "1eae9edfef7f7d6da9458ed6389bb6ba0217d15527e6324155438a569223f9e5",
     "live.py": "bd5d3d78649689159e95877307ad7f0d865fc3b5d0c3c3c2f5da782f5d130f2a",
     "mail_api.py": "8c429b9d9b67989b796cd145398783dc5a3f89e730da02774c74e698fda546b8",

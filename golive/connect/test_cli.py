@@ -159,7 +159,7 @@ class CliTests(unittest.TestCase):
                 qd.main(["--config", "/absent-folder-for-test/absent-settings.json", "wait", "--timeout", "0"]),
                 2,
             )
-        self.assertEqual(error.getvalue(), "qd: request could not be completed\n")
+        self.assertEqual(error.getvalue(), "qd: connect configuration is invalid\n")
         self.assertNotIn("absent", error.getvalue())
         self.assertEqual(output.getvalue(), "")
 
