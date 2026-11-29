@@ -640,7 +640,6 @@ class CaptainChatTest(unittest.TestCase):
         with mock.patch.object(qd_jmap, "PAGE", 2):
             self.assert_chat_obligation(False)
 
-    @unittest.expectedFailure
     def test_missing_email_get_entry_fails_closed(self):
         self.chat([self.CAPTAIN])
         self.chat([self.OTHER], message_id="filler-0")
@@ -658,7 +657,64 @@ class CaptainChatTest(unittest.TestCase):
             return answer
 
         with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
-            self.assert_chat_obligation(False)
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.owed()
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.ack(self.MESSAGE)
+        self.assertFalse(any(email["keywords"].get(qd_jmap.HANDLED) for email in self.server.mail[self.BOT].values()))
+
+    def test_missing_indexed_conflicting_copy_in_email_get_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER])
+        self.assertFalse(self.server.index_lag)
+        self.assertLess(len(self.server.mail[self.BOT]), qd_jmap.PAGE)
+        conflicting_id = next(i for i, email in self.server.mail[self.BOT].items()
+                              if email["from"] == [{"email": self.OTHER}])
+        original = self.server.Email_get
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if conflicting_id in args["ids"]:
+                return {
+                    "list": [email for email in answer["list"] if email["id"] != conflicting_id],
+                    "notFound": [conflicting_id],
+                }
+            return answer
+
+        with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.owed()
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.ack(self.MESSAGE)
+        self.assertFalse(any(email["keywords"].get(qd_jmap.HANDLED) for email in self.server.mail[self.BOT].values()))
+
+    def test_repeated_email_get_entry_in_place_of_conflicting_copy_fails_closed(self):
+        self.chat([self.CAPTAIN])
+        self.chat([self.OTHER])
+        self.assertFalse(self.server.index_lag)
+        self.assertLess(len(self.server.mail[self.BOT]), qd_jmap.PAGE)
+        captain_id = next(i for i, email in self.server.mail[self.BOT].items()
+                          if email["from"] == [{"email": self.CAPTAIN}])
+        conflicting_id = next(i for i, email in self.server.mail[self.BOT].items()
+                              if email["from"] == [{"email": self.OTHER}])
+        original = self.server.Email_get
+
+        def wrapped(bot, args, created):
+            answer = original(bot, args, created)
+            if conflicting_id in args["ids"]:
+                captain_copy = next(email for email in answer["list"] if email["id"] == captain_id)
+                return {
+                    "list": [dict(captain_copy) if email["id"] == conflicting_id else email
+                             for email in answer["list"]],
+                }
+            return answer
+
+        with mock.patch.object(self.server, "Email_get", side_effect=wrapped):
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.owed()
+            with self.assertRaises(qd_jmap.MailFailed):
+                self.mailbox.ack(self.MESSAGE)
+        self.assertFalse(any(email["keywords"].get(qd_jmap.HANDLED) for email in self.server.mail[self.BOT].values()))
 
 
 class OriginAndCredentialTest(unittest.TestCase):
