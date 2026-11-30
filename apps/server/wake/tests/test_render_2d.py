@@ -233,3 +233,35 @@ class Rendering(SafeTest):
         self.assertEqual(calls, [MAIL_BASE[:-1] + [trial_path, "config", "--quiet"], HELPER_BASE + ["config", "--quiet"]])
         for arguments in calls:
             self.assertNotIn(LOOK["overlay_path"], arguments)
+
+    def test_a_mail_set_that_names_one_path_twice_is_refused(self):
+        first = LOOK["files"][0]
+        for second in (first, dict(first, sha256="77" * 32)):
+            with self.subTest(second=second):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, files=[first, second]))
+                self.assertEqual(caught.exception.category, "4xx")
+
+    def test_a_helper_set_that_names_one_path_twice_is_refused(self):
+        first = LOOK["helper_files"][0]
+        for second in (first, dict(first, sha256="77" * 32)):
+            with self.subTest(second=second):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, helper_files=[first, second]))
+                self.assertEqual(caught.exception.category, "4xx")
+
+    def test_an_overlay_path_that_the_mail_set_also_names_is_refused(self):
+        real_sum = hashlib.sha256(self.module.render(LOOK)["overlay"].encode()).hexdigest()
+        for digest in ("88" * 32, real_sum):
+            with self.subTest(digest=digest):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, files=LOOK["files"] + [{"path": LOOK["overlay_path"], "sha256": digest}]))
+                self.assertEqual(caught.exception.category, "4xx")
+
+    def test_an_overlay_path_that_the_helper_set_also_names_is_refused(self):
+        real_sum = hashlib.sha256(self.module.render(LOOK)["overlay"].encode()).hexdigest()
+        for digest in ("88" * 32, real_sum):
+            with self.subTest(digest=digest):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, helper_files=LOOK["helper_files"] + [{"path": LOOK["overlay_path"], "sha256": digest}]))
+                self.assertEqual(caught.exception.category, "4xx")
