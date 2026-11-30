@@ -20,10 +20,10 @@ test("rows with no quiet one come back in their order, and the list given is lef
   assert.deepEqual(quietFirst([]), []);
 });
 
-test("the line names the bot, the hour and the time of the first unanswered message in the app's time words", () => {
-  assert.equal(quietText("Alba", "2026-11-06T09:12:00-05:00", at("06", "11:00")), "No answer from Alba for 1 hour (since 9:12 AM). Check Alba's setup.");
-  assert.equal(quietText("Alba", "2026-11-05T09:12:00-05:00", at("06", "11:00")), "No answer from Alba for 1 hour (since Thu 9:12 AM). Check Alba's setup.");
-  assert.equal(quietText("Dr. Kivo", "2026-11-02T09:12:00-05:00", at("11", "11:00")), "No answer from Dr. Kivo for 1 hour (since Nov 2, 9:12 AM). Check Dr. Kivo's setup.");
+test("the line names the bot, the hour and the time of the first unanswered message in the app's time words, labelled ET", () => {
+  assert.equal(quietText("Alba", "2026-11-06T09:12:00-05:00", at("06", "11:00")), "No answer from Alba for 1 hour (since 9:12 AM ET). Check Alba's setup.");
+  assert.equal(quietText("Alba", "2026-11-05T09:12:00-05:00", at("06", "11:00")), "No answer from Alba for 1 hour (since Thu 9:12 AM ET). Check Alba's setup.");
+  assert.equal(quietText("Dr. Kivo", "2026-11-02T09:12:00-05:00", at("11", "11:00")), "No answer from Dr. Kivo for 1 hour (since Nov 2, 9:12 AM ET). Check Dr. Kivo's setup.");
 });
 
 test("the banner and the tab title word the quiet commander as the new message ones word a new message", () => {

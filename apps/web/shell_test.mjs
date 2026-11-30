@@ -6875,7 +6875,7 @@ it("Server Chat: a row with unread true shows its dot, and a newer message from 
 });
 
 const quietRow = (row, quiet) => (row.bot.id === "alba" && quiet ? { ...row, quiet: { since: "2026-11-06T00:05:00-05:00" } } : row);
-const QUIET_WORDS = "No answer from alba for 1 hour (since 12:05 AM). Check alba's setup.";
+const QUIET_WORDS = "No answer from alba for 1 hour (since 12:05 AM ET). Check alba's setup.";
 
 it("Server Chat: a row with quiet shows No answer for 1 hour with its time on its row and first in its thread, and sorts to the top", MAC, async (p) => {
   await serverBuildChat(p, { rows: () => chatPayload("rows.json").map((row) => quietRow(row, true)) });
