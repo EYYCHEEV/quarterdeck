@@ -35,11 +35,12 @@ test("a list of rows parses with its bot, preview, time, last id and unread", as
   ]);
 });
 
-test("the contract's rows sample parses with unread true and a rev, and a row without rev has none", async () => {
+test("the contract's rows sample parses with unread true, a rev and a quiet time, and a row without rev has none", async () => {
   const { parseChatRows } = await load();
   assert.deepEqual(parseChatRows(sample("rows.json")), [
     { bot: { id: "bot-a", note: "" }, preview: "Looking at it now.", at: "2026-11-06T15:45:00-05:00", last: "Mb0a4", unread: true, rev: 42 },
     { bot: { id: "bot-b", note: "" }, preview: "", at: "", last: "", unread: false, rev: 7 },
+    { bot: { id: "bot-c", note: "" }, preview: "Are you still there?", at: "2026-11-06T11:15:00-05:00", last: "Mc9d2", unread: false, rev: 91, quiet: "2026-11-06T10:00:00-05:00" },
   ]);
   assert.equal("rev" in parseChatRows([row("steward")])[0], false);
 });
@@ -60,6 +61,31 @@ test("a row with no bot id, a preview that is not text, an unread that is not a 
   assert.throws(() => parseChatRows([row("steward", "m1", { at: 5 })]), unreadable);
   for (const unread of ["yes", 1, null, undefined]) assert.throws(() => parseChatRows([row("steward", "m1", { unread })]), unreadable, String(unread));
   for (const rev of [-1, 1.5, "7", null, Number.NaN, 2 ** 60]) assert.throws(() => parseChatRows([row("steward", "m1", { rev })]), unreadable, String(rev));
+});
+
+test("a row with quiet carries the time of the oldest unanswered message, and a row without it has no quiet key", async () => {
+  const { parseChatRows } = await load();
+  const since = "2026-11-06T10:00:00-05:00";
+  const [quiet, plain] = parseChatRows([row("alba", "m1", { quiet: { since } }), row("iris")]);
+  assert.equal(quiet.quiet, since);
+  assert.equal("quiet" in plain, false);
+});
+
+test("a quiet field that is not a record with a real time is unreadable, and other keys inside it are ignored", async () => {
+  const { parseChatRows } = await load();
+  const since = "2026-11-06T10:00:00-05:00";
+  assert.equal(parseChatRows([row("alba", "m1", { quiet: { since, more: 1 } })])[0].quiet, since);
+  for (const quiet of [null, since, 5, [], {}, { since: "" }, { since: 5 }, { since: null }, { since: "soon" }]) assert.throws(() => parseChatRows([row("alba", "m1", { quiet })]), unreadable, JSON.stringify(quiet));
+});
+
+test("the list's rows carry quiet to the screen and put the quiet rows first, each group in the server's order", async () => {
+  const { parseChatRows, rowsOf } = await load();
+  const early = "2026-11-06T09:00:00-05:00";
+  const late = "2026-11-06T10:00:00-05:00";
+  const rows = rowsOf(parseChatRows([row("iris"), row("alba", "m1", { quiet: { since: late } }), row("dale"), row("kai", "m1", { quiet: { since: early } })]));
+  assert.deepEqual(rows.map((one) => one.bot.id), ["alba", "kai", "iris", "dale"]);
+  assert.deepEqual(rows.map((one) => one.quiet), [late, early, undefined, undefined]);
+  assert.equal("quiet" in rows[2], false);
 });
 
 test("the chat list is a bare list of rows with no file limits, or chats with fileLimits, and any other shape is unreadable", async () => {

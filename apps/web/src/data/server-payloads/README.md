@@ -72,7 +72,7 @@ Token rule for chat: a chat send and a mark-read may spend a token from an earli
 
 `chat/v2/` holds the ten files of the chat contract v2 samples, kept as written. `SHA256SUMS` lists the sha256 of each file; check them with `sha256sum -c SHA256SUMS` inside that folder. Do not edit the files without updating the sums. `chat_client_test.mjs` reads them.
 
-- `rows.json`: two rows, one with `unread: true` and `rev` 42, one empty with `rev` 7.
+- `rows.json`: three rows, one with `unread: true` and `rev` 42, one empty with `rev` 7, and one quiet commander with `rev` 91 and `quiet.since`, the time of the oldest message with no answer.
 - `thread-filled.json`: every field: `rev`, `features` (quote, read, seen, working, files), a message quote, a card quote, two file lists, `seenUpTo`, `seenAt`, `working` and `firstUnread`.
 - `thread-r5-empty-values.json`: the contract's exact empty values; the client must read it to the same screen state as before.
 - `read-request.json` and `read-answer.json`: `POST /captain/api/chat/read` with `{bot, upTo, csrf}` and its answer, exactly `{csrf, freshUntil}`. `freshUntil` is a number, as in every send answer.
