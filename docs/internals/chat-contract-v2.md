@@ -2,7 +2,7 @@
 
 The agreed contract between the server (`apps/server/qd-web`) and the web app (`apps/web`) for chat v2: quotes, read marks, seen and working state, files, a fast sync read and bot display names. It is a design note. The server's routes and limits are in `apps/server/qd-web/README.md`.
 
-Filled samples that follow this contract are in `apps/server/api/chat-v2/samples/` (10 files with a `SHA256SUMS` index). The web app keeps byte-identical copies in `apps/web/src/data/server-payloads/chat/v2/`. They cover a thread with every field, a thread with the exact empty values below, rows with `unread: true` and `rev`, both quote kinds on send, files, the mark-read request and answer, and the two mail bodies. `freshUntil` is a number of seconds, as in the send answer.
+Filled samples that follow this contract are in `apps/server/api/chat-v2/samples/` (10 files with a `SHA256SUMS` index). The web app keeps byte-identical copies in `apps/web/src/data/server-payloads/chat/v2/`. They cover a thread with every field, a thread with the exact empty values below, rows with `unread: true`, `rev` and `quiet`, both quote kinds on send, files, the mark-read request and answer, and the two mail bodies. `freshUntil` is a number of seconds, as in the send answer.
 
 ## Rules
 
@@ -15,7 +15,7 @@ Filled samples that follow this contract are in `apps/server/api/chat-v2/samples
    - The server adds names as each part goes live: `"quote"`, `"read"` and `"cursor"` first, `"seen"` and `"working"` later, and `"files"` only after the app's attach change is live (the first v2 release reads file lists but keeps the + button and file paste off).
    - The app turns on the Quote action, the card quote, mark-read and the attach button only when that name is there. So one app release covers the whole run.
    - `features` sits on the thread answer, not the chat list. `GET /captain/api/chats` answers a bare list, and making it an object would break the older client, which ignores new keys on the thread answer.
-7. **`rev` keeps seen and working fresh.** Each chat row carries `rev`, a number that changes whenever that thread's seen mark, working state, unread mark or last message changes. The thread answer repeats it. The app re-reads the open thread only when `rev` differs. A missing `rev` means no extra reads. It may also change on a server restart, which costs one extra read. The list stays a bare array.
+7. **`rev` keeps seen and working fresh.** Each chat row carries `rev`, a number that changes whenever that thread's seen mark, working state, unread mark or last message changes, or its `quiet` field appears or clears. The thread answer repeats it. The app re-reads the open thread only when `rev` differs. A missing `rev` means no extra reads. It may also change on a server restart, which costs one extra read. The list stays a bare array.
 8. **Strict and bounded.** A malformed new field makes the thread unreadable, as every field does. So **the server never emits a malformed field**: a bot-written quote that fails its checks becomes `null`, and the message still shows.
    - "Characters" means code points. A message quote's `from` is `"captain"` or `"bot"`.
    - The app sends a quote of at most 280 code points. The server refuses the owner's quote over 280, and passes a bot's quote up to 4,000 without cutting it. The app has no length check of its own on a quote it reads; the 1,048,576 bytes it reads of one answer bound it.
@@ -42,11 +42,19 @@ Empty value first.
 |---|---|
 | Thread message | `quote: null \| {id, from, at, text} \| {cardId, version}`; `files: [] \| [file ref + url]` |
 | Thread | `seenUpTo: null \| <the owner's message id>`, `seenAt: null \| <time>`, `working: null \| {note, since, updatedAt}`, `firstUnread: null \| <bot message id>`, `features: [] \| [names]` (the mirror rule) |
-| Chat row | `unread: false \| true` (the dot), `rev` (the `rev` rule) |
+| Chat row | `unread: false \| true` (the dot), `rev` (the `rev` rule), `quiet`: absent \| `{since: <time>}` (the quiet rule below) |
 | File url | same origin, `/captain/api/files/<id>` |
 | Bot object (chat rows and thread) | `name`: absent \| a display name of 1 to 40 code points, such as "Bot A". Ids never change. |
 
 The server makes `name` from the id by the naming rule: split at hyphens, drop empty parts, capitalise each word, and spell a short fixed list of product words as written. An override list in the qd-web runtime config (`botNames`, bot id to name, set by the operator) comes first, for renames. So every bot has a `name`. The app shows `name` when present and the id otherwise. It ships in the first server release with quotes.
+
+The quiet rule. A commander's row carries `quiet: {"since": <time>}` when the owner's oldest unanswered chat message to that commander has waited 3600 seconds or more and the commander has sent no chat message after it. Otherwise the row has no `quiet` key at all. The field goes away when the commander sends any chat message.
+
+- Only a chat message from the commander ends the wait. A seen note (`chat-seen/1`) never does.
+- The hour runs from the oldest unanswered owner message after the commander's last chat message, not the newest. `since` is that message's time.
+- Times are the mail server's `receivedAt`, as `at` is, and the server compares them with its own clock.
+- Only the commanders named in the qd-web runtime config (`commanders`, a list of bot ids) can get the field. An empty or missing list turns the rule off. An id that is not in the chat list gets no row and is not an error.
+- `quiet` is part of the `rev` digest, so `rev` changes when the field appears and when it clears, and the event stream names the chats then. The field appears within 5 seconds of the hour even when no new mail has come.
 
 ## C. App to server
 
@@ -64,7 +72,8 @@ Example rows, mark-read request and answer:
 ```json
 [
   {"bot": {"id": "bot-a"}, "preview": "Looking at it now.", "at": "<time>", "last": "Mb0a4", "unread": true, "rev": 42},
-  {"bot": {"id": "bot-b"}, "preview": "", "at": "", "last": "", "unread": false, "rev": 7}
+  {"bot": {"id": "bot-b"}, "preview": "", "at": "", "last": "", "unread": false, "rev": 7},
+  {"bot": {"id": "bot-c"}, "preview": "Are you still there?", "at": "<time>", "last": "Mc9d2", "unread": false, "rev": 91, "quiet": {"since": "<time>"}}
 ]
 ```
 

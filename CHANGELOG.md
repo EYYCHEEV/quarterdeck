@@ -3,6 +3,10 @@
 All notable changes to the bot tools are listed here, newest first. Each release uses one version number for the wheel and the wake extension. While the version starts with 0, a release can change interfaces; each entry says so when it does.
 From later releases this file also lists changes to the web app and the server. Each release has one heading of the exact form `## X.Y.Z`, with nothing else on the line, because the bot-tool release workflow finds its heading by exact match. An entry says which part it changes: bot tools, app, or server.
 
+## Unreleased
+
+- Server: a commander's chat row now carries `quiet: {"since": <time>}` once the Captain's oldest unanswered chat message to that commander has waited 3600 seconds with no chat message from the commander after it. Only a chat message from the commander clears the field; a seen note does not. The rule is off unless the qd-web runtime config lists `commanders` (a list of bot ids). The row's `rev` changes when the field appears and when it clears, and the field appears within about 5 seconds of the hour even when no new mail has come, with no extra mail request. The qd-web runtime config gains the optional key `commanders`; a bad id stops the start like a bad `botNames`. This adds a chat row field (an older client ignores it).
+
 ## 0.2.4
 
 - Bot tools: the wake extension for OMP now sends fewer wakes for the same mail. Routine mail is gathered for a 60 second window that starts at the first new mail, and one notice then counts it. Mail from the Captain's sender, which includes his card answers, and mail whose subject starts with BLOCKED, HOLD, STOP or URGENT goes at once, with the pending routine mail counted in the same notice. Just before a notice goes, the extension reads the unacknowledged mail once and leaves out mail the bot has already acknowledged; if none is left, no notice goes. The notice now reads `Quarterdeck: N new mail (U urgent, R routine).` and still shows no title, sender or id. A fresh-mail notice no longer waits for the 2 minute gap; the owed-chat notice, the health notices and the 10 minute reminder are unchanged.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
@@ -25,6 +26,9 @@ class LiveUpdates:
         self,
         service: Refreshable,
         gate: StateReader | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+        due: Callable[[], float | None] | None = None,
     ) -> None:
         self.service = service
         self.version = 0
@@ -32,6 +36,9 @@ class LiveUpdates:
         self._chats = b""
         self._chats_version = 0
         self._gate = gate
+        self._clock = clock
+        self._due = due
+        self._due_at: float | None = None
         self._payload: dict[str, Any] = {}
         self._condition = threading.Condition()
         self._stop = threading.Event()
@@ -39,11 +46,17 @@ class LiveUpdates:
 
     def check_once(self) -> bool:
         if self._gate is None:
-            payload = self.service.refresh()
-        else:
-            payload = self._gate.run(self.service.refresh)
-            if payload is None:
-                return False
+            return self._publish(self.service.refresh())
+        payload = self._gate.run(self.service.refresh)
+        if payload is not None:
+            return self._publish(payload)
+        if self._due_at is not None and self._clock() >= self._due_at:
+            return self._publish(self._payload)
+        return False
+
+    def _publish(self, payload: dict[str, Any]) -> bool:
+        if self._due is not None:
+            self._due_at = self._due()
         state = {
             "cards": payload,
             "chats": self.service.chat_list(),
