@@ -11,19 +11,28 @@ from support import SafeTest
 
 ROOT = Path(__file__).parents[1]
 TEMPLATE = ROOT / "install" / "config.template.json"
-BASE = [
+MAIL_BASE = [
     "docker", "compose", "-p", "quarterdeck",
     "-f", "/srv/quarterdeck/compose.yml", "-f", "/srv/quarterdeck/compose.override.yml", "-f", "/srv/quarterdeck/compose.qd-wake.json",
+]
+HELPER_BASE = [
+    "docker", "compose", "-p", "quarterdeck",
+    "-f", "/srv/quarterdeck/helper/compose.yml", "-f", "/srv/quarterdeck/helper/compose.step13.yml",
 ]
 LOOK = {
     "project": "quarterdeck",
     "mail_service": "stalwart",
     "helper_service": "helper",
     "files": [{"path": "/srv/quarterdeck/compose.yml", "sha256": "11" * 32}, {"path": "/srv/quarterdeck/compose.override.yml", "sha256": "22" * 32}],
+    "helper_files": [{"path": "/srv/quarterdeck/helper/compose.yml", "sha256": "33" * 32}, {"path": "/srv/quarterdeck/helper/compose.step13.yml", "sha256": "44" * 32}],
     "mount_targets": ["/etc/stalwart", "/opt/stalwart"],
     "mount_path": "/run/qd-wake-mail",
     "overlay_path": "/srv/quarterdeck/compose.qd-wake.json",
 }
+
+
+def file_arguments(line):
+    return [path for flag, path in zip(line, line[1:]) if flag == "-f"]
 
 
 class ConfigTemplate(SafeTest):
@@ -93,19 +102,33 @@ class Rendering(SafeTest):
             {"services": {"stalwart": {"volumes": [{"type": "bind", "source": "/etc/quarterdeck/secrets/wake-mail", "target": "/run/qd-wake-mail", "read_only": True}]}}},
         )
 
-    def test_the_restart_recreates_the_mail_server_and_then_the_helper(self):
+    def test_the_restart_recreates_the_mail_server_from_its_files_and_the_helper_from_its_own(self):
         result = self.module.render(LOOK)
         self.assertEqual(
             result["restart_command"],
-            [BASE + ["up", "-d", "--force-recreate", "--no-deps", "stalwart"], BASE + ["up", "-d", "--force-recreate", "--no-deps", "helper"]],
+            [
+                MAIL_BASE + ["up", "-d", "--force-recreate", "--no-deps", "stalwart"],
+                HELPER_BASE + ["up", "-d", "--force-recreate", "--no-deps", "helper"],
+            ],
         )
 
-    def test_the_compose_file_list_ends_with_the_overlay_and_its_hash(self):
+    def test_two_sets_give_two_different_file_lists_and_the_helper_line_has_no_overlay(self):
+        mail_line, helper_line = self.module.render(LOOK)["restart_command"]
+        self.assertEqual(file_arguments(mail_line), [item["path"] for item in LOOK["files"]] + [LOOK["overlay_path"]])
+        self.assertEqual(file_arguments(helper_line), [item["path"] for item in LOOK["helper_files"]])
+        self.assertNotIn(LOOK["overlay_path"], helper_line)
+
+    def test_the_compose_file_list_is_the_mail_files_then_the_helper_files_then_the_overlay(self):
         result = self.module.render(LOOK)
-        self.assertEqual(
-            result["compose_files"],
-            LOOK["files"] + [{"path": "/srv/quarterdeck/compose.qd-wake.json", "sha256": hashlib.sha256(result["overlay"].encode()).hexdigest()}],
-        )
+        overlay = {"path": "/srv/quarterdeck/compose.qd-wake.json", "sha256": hashlib.sha256(result["overlay"].encode()).hexdigest()}
+        self.assertEqual(result["compose_files"], LOOK["files"] + LOOK["helper_files"] + [overlay])
+
+    def test_a_helper_file_that_is_also_a_mail_file_is_listed_once_and_the_overlay_stays_last(self):
+        shared = dict(LOOK, helper_files=[LOOK["files"][0], LOOK["helper_files"][1]])
+        result = self.module.render(shared)
+        overlay = {"path": "/srv/quarterdeck/compose.qd-wake.json", "sha256": hashlib.sha256(result["overlay"].encode()).hexdigest()}
+        self.assertEqual(result["compose_files"], LOOK["files"] + [LOOK["helper_files"][1], overlay])
+        self.assertEqual(file_arguments(result["restart_command"][1]), [LOOK["files"][0]["path"], LOOK["helper_files"][1]["path"]])
 
     def test_the_input_is_not_changed(self):
         before = copy.deepcopy(LOOK)
@@ -128,7 +151,7 @@ class Rendering(SafeTest):
                 with self.assertRaises(Refused):
                     self.module.render(dict(LOOK, **{key: value}))
 
-    def test_the_overlay_is_checked_with_compose_config_on_the_given_command_only(self):
+    def test_the_sets_are_checked_with_compose_config_on_the_given_command_only(self):
         calls = []
 
         def command(arguments, **options):
@@ -137,10 +160,10 @@ class Rendering(SafeTest):
 
         result = self.module.render(LOOK)
         self.module.validate(LOOK, result, command)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], BASE + ["config", "--quiet"])
-        self.assertIn("timeout", calls[0][1])
-        self.assertFalse(calls[0][1].get("shell", False))
+        self.assertEqual(len(calls), 2)
+        for arguments, options in calls:
+            self.assertIn("timeout", options)
+            self.assertFalse(options.get("shell", False))
 
     def test_a_failed_compose_check_refuses(self):
         def command(arguments, **options):
@@ -156,3 +179,89 @@ class Rendering(SafeTest):
         with self.assertRaises(Refused) as caught:
             self.module.validate(LOOK, self.module.render(LOOK), command)
         self.assertNotIn("placeholder", str(caught.exception))
+
+    def test_a_bad_helper_list_is_refused(self):
+        two_sums = [{"path": "/srv/quarterdeck/helper/compose.yml", "sha256": "33" * 32}, {"path": "/srv/quarterdeck/helper/compose.yml", "sha256": "44" * 32}]
+        against_mail = [{"path": LOOK["files"][0]["path"], "sha256": "55" * 32}]
+        for value in ([], [{"path": "/a", "sha256": "zz"}], [{"path": "rel", "sha256": "33" * 32}], two_sums, against_mail):
+            with self.subTest(value=value):
+                with self.assertRaises(Refused):
+                    self.module.render(dict(LOOK, helper_files=value))
+        with self.subTest(value="missing"):
+            with self.assertRaises(Refused):
+                self.module.render({key: value for key, value in LOOK.items() if key != "helper_files"})
+
+    def test_the_config_check_runs_once_per_set_and_a_failing_helper_check_refuses(self):
+        result = self.module.render(LOOK)
+        calls = []
+
+        def passing(arguments, **options):
+            calls.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, b"", b"")
+
+        self.module.validate(LOOK, result, passing)
+        self.assertEqual(calls, [MAIL_BASE + ["config", "--quiet"], HELPER_BASE + ["config", "--quiet"]])
+
+        seen = []
+
+        def helper_fails(arguments, **options):
+            seen.append(arguments)
+            return subprocess.CompletedProcess(arguments, 1 if LOOK["helper_files"][1]["path"] in arguments else 0, b"", b"placeholder-private-error")
+
+        with self.assertRaises(Refused):
+            self.module.validate(LOOK, result, helper_fails)
+        self.assertEqual(seen, [MAIL_BASE + ["config", "--quiet"], HELPER_BASE + ["config", "--quiet"]])
+
+    def test_a_failing_mail_check_refuses(self):
+        def mail_fails(arguments, **options):
+            return subprocess.CompletedProcess(arguments, 1 if LOOK["overlay_path"] in arguments else 0, b"", b"placeholder-private-error")
+
+        with self.assertRaises(Refused):
+            self.module.validate(LOOK, self.module.render(LOOK), mail_fails)
+
+    def test_the_mail_check_uses_the_last_overlay_path_of_the_result_and_the_helper_check_has_none(self):
+        calls = []
+
+        def command(arguments, **options):
+            calls.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, b"", b"")
+
+        result = self.module.render(LOOK)
+        trial_path = "/run/qd-wake-trial/compose.qd-wake.json"
+        trial = dict(result, compose_files=result["compose_files"][:-1] + [{"path": trial_path, "sha256": "66" * 32}])
+        self.module.validate(LOOK, trial, command)
+        self.assertEqual(calls, [MAIL_BASE[:-1] + [trial_path, "config", "--quiet"], HELPER_BASE + ["config", "--quiet"]])
+        for arguments in calls:
+            self.assertNotIn(LOOK["overlay_path"], arguments)
+
+    def test_a_mail_set_that_names_one_path_twice_is_refused(self):
+        first = LOOK["files"][0]
+        for second in (first, dict(first, sha256="77" * 32)):
+            with self.subTest(second=second):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, files=[first, second]))
+                self.assertEqual(caught.exception.category, "4xx")
+
+    def test_a_helper_set_that_names_one_path_twice_is_refused(self):
+        first = LOOK["helper_files"][0]
+        for second in (first, dict(first, sha256="77" * 32)):
+            with self.subTest(second=second):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, helper_files=[first, second]))
+                self.assertEqual(caught.exception.category, "4xx")
+
+    def test_an_overlay_path_that_the_mail_set_also_names_is_refused(self):
+        real_sum = hashlib.sha256(self.module.render(LOOK)["overlay"].encode()).hexdigest()
+        for digest in ("88" * 32, real_sum):
+            with self.subTest(digest=digest):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, files=LOOK["files"] + [{"path": LOOK["overlay_path"], "sha256": digest}]))
+                self.assertEqual(caught.exception.category, "4xx")
+
+    def test_an_overlay_path_that_the_helper_set_also_names_is_refused(self):
+        real_sum = hashlib.sha256(self.module.render(LOOK)["overlay"].encode()).hexdigest()
+        for digest in ("88" * 32, real_sum):
+            with self.subTest(digest=digest):
+                with self.assertRaises(Refused) as caught:
+                    self.module.render(dict(LOOK, helper_files=LOOK["helper_files"] + [{"path": LOOK["overlay_path"], "sha256": digest}]))
+                self.assertEqual(caught.exception.category, "4xx")
