@@ -40,6 +40,9 @@ def checked(look):
     )
     if not all(valid) or any(collides(mount, target) for target in targets):
         raise Refused("4xx")
+    sets = path_list(files), path_list(helper_files)
+    if any(len(set(paths)) != len(paths) for paths in sets) or any(overlay_path in paths for paths in sets):
+        raise Refused("4xx")
     return project, mail, helper, files, helper_files, mount, overlay_path
 
 
