@@ -5,6 +5,7 @@ import { useJoinedBots } from "../data/bots-hooks";
 import { useQd, useWorld } from "../data/hooks";
 import { avatarColor } from "../domain/avatar";
 import { rankQueue } from "../domain/queue";
+import { quietText } from "../domain/quiet";
 import { href, type Route } from "../domain/routes";
 import { anyNew } from "../domain/seen";
 import { listStamp } from "../domain/time";
@@ -93,6 +94,11 @@ function Chats({ rows, current, now }: { rows: ChatRow[]; current: string | null
                   <span className={cx("min-w-0 flex-1 truncate", row.unread && current !== row.bot.id ? "text-ink" : "text-ink-2")}>{__QD_SOURCE__ === "server" && __QD_CHAT__ === "on" && !row.at ? "No messages yet." : row.preview}</span>
                   {row.unread && current !== row.bot.id && <UnreadDot className="mt-s1" />}
                 </span>
+                {row.quiet !== undefined && (
+                  <span className="mt-nudge block text-meta font-strong text-ink" data-testid="chat-row-quiet">
+                    {quietText(row.bot.name, row.quiet, now)}
+                  </span>
+                )}
               </span>
             </Link>
           </li>

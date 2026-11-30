@@ -6,6 +6,7 @@ From later releases this file also lists changes to the web app and the server. 
 ## Unreleased
 
 - Server: a commander's chat row now carries `quiet: {"since": <time>}` once the Captain's oldest unanswered chat message to that commander has waited 3600 seconds with no chat message from the commander after it. Only a chat message from the commander clears the field; a seen note does not. The rule is off unless the qd-web runtime config lists `commanders` (a list of bot ids). The row's `rev` changes when the field appears and when it clears, and the field appears within about 5 seconds of the hour even when no new mail has come, with no extra mail request. The qd-web runtime config gains the optional key `commanders`; a bad id stops the start like a bad `botNames`. This adds a chat row field (an older client ignores it).
+- App: when the server sends `quiet` on a chat row, that commander's row in the chat list and the top of its thread show one line, "No answer from NAME for 1 hour (since TIME). Check NAME's setup.", and the row sorts to the top of the list. When the field first appears while you have a chat open, the app shows a banner above the message box, "No answer from NAME for 1 hour", and puts a mark at the start of the tab title, as it does for a new message from another bot. The line, the banner and the mark go when the field goes. There is no button, setting, sound or push.
 
 ## 0.2.4
 

@@ -13,7 +13,7 @@ import { Button } from "../../ui/button";
 import { useShown } from "../../ui/motion";
 import { Empty, ErrorLine, LoadingBars } from "../../ui/states";
 import { Viewer } from "../../ui/viewer";
-import { AlertSwitch, Arrival, NotificationChoice, useArrival } from "./alerts";
+import { AlertSwitch, Arrival, NotificationChoice, QuietLine, useArrival, useQuietSince } from "./alerts";
 import { FileViewer, isPicture, PhotoTurn, usePhotoTurn } from "./attachments";
 import { Composer } from "./composer";
 import { ChatHeader } from "./header";
@@ -95,6 +95,7 @@ export function ChatScreen({ botId, wide }: { botId: string; wide: boolean }) {
   const [selecting, setSelecting] = useState<{ botId: string; id: string } | null>(null);
   const bot = world?.bots.find((b) => b.id === botId) ?? (__QD_SOURCE__ === "server" && __QD_CHAT__ === "on" ? (thread.value?.bot ?? null) : null);
   const [arrival, dismissArrival] = useArrival(bot);
+  const quietSince = useQuietSince(botId);
   const choices = (
     <>
       <AlertSwitch botId={botId} />
@@ -390,6 +391,7 @@ export function ChatScreen({ botId, wide }: { botId: string; wide: boolean }) {
       {head}
       <div ref={pane} className="chat-scroll min-h-0 flex-1 overflow-y-auto overscroll-y-contain" data-testid="chat-scroll">
         <ol ref={list} className="chat-timeline mx-auto flex w-full flex-col pointer-coarse:select-none pointer-coarse:[&_input]:select-text pointer-coarse:[&_textarea]:select-text" aria-label={"Chat with " + bot.name} data-testid="chat-thread">
+          {quietSince !== null && <QuietLine name={bot.name} since={quietSince} now={now} />}
           {thread.failed && !thread.value ? (
             <li>
               <ErrorLine onRetry={thread.retry}>Could not load this chat.</ErrorLine>
@@ -464,7 +466,7 @@ export function ChatScreen({ botId, wide }: { botId: string; wide: boolean }) {
         cards={
           <div ref={cards} className="chat-dock-cards">
             {arrival && (
-              <Arrival from={arrival} onDismiss={dismissArrival}>
+              <Arrival from={arrival.bot} quiet={arrival.quiet} onDismiss={dismissArrival}>
                 <NotificationChoice />
               </Arrival>
             )}

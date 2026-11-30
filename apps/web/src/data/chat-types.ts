@@ -43,6 +43,7 @@ export type ChatRow = {
   preview: string;
   at: string;
   unread: boolean;
+  quiet?: string;
 };
 
 export type Outgoing = { text: string; clientId: string; quote?: Quote; files?: InspectedFile[] };
