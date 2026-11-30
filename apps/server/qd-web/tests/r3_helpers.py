@@ -87,16 +87,18 @@ class R3Mail(Mail):
 
 
 class R3Env(Env):
-    def __init__(self, case, bots=("bot-b", "bot-c"), notes=(), names=None, checker=None):
+    def __init__(self, case, bots=("bot-b", "bot-c"), notes=(), names=None, checker=None, options=None):
         super().__init__(case, bots=bots, notes=notes)
         self.mail = R3Mail()
         self.checker = checker if checker is not None else Checker()
         self.notes = notes
+        self.options = {} if options is None else dict(options)
         self.rewire(names)
 
     def rewire(self, names=None):
         source = module("bot_list").BotList(str(self.bots_path), clock=lambda: self.now)
         options = {} if names is None else {"bot_names": names}
+        options.update(self.options)
         self.service = cards.CardService(self.mail, self.checker, chat_bots=self.notes, bot_source=source, **options)
         self.updates = live.LiveUpdates(self.service)
         self.cards_app = application.CardApplication(self.gate, self.service, self.updates, clock=lambda: self.now)
