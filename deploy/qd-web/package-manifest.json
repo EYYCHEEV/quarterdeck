@@ -4,7 +4,7 @@
     "appRecord": "12a06cdbd7111047da7dfd0ef4484b632f681a4e88b9b963369e840e4b973b6f"
   },
   "files": {
-    "README.md": "164585821b372823cc9ca1ec1846dd4977ca87492d9a0da9d265be1ab43958d1",
+    "README.md": "87e4ef8725b598c6c91866c728af1a0cac92e6d75de623748d748b2ac7fb8196",
     "THIRD_PARTY_NOTICES.md": "c0d03710f1a83bae60a93b22e544e5d80a46627efb8b733190e53e3c1f7d9cc7",
     "application.py": "6fea3caaa17e5e7601a8d7ff2299485cf5e1f9ce5537e01496ef85f915487436",
     "approval_app.py": "64087376ffcd5f2c9226e5f3184effb97fa43cc05895ef98eff83b2a0f5866b6",
@@ -12,13 +12,13 @@
     "auth_bridge.py": "8e39d0f746a54c66d3906aa3bf47367bb3f1740306ab89c9c18bb1e6450df182",
     "bot_list.py": "fb258e296ed830ea2bbf5bbd999282c11f55f88b2b228e29ed3e5c46ed3604a8",
     "bundle.py": "c8194f4e2e0531dc28e4c7571879272392b2db7a65f1b3a2da6af4b2af67915f",
-    "cards.py": "9291e4c38b98779a6f60b66257f610d751a1e7bb9c0bc98eb28f212fef57b75d",
+    "cards.py": "0aa2b22c63a5ce53e4b1c94b6487cae7dcf3424a00fc856cc0d77eb7965301e1",
     "chat_api.py": "e4dc66165c774e443a1a847173336d8602e09e961793b08a513ae1635cda2c35",
     "checker_adapter.py": "cdfe31b63c432e631a0d51d8b4620b2fb11af4c913ad1a9a375b92700e92ec25",
     "compose-fragment.json": "4121ec16737c41c91d9dc762feca256752a424b3566c30cb311dca51426a86f4",
     "door_policy.py": "a62e47ae77b308e3c173c674bbb5eecbd3e6464f1e873b900c63495b0de253c4",
     "invite_prompt.py": "1eae9edfef7f7d6da9458ed6389bb6ba0217d15527e6324155438a569223f9e5",
-    "live.py": "bd5d3d78649689159e95877307ad7f0d865fc3b5d0c3c3c2f5da782f5d130f2a",
+    "live.py": "7ff03cc4688c334c6c2aa6e056d6253549f7e3ee0da785ba4b677fd5bd7dcaba",
     "mail_api.py": "8c429b9d9b67989b796cd145398783dc5a3f89e730da02774c74e698fda546b8",
     "mail_gateway.py": "731f9157c97bde8dc45629dd8e103383ddaacf913cfbdcf939580c64c7c7fffe",
     "mailstate.py": "4e2fb8d1c392aa085a101498a9d9411ab849c04a99bfa892d1630c367b1053ca",
@@ -28,7 +28,7 @@
     "qd_jmap.py": "44d6468c2911f347ec64cb33e03fe0f20e1ab5da2e7ab7fd3c917bb9b35cd4f6",
     "runtime-config.template.json": "056fa50f9f83dc2ed82c24be3b5ff9ccbaf5fe0e33efe770d2d8a607e690f55d",
     "security.py": "c9cd25407bef7b449456f6834339b099209ea2f0df57a474476cb670cef6542a",
-    "server.py": "abe2373cfc05dc52ba72a65f81c00203cd9aa3493c8a9e42a182e9df4268b574",
+    "server.py": "8bc36ee07dbee8c01ccabd1805e8b5e8568cd808bbe3c376361d8a38f67afe16",
     "webapp.py": "aef38af0b030cfdd0b9171754359e2c55df446d75c98ebf3933b36f3e43565b9"
   }
 }
