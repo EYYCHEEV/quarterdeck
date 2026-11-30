@@ -94,7 +94,11 @@ def check_commanders(ids: Any) -> tuple[str, ...]:
 
 def _waiting_since(events: list[dict[str, Any]]) -> str | None:
     waiting = None
-    for event in events:
+    ordered = sorted(
+        events,
+        key=lambda event: datetime.fromisoformat(event["at"]).timestamp(),
+    )
+    for event in ordered:
         if event["from"] == "bot":
             waiting = None
         elif waiting is None:
