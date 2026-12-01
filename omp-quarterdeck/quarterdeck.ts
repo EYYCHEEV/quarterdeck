@@ -229,6 +229,7 @@ export function createQuarterdeckExtension(options: QuarterdeckExtensionOptions 
       });
       const lease = acquired.kind === "lease" ? acquired.lease : undefined;
       const lockFailed = acquired.kind === "failed";
+      if (acquired.kind === "held") pendingNotifications.clear();
       const launchLinePath = config.launchLinePath ?? join(botDirectory, LAUNCH_LINE_FILE);
       const current = new WakeSession({ config, context, cursorStore, lease, lockFailed, launchLinePath, inspectFolder, pi, reconcileIntervalMs, owedTimeoutMs, retry, routineWindowMs, unackedReadTimeoutMs, pruneBeforeNotice, pendingIds: pendingNotifications });
       session = current;
@@ -341,8 +342,13 @@ class WakeSession {
   }
 
   deliver(messages: MailMessage[], advanceCursor = false) {
+    if (!this.canWakeMail()) return Promise.resolve();
     this.addToNotice(messages, advanceCursor);
     return this.queueDelivery(() => this.flushNotice());
+  }
+
+  private canWakeMail() {
+    return !this.stopped && !this.pollerLost && (this.state.lease !== undefined || this.state.lockFailed);
   }
 
   private health(): WakeHealth {
@@ -436,6 +442,11 @@ class WakeSession {
     } catch {
     }
     this.timer = undefined;
+    this.closeWindow();
+    this.pendingFresh.clear();
+    this.pendingReminders.clear();
+    this.pendingOwed.clear();
+    this.pendingCursor = undefined;
     void this.waiter?.stop().catch(() => undefined);
     void this.pruneReader?.stop().catch(() => undefined);
     void this.owedReader?.stop().catch(() => undefined);
@@ -478,6 +489,7 @@ class WakeSession {
     this.reconcileBackoffMs = this.state.retry.initialMs;
     this.nextReconcileAt = Date.now() + this.state.reconcileIntervalMs;
     await this.queueDelivery(async () => {
+      if (!this.canWakeMail()) return;
       this.addToNotice(page.messages, false);
       this.remindNow(page.messages);
       await this.flushNotice();
@@ -498,7 +510,7 @@ class WakeSession {
   }
 
   private addToNotice(messages: MailMessage[], advanceCursor: boolean) {
-    if (this.stopped) return;
+    if (!this.canWakeMail()) return;
     for (const message of messages) {
       if (!this.wakeRecords.has(message.id) && !retainFreshMail(this.pendingFresh, message, this.pendingReminders.size)) break;
       if (advanceCursor) this.pendingCursor = message.id;
@@ -657,7 +669,7 @@ class WakeSession {
     if (this.pendingOwed.size > 0) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.reminderDue) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.pendingFresh.size > 0) return;
-    if (this.pendingCursor !== undefined) {
+    if (this.pendingCursor !== undefined && !this.pollerLost) {
       const written = this.pendingCursor;
       await this.state.cursorStore.write(written);
       this.cursor = written;
@@ -666,6 +678,11 @@ class WakeSession {
   }
 
   private async flushFresh() {
+    if (!this.canWakeMail()) {
+      this.closeWindow();
+      this.pendingFresh.clear();
+      return;
+    }
     if (this.pendingFresh.size === 0) {
       this.closeWindow();
       return;
@@ -680,7 +697,11 @@ class WakeSession {
       return;
     }
     await this.pruneAcked();
-    if (this.stopped) return;
+    if (!this.canWakeMail()) {
+      this.closeWindow();
+      this.pendingFresh.clear();
+      return;
+    }
     if (this.pendingFresh.size === 0) {
       this.closeWindow();
       return;
