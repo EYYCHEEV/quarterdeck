@@ -6874,6 +6874,60 @@ it("Server Chat: a row with unread true shows its dot, and a newer message from 
   equal([await dot("alba"), await dot("iris")], [1, 0], "dots on Alba and Iris after the new message");
 });
 
+const quietRow = (row, quiet) => (row.bot.id === "alba" && quiet ? { ...row, quiet: { since: "2026-11-06T00:05:00-05:00" } } : row);
+const QUIET_WORDS = "No answer from alba for 1 hour (since 12:05 AM ET). Check alba's setup.";
+
+it("Server Chat: a row with quiet shows No answer for 1 hour with its time on its row and first in its thread, and sorts to the top", MAC, async (p) => {
+  await serverBuildChat(p, { rows: () => chatPayload("rows.json").map((row) => quietRow(row, true)) });
+  await installSessionClock(p);
+  await chatOpened(p);
+  await T(p, "chat-row-quiet").waitFor();
+  equal(await T(p, "chat-row-quiet").innerText(), QUIET_WORDS, "the line on Alba's row");
+  equal(await p.locator('[data-testid="chat-row"]').evaluateAll((rows) => rows.map((row) => row.dataset.id)), ["alba", "iris", "dale"], "the rows, quiet first");
+  equal(await p.locator('[data-testid="chat-row"][data-id="alba"] [data-testid="chat-row-quiet"]').count(), 1, "the line is on Alba's row");
+  equal([await T(p, "chat-new-message").count(), await T(p, "chat-quiet-banner").count()], [0, 0], "banners at first load");
+  await p.locator('[data-testid="chat-row"][data-id="alba"]').click();
+  await p.locator('[aria-label="Chat with alba"]').waitFor();
+  const first = T(p, "chat-thread").locator(":scope > li").first();
+  equal([await first.getAttribute("data-testid"), await first.innerText()], ["chat-quiet", QUIET_WORDS], "the first line of Alba's thread");
+});
+
+it("Server Chat: a row without quiet shows no line on its row or in its thread, and keeps the server's order", MAC, async (p) => {
+  await serverBuildChat(p);
+  await installSessionClock(p);
+  await chatOpened(p);
+  equal(await p.locator('[data-testid="chat-row"]').evaluateAll((rows) => rows.map((row) => row.dataset.id)), ["iris", "alba", "dale"], "the rows in the server's order");
+  equal([await T(p, "chat-row-quiet").count(), await T(p, "chat-quiet").count(), await T(p, "chat-quiet-banner").count()], [0, 0, 0], "quiet lines and banners");
+});
+
+it("Server Chat: when quiet first appears for a bot the app shows No answer from that bot for 1 hour above the message box and marks the tab title, and both go when the field goes", MAC, async (p) => {
+  let quiet = false;
+  await serverBuildChat(p, { rows: () => chatPayload("rows.json").map((row) => quietRow(row, quiet)) });
+  await tabVisibility(p);
+  await installSessionClock(p);
+  await chatOpened(p);
+  equal([await T(p, "chat-row-quiet").count(), await T(p, "chat-quiet-banner").count()], [0, 0], "the line and the banner at first");
+  quiet = true;
+  await p.evaluate(() => window.qdVisibility("hidden"));
+  await p.evaluate(() => window.qdVisibility("visible"));
+  for (let step = 0; step < 40 && !(await T(p, "chat-quiet-banner").count()); step += 1) {
+    await p.clock.runFor(1_000);
+    await p.waitForTimeout(25);
+  }
+  await T(p, "chat-quiet-banner").getByText("No answer from alba for 1 hour", { exact: true }).waitFor();
+  equal(await p.title(), "● No answer from alba · Quarterdeck", "the tab title while the banner shows");
+  equal(await T(p, "chat-row-quiet").count(), 1, "the line on Alba's row");
+  quiet = false;
+  await p.evaluate(() => window.qdVisibility("hidden"));
+  await p.evaluate(() => window.qdVisibility("visible"));
+  for (let step = 0; step < 40 && (await T(p, "chat-quiet-banner").count()); step += 1) {
+    await p.clock.runFor(1_000);
+    await p.waitForTimeout(25);
+  }
+  equal([await T(p, "chat-row-quiet").count(), await T(p, "chat-quiet-banner").count()], [0, 0], "the line and the banner after the field goes");
+  equal((await p.title()).startsWith("●"), false, "the tab title after the field goes");
+});
+
 for (const [quiet, words] of [[11, "No word for 10 minutes."], [2, ""]])
   it("Server Chat: seenUpTo and working from the thread show Read under his latest message, which the seen mark covers, and the working line with its note, and " + (words ? "No word for 10 minutes. after eleven quiet minutes" : "no quiet line after two quiet minutes"), MAC, async (p) => {
     const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();

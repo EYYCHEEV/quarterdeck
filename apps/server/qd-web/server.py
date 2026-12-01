@@ -40,7 +40,9 @@ RUNTIME_KEYS = frozenset(
         "authSocket",
     }
 )
-OPTIONAL_KEYS = frozenset({"bundleDir", "mailStatePath", "chatBotsPath", "botNames"})
+OPTIONAL_KEYS = frozenset(
+    {"bundleDir", "mailStatePath", "chatBotsPath", "botNames", "commanders"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,7 @@ class RuntimeConfig:
     mail_state_path: str | None = None
     chat_bots_path: str | None = None
     bot_names: tuple[tuple[str, str], ...] = ()
+    commanders: tuple[str, ...] = ()
 
 
 def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
@@ -95,6 +98,10 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
         names = tuple(sorted(cards.check_bot_names(document.get("botNames", {})).items()))
     except ValueError:
         raise RuntimeError("Captain runtime configuration is invalid") from None
+    try:
+        commanders = cards.check_commanders(document.get("commanders", []))
+    except ValueError:
+        raise RuntimeError("Captain runtime configuration is invalid") from None
     return RuntimeConfig(
         8080,
         *values,
@@ -102,6 +109,7 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
         document.get("mailStatePath"),
         document.get("chatBotsPath"),
         names,
+        commanders,
     )
 
 
@@ -333,6 +341,8 @@ def assemble(
         checker,
         bot_source=bot_source,
         bot_names=dict(config.bot_names),
+        commanders=config.commanders,
+        clock=clock,
     )
     mail = mounts.load_mail(
         mailbox,
@@ -341,7 +351,12 @@ def assemble(
         config.mail_state_path,
         state.token,
     )
-    updates = live.LiveUpdates(service, state)
+    updates = live.LiveUpdates(
+        service,
+        state,
+        clock=clock,
+        due=service.quiet_due,
+    )
     cards_app = application.CardApplication(
         gate,
         service,

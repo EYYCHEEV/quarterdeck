@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useChatRows } from "../../data/chat-hooks";
 import { alertsOn, setAlerts } from "../../data/settings";
+import { quietBanner, quietText, quietTitle } from "../../domain/quiet";
 import { href } from "../../domain/routes";
 import type { Bot } from "../../domain/types";
 import { canPush } from "../../platform/push";
@@ -49,33 +50,47 @@ export function NotificationChoice() {
   );
 }
 
-type Seen = { at: string; unread: boolean; preview: string };
+type Seen = { at: string; unread: boolean; preview: string; quiet: string | null };
 
-export function useArrival(bot: Bot | null): [Bot | null, () => void] {
+type Notice = { bot: Bot; quiet: boolean };
+
+export function useArrival(bot: Bot | null): [Notice | null, () => void] {
   const chats = useChatRows();
   const previous = useRef<Map<string, Seen> | null>(null);
-  const [notice, setNotice] = useState<Bot | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const openId = bot?.id;
 
   useEffect(() => {
-    setNotice((shown) => (shown?.id === openId ? null : shown));
+    setNotice((shown) => (shown?.bot.id === openId ? null : shown));
   }, [openId]);
 
   useEffect(() => {
     if (!chats.value) return;
-    if (previous.current) {
-      const fresh = chats.value.find((row) => {
-        const before = previous.current?.get(row.bot.id);
-        return row.unread && row.bot.id !== openId && before && (!before.unread || before.at !== row.at || before.preview !== row.preview);
-      });
-      if (fresh) setNotice(fresh.bot);
-    }
-    previous.current = new Map(chats.value.map((row) => [row.bot.id, { at: row.at, unread: row.unread, preview: row.preview }]));
+    const rows = chats.value;
+    const held = previous.current;
+    const quieted = held
+      ? rows.find((row) => {
+          const before = held.get(row.bot.id);
+          return row.quiet !== undefined && row.bot.id !== openId && before !== undefined && before.quiet !== row.quiet;
+        })
+      : undefined;
+    const fresh = held
+      ? rows.find((row) => {
+          const before = held.get(row.bot.id);
+          return row.unread && row.bot.id !== openId && before && (!before.unread || before.at !== row.at || before.preview !== row.preview);
+        })
+      : undefined;
+    setNotice((shown) => {
+      if (quieted) return { bot: quieted.bot, quiet: true };
+      if (fresh) return { bot: fresh.bot, quiet: false };
+      return shown?.quiet && !rows.some((row) => row.bot.id === shown.bot.id && row.quiet !== undefined) ? null : shown;
+    });
+    previous.current = new Map(rows.map((row) => [row.bot.id, { at: row.at, unread: row.unread, preview: row.preview, quiet: row.quiet ?? null }]));
   }, [chats.value, openId]);
 
   useEffect(() => {
     if (!notice) return;
-    document.title = "● New message from " + notice.name + " · Quarterdeck";
+    document.title = notice.quiet ? quietTitle(notice.bot.name) : "● New message from " + notice.bot.name + " · Quarterdeck";
     return () => {
       document.title = bot ? bot.name + " · Quarterdeck" : "Quarterdeck";
     };
@@ -84,15 +99,28 @@ export function useArrival(bot: Bot | null): [Bot | null, () => void] {
   return [notice, () => setNotice(null)];
 }
 
-export function Arrival({ from, onDismiss, children }: { from: Bot; onDismiss: () => void; children: ReactNode }) {
+export function useQuietSince(botId: string): string | null {
+  const chats = useChatRows();
+  return chats.value?.find((row) => row.bot.id === botId)?.quiet ?? null;
+}
+
+export function QuietLine({ name, since, now }: { name: string; since: string; now: number }) {
   return (
-    <section className="chat-arrival" aria-label="New message" data-testid="chat-new-message">
+    <li className="text-meta font-strong text-ink" data-testid="chat-quiet">
+      {quietText(name, since, now)}
+    </li>
+  );
+}
+
+export function Arrival({ from, quiet = false, onDismiss, children }: { from: Bot; quiet?: boolean; onDismiss: () => void; children: ReactNode }) {
+  return (
+    <section className="chat-arrival" aria-label={quiet ? "No answer" : "New message"} data-testid={quiet ? "chat-quiet-banner" : "chat-new-message"}>
       <div className="flex items-center gap-s3">
         <Avatar name={from.name} color={from.color} size="lg" />
         <Link to={href.chat(from.id)} className="min-w-0 flex-1 py-s2" onClick={onDismiss}>
           <span className="block text-meta text-ink-2">Bot chat</span>
           <strong className="text-body" role="status">
-            New message from {from.name}
+            {quiet ? quietBanner(from.name) : "New message from " + from.name}
           </strong>
         </Link>
         <IconButton icon="x" label="Dismiss new message" onClick={onDismiss} />

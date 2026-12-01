@@ -2,6 +2,7 @@ import { avatarColor, avatarSlot } from "../domain/avatar";
 import { fitsSend, QUOTE_LIMIT, SEND_CEILING, SEND_FAILED_TEXT, SEND_LONG_TEXT } from "../domain/chat";
 import { claimedType, EXPIRED_TEXT, FILES_OFF_TEXT, typeText, type FileLimits } from "../domain/files-r1";
 import { plainText } from "../domain/markdown";
+import { quietFirst } from "../domain/quiet";
 import type { Bot } from "../domain/types";
 import type { Attachment, ChatFeature, ChatMessage, ChatRow, ChatThread, SentQuote, ServerUploadVerdict, Working, WireOutgoing } from "./chat-types";
 import { NotConfirmed, Refused } from "./source";
@@ -12,7 +13,7 @@ type Raw = Record<string, unknown>;
 
 export type ChatBot = { id: string; note: string; name?: string };
 
-export type ChatListed = { bot: ChatBot; preview: string; at: string; last: string; unread: boolean; rev?: number };
+export type ChatListed = { bot: ChatBot; preview: string; at: string; last: string; unread: boolean; rev?: number; quiet?: string };
 
 export type ChatList = { rows: ChatListed[]; limits: FileLimits | null };
 
@@ -98,6 +99,12 @@ function revOf(value: unknown): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw unreadable("rev");
   return value;
+}
+
+function quietOf(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw unreadable("quiet");
+  return timeOf(value.since, "the quiet time", false);
 }
 
 const idOrNull = (value: unknown, what: string): string | null => (value === null ? null : messageIdOf(value, what));
@@ -187,6 +194,8 @@ export function parseChatRows(body: unknown): ChatListed[] {
     const made: ChatListed = { bot: botParse(item.bot), preview: stringOf(item, "preview"), at: timeOf(item.at, "a row time", true), last: last === "" ? "" : messageIdOf(last, "last"), unread: item.unread };
     const rev = revOf(item.rev);
     if (rev !== undefined) made.rev = rev;
+    const quiet = quietOf(item.quiet);
+    if (quiet !== undefined) made.quiet = quiet;
     return made;
   });
 }
@@ -312,7 +321,8 @@ export function botOf(bot: ChatBot, order: number): Bot {
 
 export const botsOf = (listed: ChatListed[]): Bot[] => listed.map((item, order) => botOf(item.bot, order));
 
-export const rowsOf = (listed: ChatListed[]): ChatRow[] => listed.map((item, order) => ({ bot: botOf(item.bot, order), preview: plainText(item.preview), at: item.at, unread: item.unread }));
+export const rowsOf = (listed: ChatListed[]): ChatRow[] =>
+  quietFirst(listed.map((item, order): ChatRow => ({ bot: botOf(item.bot, order), preview: plainText(item.preview), at: item.at, unread: item.unread, ...(item.quiet === undefined ? {} : { quiet: item.quiet }) })));
 
 export const threadOf = (read: ChatRead, order = 0, limits: FileLimits | null = null): ChatThread => ({
   bot: botOf(read.bot, order),

@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -15,6 +16,7 @@ from zoneinfo import ZoneInfo
 MAX_LIST_CARDS = 200
 MAX_LIST_PLAIN_MAIL = 20
 KEPT_SENT = 64
+QUIET_SECONDS = 3600
 
 
 class CardRefused(RuntimeError):
@@ -79,6 +81,52 @@ def check_bot_names(names: Any) -> dict[str, str]:
     ):
         raise ValueError("bot names are invalid")
     return dict(names)
+
+
+def check_commanders(ids: Any) -> tuple[str, ...]:
+    if not isinstance(ids, (list, tuple)) or any(
+        not isinstance(identifier, str) or BOT_ID.fullmatch(identifier) is None
+        for identifier in ids
+    ):
+        raise ValueError("commanders are invalid")
+    return tuple(ids)
+
+
+def _waiting_since(events: list[dict[str, Any]]) -> str | None:
+    waiting = None
+    ordered = sorted(
+        events,
+        key=lambda event: datetime.fromisoformat(event["at"]).timestamp(),
+    )
+    for event in ordered:
+        if event["from"] == "bot":
+            waiting = None
+        elif waiting is None:
+            waiting = event["at"]
+    return waiting
+
+
+def _due_time(since: str) -> float:
+    return datetime.fromisoformat(since).timestamp() + QUIET_SECONDS
+
+
+def quiet_since(events: list[dict[str, Any]], now: float) -> str | None:
+    waiting = _waiting_since(events)
+    if waiting is None or _due_time(waiting) > now:
+        return None
+    return waiting
+
+
+def next_quiet_due(
+    threads: Iterable[list[dict[str, Any]]],
+    now: float,
+) -> float | None:
+    dues = (
+        _due_time(waiting)
+        for events in threads
+        if (waiting := _waiting_since(events)) is not None
+    )
+    return min((due for due in dues if due > now), default=None)
 
 
 def display_name(bot: str, names: Mapping[str, str]) -> str | None:
@@ -219,6 +267,8 @@ class CardService:
         chat_bots: tuple[tuple[str, str | None], ...] = (),
         bot_source: Callable[[], Iterable[str]] | None = None,
         bot_names: Mapping[str, str] | None = None,
+        commanders: Iterable[str] = (),
+        clock: Callable[[], float] = time.time,
     ) -> None:
         account_name = getattr(checker, "account_name", None)
         oversight_bot = getattr(checker, "oversight_bot", None)
@@ -246,6 +296,8 @@ class CardService:
             raise CardRefused("card account registry is invalid")
         self._bot_source = bot_source
         self._bot_names = check_bot_names({} if bot_names is None else bot_names)
+        self._commanders = frozenset(check_commanders(commanders))
+        self._clock = clock
         self._chat_notes = {
             name: note for name, note in notes.items() if note
         }
@@ -931,18 +983,23 @@ class CardService:
             None,
         )
         seen_up_to = events[seen]["id"] if seen is not None else None
+        quiet = (
+            quiet_since(events, self._clock())
+            if bot in self._commanders
+            else None
+        )
+        fields = [
+            events[-1]["id"] if events else "",
+            seen_up_to,
+            seen_at,
+            first_unread,
+            first_unread is not None,
+            None,
+        ]
+        if quiet is not None:
+            fields.append(quiet)
         digest = hashlib.sha256(
-            json.dumps(
-                [
-                    events[-1]["id"] if events else "",
-                    seen_up_to,
-                    seen_at,
-                    first_unread,
-                    first_unread is not None,
-                    None,
-                ],
-                separators=(",", ":"),
-            ).encode("ascii")
+            json.dumps(fields, separators=(",", ":")).encode("ascii")
         ).hexdigest()
         return {
             "entries": entries,
@@ -953,6 +1010,7 @@ class CardService:
             "seenAt": seen_at,
             "firstUnread": first_unread,
             "unread": first_unread is not None,
+            "quiet": quiet,
             "rev": int(digest[:13], 16),
         }
 
@@ -966,34 +1024,43 @@ class CardService:
             info["note"] = note
         return info
 
-    def chat_list(self) -> list[dict[str, Any]]:
-        allowed = self._chat_set()
+    def _chat_groups(
+        self,
+        allowed: frozenset[str],
+    ) -> dict[str, list[MailMessage]]:
         groups: dict[str, list[MailMessage]] = {}
         for message in self._messages:
             if message.subject.startswith("CHAT: "):
                 bot = message.subject.removeprefix("CHAT: ")
                 if bot in allowed:
                     groups.setdefault(bot, []).append(message)
+        return groups
+
+    def chat_list(self) -> list[dict[str, Any]]:
+        allowed = self._chat_set()
+        groups = self._chat_groups(allowed)
         rows = []
         for bot in sorted(allowed):
             view = self._chat_view(bot, groups.get(bot, []))
             latest = view["events"][-1] if view["events"] else None
-            rows.append(
-                {
-                    "id": bot,
-                    "preview": latest["text"][:160] if latest is not None else "",
-                    "at": latest["at"] if latest is not None else "",
-                    "last": latest["id"] if latest is not None else "",
-                    "unread": view["unread"],
-                    "rev": view["rev"],
-                }
-            )
+            row = {
+                "id": bot,
+                "preview": latest["text"][:160] if latest is not None else "",
+                "at": latest["at"] if latest is not None else "",
+                "last": latest["id"] if latest is not None else "",
+                "unread": view["unread"],
+                "rev": view["rev"],
+            }
+            if view["quiet"] is not None:
+                row["quiet"] = {"since": view["quiet"]}
+            rows.append(row)
         rows.sort(key=lambda row: row["at"], reverse=True)
         return rows
 
     def chat_rows(self) -> list[dict[str, Any]]:
-        return [
-            {
+        rows = []
+        for row in self.chat_list():
+            shown = {
                 "bot": self._bot_object(row["id"]),
                 "preview": row["preview"],
                 "at": row["at"],
@@ -1001,8 +1068,26 @@ class CardService:
                 "unread": row["unread"],
                 "rev": row["rev"],
             }
-            for row in self.chat_list()
-        ]
+            if "quiet" in row:
+                shown["quiet"] = row["quiet"]
+            rows.append(shown)
+        return rows
+
+    def quiet_due(self) -> float | None:
+        if not self._commanders:
+            return None
+        groups = self._chat_groups(self._chat_set() & self._commanders)
+        return next_quiet_due(
+            (
+                [
+                    event
+                    for message in mails
+                    if (event := self._chat_event(message, bot)) is not None
+                ]
+                for bot, mails in groups.items()
+            ),
+            self._clock(),
+        )
 
     @staticmethod
     def _chat_message(event: dict[str, Any]) -> dict[str, Any]:

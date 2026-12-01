@@ -18,5 +18,18 @@
     "last": "",
     "unread": false,
     "rev": 7
+  },
+  {
+    "bot": {
+      "id": "bot-c"
+    },
+    "preview": "Are you still there?",
+    "at": "2026-11-06T11:15:00-05:00",
+    "last": "Mc9d2",
+    "unread": false,
+    "rev": 91,
+    "quiet": {
+      "since": "2026-11-06T10:00:00-05:00"
+    }
   }
 ]
