@@ -3819,3 +3819,140 @@ describe("fresh mail and the notice budget are independent, fresh refusals retry
     expect(noticeTexts(third)).toEqual([batchNotice(0, 1)]);
   }, 30_000);
 });
+
+describe("T2a single-lock wake owner", () => {
+  test("two sessions of one bot wake once on the lock holder and never on the peer for one new mail", async () => {
+    const first = await makeHarness([]);
+    await patchScenario(first, { mailbox: [] });
+    const second = await makeHarness([], { shared: first });
+    install(first);
+    install(second);
+
+    await first.pi.emit("session_start");
+    await waitFor(async () => (await readState(first)).calls >= 2);
+    await second.pi.emit("session_start");
+    expect(first.pi.sent).toEqual([]);
+    expect(second.pi.sent).toEqual([]);
+
+    const arrived = mail("t2a-one-1");
+    await patchScenario(first, { mailbox: [arrived] });
+    await first.pi.emit("mcp_notification", notification([arrived]));
+    await second.pi.emit("mcp_notification", notification([arrived]));
+    await waitFor(async () => first.pi.sent.length === 1 && (await readCursor(first)) === "t2a-one-1");
+    await Bun.sleep(50);
+
+    expect(noticeTexts(first)).toEqual([oneWake]);
+    expect(second.pi.sent).toEqual([]);
+    expect(first.pi.sent.length + second.pi.sent.length).toBe(1);
+    expect(await fileExists(join(first.config.cursorRoot, first.bot, "wake-poller.lock"))).toBe(true);
+    await expectChildrenGone(first);
+  }, 15_000);
+
+  test("a peer session discards MCP mail buffered before session start and never wakes", async () => {
+    const first = await makeHarness([{ messages: [mail("t2a-startup-1")] }, { holdMs: 10_000 }]);
+    const second = await makeHarness([], { shared: first });
+    install(first);
+    install(second);
+
+    await first.pi.emit("session_start");
+    await waitFor(() => first.pi.sent.length === 1);
+    await second.pi.emit("mcp_notification", notification([mail("t2a-startup-1")]));
+    await second.pi.emit("session_start");
+    await Bun.sleep(50);
+
+    expect(noticeTexts(first)).toEqual([oneWake]);
+    expect(second.pi.sent).toEqual([]);
+    await expectChildrenGone(first);
+  }, 15_000);
+
+  test("two sessions of one bot starting concurrently produce exactly one wake for one new mail", async () => {
+    const arrived = mail("t2a-race-1");
+    const first = await makeHarness([{ messages: [arrived] }, { holdMs: 10_000 }]);
+    const second = await makeHarness([], { shared: first });
+    install(first);
+    install(second);
+
+    await Promise.all([first.pi.emit("session_start"), second.pi.emit("session_start")]);
+    await Promise.all([
+      first.pi.emit("mcp_notification", notification([arrived])),
+      second.pi.emit("mcp_notification", notification([arrived])),
+    ]);
+    await waitFor(() => first.pi.sent.length + second.pi.sent.length >= 1);
+    await Bun.sleep(50);
+
+    expect([noticeTexts(first), noticeTexts(second)].sort((left, right) => left.length - right.length)).toEqual([[], [oneWake]]);
+  }, 15_000);
+
+  test("a session that loses its lock drops pending mail and stops waking once another session owns the lock", async () => {
+    const first = await makeHarness([]);
+    await patchScenario(first, { mailbox: [] });
+    const second = await makeHarness([], { shared: first });
+    const endPath = join(first.root, "holder-end");
+    const lockHolderPath = await writeHolder(first, [
+      "import fcntl",
+      "descriptor = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)",
+      "fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+      ...printLocked,
+      `while not os.path.exists(${JSON.stringify(endPath)}): time.sleep(0.02)`,
+    ]);
+    installWith(first, { lockHolderPath, routineWindowMs: 500 });
+
+    await first.pi.emit("session_start");
+    await waitFor(async () => (await readState(first)).calls >= 2);
+    const arrived = mail("t2a-handoff-1");
+    await first.pi.emit("mcp_notification", notification([arrived]));
+    expect(first.pi.sent).toEqual([]);
+
+    await writeFile(endPath, "");
+    await awaitReminders(first, 1);
+    const lockPath = join(first.config.cursorRoot, first.bot, "wake-poller.lock");
+    await waitFor(async () => (await lockProbeExit(lockPath)) === 0, 4_000);
+
+    await patchScenario(first, { mailbox: [arrived] });
+    install(second);
+    await second.pi.emit("session_start");
+    await first.pi.emit("mcp_notification", notification([mail("t2a-handoff-1", { subject: "STOP: urgent after loss" })]));
+    await waitFor(async () => second.pi.sent.length === 1 && (await readCursor(second)) === "t2a-handoff-1");
+    await Bun.sleep(600);
+
+    expect(first.pi.sent.filter((entry) => entry.message.customType === "quarterdeck.mail")).toEqual([]);
+    expect(reminderTexts(first)).toEqual([noLineReminder]);
+    expect(noticeTexts(second)).toEqual([oneWake]);
+    await expectChildrenGone(second);
+  }, 15_000);
+
+  test("two sessions of two different bots sharing one cursor root each wake once for their own mail", async () => {
+    const botA = await makeHarness([]);
+    await patchScenario(botA, { mailbox: [] });
+    const botB = await makeHarness([], { bot: "bot-b" });
+    await patchScenario(botB, { mailbox: [] });
+    botB.config.cursorRoot = botA.config.cursorRoot;
+    install(botA);
+    install(botB);
+
+    await botA.pi.emit("session_start");
+    await botB.pi.emit("session_start");
+    await waitFor(async () => (await readState(botA)).calls >= 2 && (await readState(botB)).calls >= 2);
+
+    const mailA = mail("t2a-bot-a-1");
+    const mailB = mail("t2a-bot-b-1");
+    await patchScenario(botA, { mailbox: [mailA] });
+    await patchScenario(botB, { mailbox: [mailB] });
+    await botA.pi.emit("mcp_notification", notification([mailA]));
+    await botB.pi.emit("mcp_notification", notification([mailB]));
+    await waitFor(async () => (
+      botA.pi.sent.length === 1
+      && botB.pi.sent.length === 1
+      && (await readCursor(botA)) === "t2a-bot-a-1"
+      && (await readCursor(botB)) === "t2a-bot-b-1"
+    ));
+    await Bun.sleep(50);
+
+    expect(noticeTexts(botA)).toEqual([oneWake]);
+    expect(noticeTexts(botB)).toEqual([oneWake]);
+    expect(await fileExists(join(botA.config.cursorRoot, "bot-a", "wake-poller.lock"))).toBe(true);
+    expect(await fileExists(join(botA.config.cursorRoot, "bot-b", "wake-poller.lock"))).toBe(true);
+    await expectChildrenGone(botA);
+    await expectChildrenGone(botB);
+  }, 15_000);
+});
