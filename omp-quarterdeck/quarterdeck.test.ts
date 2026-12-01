@@ -2259,13 +2259,39 @@ async function settle(harness: Harness, clock: FakeContext) {
   }
 }
 
-async function pollRound(harness: Harness, clock: FakeContext, advanceMs: number) {
-  const before = (await readState(harness)).calls;
-  await clock.advance(advanceMs);
-  await waitFor(async () => (await readState(harness)).calls > before, 5_000).catch((error) => {
+const roundCeilingMs = 20_000;
+
+function pendingPollTimers(clock: FakeContext) {
+  return [...clock["virtualTimers"].values()].filter(({ callback }) => callback.toString().includes("pollOnce")).length;
+}
+
+async function roundParked(harness: Harness) {
+  const { invocations } = await readState(harness);
+  const latest = invocations.at(-1);
+  if (!latest) return false;
+  const scenario = JSON.parse(await readFile(harness.scenarioPath, "utf8")) as { mailbox?: Array<{ id: string }>; responses: StandinResponse[] };
+  if (scenario.mailbox) {
+    const after = latest.argv.indexOf("--after");
+    const served = after < 0 ? 0 : scenario.mailbox.findIndex((message) => message.id === latest.argv[after + 1]) + 1;
+    return latest.argv[latest.argv.indexOf("--timeout") + 1] !== "0" && served >= scenario.mailbox.length;
+  }
+  const { responses } = scenario;
+  return Boolean((responses[Math.min(invocations.length - 1, responses.length - 1)] ?? { holdMs: 300_000 }).holdMs);
+}
+
+async function waitForRound(check: () => boolean | Promise<boolean>) {
+  await waitFor(check, roundCeilingMs).catch((error) => {
     expect(hostFaults.map(String)).toEqual([]);
     throw error;
   });
+}
+
+async function pollRound(harness: Harness, clock: FakeContext, advanceMs: number) {
+  await waitForRound(() => pendingPollTimers(clock) > 0);
+  const before = (await readState(harness)).calls;
+  await clock.advance(advanceMs);
+  await waitForRound(async () => (await readState(harness)).calls > before);
+  await waitForRound(async () => pendingPollTimers(clock) > 0 || (await roundParked(harness)));
   await settle(harness, clock);
   expect(hostFaults.map(String)).toEqual([]);
 }
