@@ -222,15 +222,17 @@ export function createQuarterdeckExtension(options: QuarterdeckExtensionOptions 
       const botDirectory = join(config.cursorRoot, bot);
       await ensurePrivateDirectory(botDirectory);
       const cursorStore = new CursorStore(join(botDirectory, CURSOR_FILE));
-      const acquired = await PollerLease.acquire({
+      const lockTarget = {
         pythonExecutable,
         holderPath: lockHolderPath,
         lockPath: join(botDirectory, LOCK_FILE),
-      });
+      };
+      const acquired = await PollerLease.acquire(lockTarget);
       const lease = acquired.kind === "lease" ? acquired.lease : undefined;
       const lockFailed = acquired.kind === "failed";
+      if (acquired.kind === "held") pendingNotifications.clear();
       const launchLinePath = config.launchLinePath ?? join(botDirectory, LAUNCH_LINE_FILE);
-      const current = new WakeSession({ config, context, cursorStore, lease, lockFailed, launchLinePath, inspectFolder, pi, reconcileIntervalMs, owedTimeoutMs, retry, routineWindowMs, unackedReadTimeoutMs, pruneBeforeNotice, pendingIds: pendingNotifications });
+      const current = new WakeSession({ config, context, cursorStore, lease, lockFailed, lockTarget, launchLinePath, inspectFolder, pi, reconcileIntervalMs, owedTimeoutMs, retry, routineWindowMs, unackedReadTimeoutMs, pruneBeforeNotice, pendingIds: pendingNotifications });
       session = current;
       try {
         await current.start();
@@ -296,15 +298,17 @@ class WakeSession {
   private lastUnreadableAt = Number.NEGATIVE_INFINITY;
   private unreadablePending = false;
   private stalledPending = false;
+  private lease: PollerLease | undefined;
+  private lockFailed: boolean;
   private lockFailedPending: boolean;
   private reminderDue = false;
   private reminderSent = false;
   private stopped = false;
   private pollerLost = false;
   private timer: unknown;
-  private readonly waiter: QdCliWaiter | undefined;
-  private readonly owedReader: QdCliOwed | undefined;
-  private readonly pruneReader: QdCliWaiter | undefined;
+  private waiter: QdCliWaiter | undefined;
+  private owedReader: QdCliOwed | undefined;
+  private pruneReader: QdCliWaiter | undefined;
 
   constructor(private readonly state: {
     config: QuarterdeckConfig;
@@ -312,6 +316,7 @@ class WakeSession {
     cursorStore: CursorStore;
     lease: PollerLease | undefined;
     lockFailed: boolean;
+    lockTarget: { pythonExecutable: string; holderPath: string; lockPath: string };
     launchLinePath: string | undefined;
     inspectFolder: FolderInspector;
     pi: ExtensionApi;
@@ -327,11 +332,18 @@ class WakeSession {
     this.reconcileBackoffMs = state.retry.initialMs;
     this.refusalBackoffMs = state.retry.initialMs;
     this.pendingFresh = state.pendingIds;
-    this.waiter = state.lease ? new QdCliWaiter(state.config) : undefined;
-    this.owedReader = state.lease ? new QdCliOwed(state.config, state.context, state.owedTimeoutMs) : undefined;
-    this.pruneReader = state.lease && state.pruneBeforeNotice ? new QdCliWaiter(state.config) : undefined;
+    this.lease = state.lease;
+    this.lockFailed = state.lockFailed;
     this.lockFailedPending = state.lockFailed;
-    state.lease?.onLoss(() => this.stopPolling());
+    if (this.lease) this.attachLease(this.lease);
+  }
+
+  private attachLease(lease: PollerLease) {
+    this.lease = lease;
+    this.waiter = new QdCliWaiter(this.state.config);
+    this.owedReader = new QdCliOwed(this.state.config, this.state.context, this.state.owedTimeoutMs);
+    this.pruneReader = this.state.pruneBeforeNotice ? new QdCliWaiter(this.state.config) : undefined;
+    lease.onLoss(() => this.stopPolling());
   }
 
   async start() {
@@ -341,14 +353,67 @@ class WakeSession {
   }
 
   deliver(messages: MailMessage[], advanceCursor = false) {
-    this.addToNotice(messages, advanceCursor);
-    return this.queueDelivery(() => this.flushNotice());
+    if (this.canWakeMail()) {
+      this.addToNotice(messages, advanceCursor);
+      return this.queueDelivery(() => this.flushNotice());
+    }
+    if (!this.isPeer() || messages.length === 0) return Promise.resolve();
+    return this.queueDelivery(async () => {
+      if (this.stopped || this.pollerLost) return;
+      const tookLease = !this.canWakeMail() && await this.tryTakeLease();
+      if (!this.canWakeMail()) return;
+      this.addToNotice(messages, advanceCursor);
+      try {
+        await this.flushNotice();
+      } finally {
+        if (tookLease && this.waiter && !this.stopped && !this.pollerLost) this.schedule(0);
+      }
+    });
+  }
+
+  private canWakeMail() {
+    return !this.stopped && !this.pollerLost && (this.lease !== undefined || this.lockFailed);
+  }
+
+  private isPeer() {
+    return !this.stopped && !this.pollerLost && this.lease === undefined && !this.lockFailed;
+  }
+
+  private async tryTakeLease() {
+    const acquired = await PollerLease.acquire(this.state.lockTarget);
+    if (acquired.kind === "held") return false;
+    if (acquired.kind === "failed") {
+      if (this.stopped || this.pollerLost) return false;
+      this.lockFailed = true;
+      this.lockFailedPending = true;
+      this.reminderDue = true;
+      return false;
+    }
+    if (this.stopped || this.pollerLost) {
+      await acquired.lease.release().catch(() => undefined);
+      return false;
+    }
+    let cursor: string | undefined;
+    try {
+      cursor = await this.state.cursorStore.read();
+    } catch {
+      await acquired.lease.release().catch(() => undefined);
+      return false;
+    }
+    if (this.stopped || this.pollerLost) {
+      await acquired.lease.release().catch(() => undefined);
+      return false;
+    }
+    this.cursor = cursor;
+    this.lastWaitSuccessAt = Date.now();
+    this.attachLease(acquired.lease);
+    return !this.stopped && !this.pollerLost;
   }
 
   private health(): WakeHealth {
-    if (this.state.lockFailed) return "lock-failed";
+    if (this.lockFailed) return "lock-failed";
     if (this.pollerLost) return "lease-lost";
-    if (!this.state.lease) return "peer";
+    if (!this.lease) return "peer";
     if (Date.now() - this.lastWaitSuccessAt >= STALLED_AFTER_MS) return "stalled";
     return this.backoffMs > this.state.retry.initialMs ? "backoff" : "running";
   }
@@ -389,7 +454,7 @@ class WakeSession {
     } catch {
     }
     try {
-      await this.state.lease?.release();
+      await this.lease?.release();
     } catch {
     }
     await this.deliveryTail.catch(() => undefined);
@@ -436,6 +501,11 @@ class WakeSession {
     } catch {
     }
     this.timer = undefined;
+    this.closeWindow();
+    this.pendingFresh.clear();
+    this.pendingReminders.clear();
+    this.pendingOwed.clear();
+    this.pendingCursor = undefined;
     void this.waiter?.stop().catch(() => undefined);
     void this.pruneReader?.stop().catch(() => undefined);
     void this.owedReader?.stop().catch(() => undefined);
@@ -478,6 +548,7 @@ class WakeSession {
     this.reconcileBackoffMs = this.state.retry.initialMs;
     this.nextReconcileAt = Date.now() + this.state.reconcileIntervalMs;
     await this.queueDelivery(async () => {
+      if (!this.canWakeMail()) return;
       this.addToNotice(page.messages, false);
       this.remindNow(page.messages);
       await this.flushNotice();
@@ -498,7 +569,7 @@ class WakeSession {
   }
 
   private addToNotice(messages: MailMessage[], advanceCursor: boolean) {
-    if (this.stopped) return;
+    if (!this.canWakeMail()) return;
     for (const message of messages) {
       if (!this.wakeRecords.has(message.id) && !retainFreshMail(this.pendingFresh, message, this.pendingReminders.size)) break;
       if (advanceCursor) this.pendingCursor = message.id;
@@ -657,7 +728,7 @@ class WakeSession {
     if (this.pendingOwed.size > 0) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.reminderDue) this.scheduleNotice(Math.max(0, this.lastNoticeAt + NOTICE_INTERVAL_MS - Date.now()));
     if (this.pendingFresh.size > 0) return;
-    if (this.pendingCursor !== undefined) {
+    if (this.pendingCursor !== undefined && !this.pollerLost) {
       const written = this.pendingCursor;
       await this.state.cursorStore.write(written);
       this.cursor = written;
@@ -666,6 +737,11 @@ class WakeSession {
   }
 
   private async flushFresh() {
+    if (!this.canWakeMail()) {
+      this.closeWindow();
+      this.pendingFresh.clear();
+      return;
+    }
     if (this.pendingFresh.size === 0) {
       this.closeWindow();
       return;
@@ -680,7 +756,11 @@ class WakeSession {
       return;
     }
     await this.pruneAcked();
-    if (this.stopped) return;
+    if (!this.canWakeMail()) {
+      this.closeWindow();
+      this.pendingFresh.clear();
+      return;
+    }
     if (this.pendingFresh.size === 0) {
       this.closeWindow();
       return;
