@@ -1795,6 +1795,14 @@ class V2Store:
             return self.catalog.granted(realm, sha256)
         return bool(self._state_rows("SELECT 1 FROM blob_grants WHERE sha256 = ? LIMIT 1", sha256))
 
+    def fleet_realms(self, sha256: str) -> list[str]:
+        rows = self._state_rows(
+            "SELECT g.realm FROM blob_grants g JOIN ledger_bindings b ON g.realm = 'fleet:' || b.ledger_id "
+            "WHERE g.sha256 = ? ORDER BY g.realm",
+            sha256,
+        )
+        return [str(row[0]) for row in rows]
+
     def _mark(self, seat_id: str, msg_id: str, state_name: str, at: int) -> Marks:
         if SEAT_ID.fullmatch(seat_id) is None or MESSAGE_ID.fullmatch(msg_id) is None:
             raise StoreRefusedError("chat receipt is invalid")

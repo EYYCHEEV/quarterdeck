@@ -21,7 +21,7 @@ from verification_contract import JSON
 
 SFLEET_CHECKOUT = pathlib.Path(
     os.environ.get("V3_SFLEET_CHECKOUT")
-    or pathlib.Path(__file__).resolve().parents[4] / "sfleet" / "verify-comp3-2b350a5"
+    or pathlib.Path(__file__).resolve().parents[4] / "sfleet" / "verify-sfleet-3e2efca"
 )
 FLEETS = ("main", "side")
 COMMANDERS = {"main": "bot-a", "side": "bot-b"}

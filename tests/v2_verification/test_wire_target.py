@@ -146,6 +146,8 @@ class WireTargetTest(unittest.TestCase):
     def test_a_long_thread_is_paged_on_the_wire_and_read_whole_by_the_target(self) -> None:
         self.target.reset(self.seed)
         for index in range(20):
+            if index == vc.SEND_LIMIT:
+                self.target.apply({"op": "clock_advance", "seconds": vc.SEND_WINDOW})
             sent = self.target.apply(
                 {"op": "chat_send", "actor": vc.CAPTAIN, "seat": vc.SEAT_B, "client_id": f"page-{index}", "text": "x"}
             )

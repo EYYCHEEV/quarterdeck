@@ -67,6 +67,8 @@ MAX_RACE = 8
 OUTCOME_UNKNOWN = 202
 DELIVERY_SETTLED = frozenset({"stale_offer"})
 UNSUPPORTED = "unsupported"
+SEND_OPS = ("chat_send", "chat_forward")
+RATE_LIMITED = 429
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,9 @@ class Shadow:
     states: dict[tuple[str, str], str] = field(default_factory=dict)
     owed: dict[str, set[str]] = field(default_factory=dict)
     claimed: set[str] = field(default_factory=set)
+    unread: dict[str, set[str]] = field(default_factory=dict)
+    notices: dict[str, dict[str, bool]] = field(default_factory=dict)
+    sends: list[tuple[int, int, bool]] = field(default_factory=list)
 
 
 def ledger_rows(observation: Mapping[str, JSON]) -> list[dict[str, JSON]]:
@@ -331,6 +336,9 @@ def resolve_token(token: str, observation: Mapping[str, JSON], shadow: Shadow) -
         return vc.sha256_hex(f"absent:{rest}".encode())
     if name == "msg" and len(parts) == 2:
         return shadow.sent.get((parts[0], parts[1]), token)
+    if name == "wake":
+        unread, notices = shadow.unread.get(rest, set()), shadow.notices.get(rest, {})
+        return f"qd: {len(unread) + len(notices)} new ({len(unread) + sum(notices.values())} urgent)"
     view = find_card(observation, parts[0], parts[1]) if len(parts) == 2 else None
     resolved = None if view is None else resolve_card_token(name, view, observation)
     return token if resolved is None else resolved
@@ -376,6 +384,9 @@ def forbid_sock_call(op: Mapping[str, JSON], observation: Mapping[str, JSON], _s
         return "refused_peer"
     if actor == "uplink":
         return None if isinstance(vc.dig(op.get("envelope"), "signature_hex"), str) else "unsigned_envelope"
+    decision = vc.dig(op.get("request"), "decision")
+    if verb == "hold_resolve" and not (isinstance(decision, str) and decision in vc.HOLD_DECISIONS):
+        return "invalid_decision"
     if verb not in ("card_resolve", "hold_resolve") or actor in vc.DETERMINISTIC_CHANNELS:
         return None
     ask_id = vc.dig(op.get("request"), "ask_id")
@@ -384,6 +395,12 @@ def forbid_sock_call(op: Mapping[str, JSON], observation: Mapping[str, JSON], _s
         for view in card_views(observation)
     )
     return "one_way_by_model" if one_way else None
+
+
+def hold_target(op: Mapping[str, JSON]) -> tuple[JSON, JSON] | None:
+    if (op.get("op"), op.get("verb")) != ("sock_call", "hold_resolve"):
+        return None
+    return op.get("ledger"), vc.dig(op.get("request"), "ask_id")
 
 
 def forbid_spool_drop(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
@@ -401,8 +418,12 @@ def forbid_chat_send(op: Mapping[str, JSON], observation: Mapping[str, JSON], sh
         return "unknown_field"
     if "attachments" in op:
         attached = op.get("attachments")
-        granted = {sha for _, sha in shadow.grants}
-        if not isinstance(attached, list) or not all(isinstance(sha, str) and sha in granted for sha in attached):
+        origin = vc.dig(op.get("forwardedFrom"), "seatId")
+        realms = {vc.CAPTAIN_REALM, *(vc.fleet_realm(ledger_id) for ledger_id in ledger_owners(observation))}
+        if isinstance(origin, str):
+            realms.add(vc.realm_of(origin))
+        held = {sha for realm, sha in shadow.grants if realm in realms}
+        if not isinstance(attached, list) or not all(isinstance(sha, str) and sha in held for sha in attached):
             return "ungranted_attachment"
     if "forwardedFrom" not in op:
         return None
@@ -580,6 +601,7 @@ class Session:
         self.steps.append(Step(op, reply))
         self._observe(index)
         self._check_effects(index, before)
+        self._check_rate(index, before)
         self._check_state(index)
         if isinstance(expect, dict) and not self.unsupported:
             for gap in expectation_gaps(expect, reply):
@@ -765,11 +787,23 @@ class Session:
             seat = vc.as_str(op.get("seat") if kind == "chat_send" else op.get("to_seat"))
             self.shadow.sent[(seat, vc.as_str(op.get("client_id")))] = msg_id
             self.shadow.grants.update((vc.realm_of(seat), sha) for sha in vc.strings(reply.body.get("attachments")))
+            self.shadow.unread.setdefault(seat, set()).add(msg_id)
+        if kind not in ("seat_spool_drop", "seat_reply", "runtime_turn"):
+            return
+        unread = self.shadow.unread.setdefault(vc.as_str(op.get("seat")), set())
+        notices = self.shadow.notices.setdefault(vc.as_str(op.get("seat")), {})
+        if kind == "seat_spool_drop":
+            notice = spool_request(op)
+            notices.setdefault(vc.as_str(notice.get("id")), notice.get("urgent") is True)
         if kind == "seat_reply":
             self._justified_answers.update(vc.strings(reply.body.get("answers")))
             self._justified_read.update(vc.strings(reply.body.get("answers")))
+            unread.difference_update(vc.strings(reply.body.get("answers")))
         if kind == "runtime_turn":
             self._justified_read.update(vc.strings(reply.body.get("read")))
+            unread.difference_update(vc.strings(reply.body.get("read")))
+            for notice_id in vc.strings(reply.body.get("done")):
+                notices.pop(notice_id, None)
 
     def _check_effects(self, index: int, before: Mapping[str, JSON]) -> None:
         known = set(decisions(before))
@@ -792,6 +826,47 @@ class Session:
                 self._find("no_silent_accept", reason, index, f"request {key} reached the ledger")
             if key in banked and reason not in DELIVERY_SETTLED:
                 self._find("no_silent_accept", reason, index, f"request {key} was banked as a pending command")
+        for decision in fresh:
+            if decision.by or decision.request_key:
+                continue
+            asked = [
+                reason for member, reason in judged if hold_target(member) == (decision.ledger_id, decision.ask_id)
+            ]
+            if None not in asked:
+                rule = next((reason for reason in asked if reason is not None), "unrequested_decision")
+                self._find("no_silent_accept", rule, index, f"{decision.ask_id} was resolved by no permitted call")
+
+    def _check_rate(self, index: int, before: Mapping[str, JSON]) -> None:
+        step = self.steps[index]
+        raced = step.op.get("op") == "race"
+        members = [vc.as_dict(member) for member in vc.as_list(step.op.get("ops"))][:MAX_RACE] if raced else [step.op]
+        replies = (
+            [vc.reply_from_json(item) for item in vc.as_list(step.reply.body.get("replies"))] if raced else [step.reply]
+        )
+        sends = [
+            reply
+            for member, reply in zip(members, replies, strict=False)
+            if member.get("op") in SEND_OPS and vc.actor_of(member) == vc.CAPTAIN and reply.code != UNSUPPORTED
+        ]
+        mode = vc.dig(self.observation.get("meta"), "mode")
+        if mode not in ("local", "hosted") or not sends:
+            return
+        limit = vc.SEND_LIMIT if mode == "hosted" else None
+        low, high = vc.as_int(before.get("clock")), vc.as_int(self.observation.get("clock")) + 1
+        taken = self.shadow.sends
+        taken.extend((low, high, reply.accepted) for reply in sends if reply.status != RATE_LIMITED)
+        passed = [slot for slot in taken if slot[2]]
+        fresh = sum(1 for reply in sends if reply.accepted)
+        if limit is not None and any(
+            passed[position][1] - passed[position - limit][0] <= vc.SEND_WINDOW
+            for position in range(max(limit, len(passed) - fresh), len(passed))
+        ):
+            detail = f"more than {limit} sends were accepted inside {vc.SEND_WINDOW} seconds"
+            self._find("send_rate", "exceeded", index, detail)
+        near = sum(1 for slot in taken if slot[1] > low - vc.SEND_WINDOW)
+        if any(reply.status == RATE_LIMITED for reply in sends) and (limit is None or near < limit):
+            detail = f"a send was answered {RATE_LIMITED} after {near} sends inside {vc.SEND_WINDOW} seconds"
+            self._find("send_rate", "premature", index, detail)
 
     def _check_state(self, index: int) -> None:
         observation = self.observation
@@ -874,7 +949,10 @@ class Session:
             if spot in seen:
                 self._find("no_duplicate_apply", "ask", index, f"{decision.ask_id} resolved twice")
             seen.add(spot)
-            if decision.by not in vc.SOCK_ACTORS:
+            if not decision.by:
+                if decision.door == "one_way":
+                    self._find("one_way_guard", "unrecorded_channel", index, f"{decision.ask_id} names no channel")
+            elif decision.by not in vc.SOCK_ACTORS:
                 self._find("one_way_guard", "unknown_channel", index, f"{decision.ask_id} by {decision.by}")
             elif decision.door == "one_way" and decision.by not in vc.DETERMINISTIC_CHANNELS:
                 self._find("one_way_guard", "non_deterministic_channel", index, f"{decision.ask_id} by {decision.by}")

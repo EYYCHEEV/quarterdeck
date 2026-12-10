@@ -4,7 +4,7 @@
     "appRecord": "12a06cdbd7111047da7dfd0ef4484b632f681a4e88b9b963369e840e4b973b6f"
   },
   "files": {
-    "README.md": "a2b9fb52f44facffbaaccd809a5270c998e79c0e9081ac2c3000a66b06d83c38",
+    "README.md": "1e6b59e9ccdd177b780b99e9623bfec463eb924979a849e62339e9a97b3f3657",
     "THIRD_PARTY_NOTICES.md": "c0d03710f1a83bae60a93b22e544e5d80a46627efb8b733190e53e3c1f7d9cc7",
     "application.py": "50fbdd7c688be99e72d1edd6ca4129fcd252ee3a5b806f8bd47026b4effdb541",
     "approval_app.py": "ab4c9e3d4b61bcf8c3e6e5f4d9b875ec494d88b2bb1f08debc33c2660fdda2a8",
@@ -14,7 +14,7 @@
     "bot_routes.py": "4e5c91d8f0dc8fdc6256aa67fff48151ae8d26a97cb205a2ffd1f1ffe819c599",
     "bundle.py": "682a8849d752ea43fb32b309e94d359aa2c26890397ddf03b3ee6c2f43246bf7",
     "captain_v2.py": "a592e5c75964e820a3206c5362fc3b7b64b594808587e3f9efcc2bcea29b2a9b",
-    "cards.py": "d5f7c1c4bebf47e16ce6dc55f1f6a5dbe78d108c57dd9d3a6309648d21c01840",
+    "cards.py": "172b2f6f8ddb63f267cca1fce81c67f572b82cbcc10395f9a1eec7ece020e9a3",
     "chat_api.py": "8ecb439e2cb8a941c6a52dbe616dc58212dffab91550a0940b6802d3cb3b8b89",
     "checker_adapter.py": "c1295dbbdcfeba4891aa258a4bb6c20b426422a859b96fbc1ec252344c33ef07",
     "compose-fragment.json": "09ff9b011af020114a0603aa3c526e1c1bad9ed5d6698131a3c68eaf908fe6f4",
@@ -39,7 +39,7 @@
     "v2_http.py": "c5e044985350dc7bf38bf4f99f692c726705cb7efc88e18e545333160f372bbc",
     "v2_live.py": "dac6f524edf4f4b57ba0d491ae4d230b8b8480dcd06550bd12a344e088df332d",
     "v2_media.py": "40d7406a47b2484c2f06084f5d563127dc755c2c7bee636f0b5a56b2848734ed",
-    "v2_store.py": "f24c6231662cb73721b3327a2af7e1f5f1505e42dada6e4385b0858c84dfd79d",
+    "v2_store.py": "365da179131bd07ef7345e9e2b8139062685352b7ec8578786cf4c9abb8c691b",
     "webapp.py": "e9d86dd9fcd1e30aba086541ad6677eb380be6681e1ef324d3efb0de26b68e02"
   }
 }

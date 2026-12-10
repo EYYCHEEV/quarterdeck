@@ -49,7 +49,7 @@ class SendTest(ChatCase):
 
     def test_a_client_id_reused_for_another_payload_is_a_conflict_that_stores_nothing(self) -> None:
         source = self.home.bot_reply("bot-a", "r1", "the door file matches", [])["id"]
-        blob = self.home.upload("bot-a", b"log line\n", "log.txt")
+        blob = self.home.keep(b"log line\n")
         quote = {"id": source, "text": "door"}
         files = [{"sha256": blob["sha256"], "name": "log.txt"}]
         first = self.home.say("bot-a", "hello", "c1", quote=quote, attachments=files)
@@ -447,11 +447,12 @@ class ForwardTest(ChatCase):
         self.assertEqual(inbox[0]["forwardedFrom"], forwarded["forwardedFrom"])
         self.assertNotIn("forwardedFrom", inbox[1])
 
-    def test_a_claimed_forward_carries_only_the_files_of_its_source(self) -> None:
+    def test_a_claimed_forward_takes_a_file_from_the_seat_it_came_from_and_from_no_other(self) -> None:
+        self.home.register("bot-c")
         kept = self.home.upload("bot-a", b"log line\n", "log.txt")["sha256"]
-        other = self.home.upload("bot-a", b"unrelated\n", "other.txt")["sha256"]
+        other = self.home.upload("bot-c", b"unrelated\n", "other.txt")["sha256"]
         mine = {"sha256": kept, "name": "log.txt"}
-        stray = {"sha256": other, "name": "other.txt"}
+        theirs = {"sha256": other, "name": "other.txt"}
         source = self.home.bot_reply("bot-a", "r1", "the log", [], attachments=[mine])
         true = {
             "seatId": "bot-a",
@@ -460,7 +461,7 @@ class ForwardTest(ChatCase):
             "at": iso(self.home.clock()),
             "textSha256": hashlib.sha256(b"the log").hexdigest(),
         }
-        for number, files in enumerate(([stray], [mine, stray])):
+        for number, files in enumerate(([theirs], [mine, theirs])):
             body = {
                 "text": "the log",
                 "clientId": f"x{number}",
@@ -469,15 +470,18 @@ class ForwardTest(ChatCase):
             }
             reply = self._post("bot-b", "send", body)
             self.assertEqual((reply.status, reply.json), (422, {"error": "attachment"}))
+        self.assertFalse(self.home.store.has_grant(kept, "seat:bot-b"))
         self.assertFalse(self.home.store.has_grant(other, "seat:bot-b"))
         sent = self.home.say("bot-b", "the log", "x9", forwardedFrom=true, attachments=[mine])
         self.assertEqual(sent["forwardedFrom"], true)
         self.assertEqual([item["sha256"] for item in sent["attachments"]], [kept])
+        self.assertTrue(self.home.store.has_grant(kept, "seat:bot-b"))
+        self.assertFalse(self.home.store.has_grant(kept, "captain"))
 
 
 class AttachmentTest(ChatCase):
     def test_the_server_fills_type_and_size_and_grants_the_seat(self) -> None:
-        blob = self.home.upload("bot-a", b"notes\n", "notes.txt")
+        blob = self.home.keep(b"notes\n")
         files = [{"sha256": blob["sha256"], "name": "notes.txt"}]
         sent = self.home.say("bot-b", "", "c1", attachments=files)
         self.assertEqual(
@@ -496,7 +500,7 @@ class AttachmentTest(ChatCase):
         self.assertEqual(inbox[0]["attachments"], sent["attachments"])
 
     def test_an_unknown_or_ill_named_attachment_is_refused(self) -> None:
-        blob = self.home.upload("bot-a", b"notes\n", "notes.txt")["sha256"]
+        blob = self.home.keep(b"notes\n")["sha256"]
         cases: tuple[tuple[Any, int], ...] = (
             ([{"sha256": "0" * 64, "name": "x"}], 422),
             ([{"sha256": blob, "name": "../x"}], 400),
@@ -517,7 +521,7 @@ class AttachmentTest(ChatCase):
             "size": len(data),
             "name": "notes.txt",
         }
-        self.assertEqual(self.home.upload("bot-a", data, "notes.txt")["sha256"], contract["sha256"])
+        self.assertEqual(self.home.keep(data)["sha256"], contract["sha256"])
         body = {"text": "Hello", "clientId": "client-1", "attachments": [contract]}
         reply = self._post("bot-b", "send", body)
         self.assertEqual((reply.status, reply.json["attachments"]), (200, [contract]))
@@ -538,6 +542,19 @@ class AttachmentTest(ChatCase):
         self.assertEqual(refused, {"ok": False, "error": "attachment"})
         allowed = self.home.bot_reply("bot-a", "r1", "see", [], attachments=files)
         self.assertTrue(allowed["ok"])
+
+    def test_a_file_only_a_seat_holds_is_attached_only_once_the_captain_holds_it(self) -> None:
+        blob = self.home.upload("bot-a", b"notes\n", "notes.txt")["sha256"]
+        files = [{"sha256": blob, "name": "notes.txt"}]
+        for seat_id in ("bot-a", "bot-b"):
+            reply = self._post(seat_id, "send", {"text": "see", "clientId": "c1", "attachments": files})
+            self.assertEqual((reply.status, reply.json), (422, {"error": "attachment"}))
+        self.assertFalse(self.home.store.has_grant(blob, "seat:bot-b"))
+        self.assertEqual(self._thread("bot-b")["messages"], [])
+        self.assertEqual(self.home.keep(b"notes\n")["sha256"], blob)
+        sent = self.home.say("bot-b", "see", "c1", attachments=files)
+        self.assertEqual([item["sha256"] for item in sent["attachments"]], [blob])
+        self.assertTrue(self.home.store.has_grant(blob, "seat:bot-b"))
 
 
 if __name__ == "__main__":

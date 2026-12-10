@@ -615,14 +615,11 @@ class LocalStore:
         )
         return None if row is None else Blob(*row)
 
-    def has_grant(self, sha256: str, realm: str | None = None) -> bool:
-        if realm is None:
-            row = self._row("SELECT 1 FROM blob_grants WHERE sha256 = ? LIMIT 1", (sha256,))
-        else:
-            row = self._row(
-                "SELECT 1 FROM blob_grants JOIN blobs USING(sha256) WHERE realm = ? AND sha256 = ?",
-                (realm, sha256),
-            )
+    def has_grant(self, sha256: str, realm: str) -> bool:
+        row = self._row(
+            "SELECT 1 FROM blob_grants JOIN blobs USING(sha256) WHERE realm = ? AND sha256 = ?",
+            (realm, sha256),
+        )
         return row is not None
 
     def preference(self, key: str) -> tuple[Any, int] | None:

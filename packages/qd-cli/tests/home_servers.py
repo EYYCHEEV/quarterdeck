@@ -45,7 +45,7 @@ class LocalHome:
         self.store = importlib.import_module("localstore").LocalStore(self.home)
         blobs = importlib.import_module("localmedia").BlobStore(self.home, self.store)
         self.desk = self.seatsock.SeatDesk(self.store, blobs)
-        self.chat = importlib.import_module("localchat").ChatDesk(self.store, dict)
+        self.chat = importlib.import_module("localchat").ChatDesk(self.store, dict, tuple)
         enrolment = {
             "cli_kind": "stronk-omp",
             "kind": "commander",

@@ -1,7 +1,7 @@
 {
   "format": "v2-fuzz-reproducer/1",
   "found_on": "reference:html_proof_scripts",
-  "mutation": "interleave: raced ops 1 and 2",
+  "mutation": "",
   "ops": [
     {
       "actor": "bot-a",

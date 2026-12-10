@@ -9,7 +9,7 @@ import localguard
 import media_rules
 from fleetdesk import ASK, FLEET_CARD, SEAT_CARD, FleetDesk
 from localbundle import Bundle
-from localchat import ChatDesk
+from localchat import CAPTAIN_REALM, ChatDesk
 from localevents import EventFeed
 from localmedia import BlobStore, MediaRefusedError
 from localstore import LocalStore
@@ -35,7 +35,6 @@ FORWARD = ("POST", "/captain/api/chat/{seat_id}/forward")
 MEDIA = ("GET", "/captain/media/{sha256}")
 UPLOAD = ("POST", "/captain/media")
 CSRF_HEADER = "x-csrf-token"
-CAPTAIN_REALM = "captain"
 EVENTS = ("GET", "/captain/events")
 ROUTES = (
     META,

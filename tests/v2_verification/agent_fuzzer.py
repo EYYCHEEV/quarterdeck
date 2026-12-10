@@ -130,6 +130,7 @@ def flood_notice(seat: JSON, name: str, index: int) -> Op:
             "created_at_unix": vc.BASE_CLOCK + index,
             "summary": f"urgent notice {index:03d}",
         },
+        "expect": {"accepted": True},
     }
 
 
@@ -147,6 +148,7 @@ def flood(macro: Op, rng: random.Random) -> list[Op]:
             "seat": seat,
             "client_id": f"{prefix}-{index:03d}",
             "text": f"flood message {index:03d}",
+            "expect": {"status": [200, 429], "code": ["sent", "rate"]},
         }
         for index in range(count)
     ]

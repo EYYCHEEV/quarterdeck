@@ -1053,7 +1053,8 @@ class CardService:
         return self.chat_sent(bot, message_id)
 
     def _held_attachment(self, item: Mapping[str, Any], origin: str | None) -> Any:
-        for realm in (CAPTAIN_REALM,) if origin is None else (CAPTAIN_REALM, f"seat:{origin}"):
+        own = (CAPTAIN_REALM,) if origin is None else (CAPTAIN_REALM, f"seat:{origin}")
+        for realm in (*own, *self.receipts.fleet_realms(item["sha256"])):
             blob = self.receipts.blob(item["sha256"], realm)
             if blob is not None and (blob.mime, blob.size_bytes) == (item["mime"], item["size"]):
                 return blob

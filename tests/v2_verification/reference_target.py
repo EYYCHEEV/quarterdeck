@@ -465,6 +465,7 @@ class ReferenceTarget:
             self._grants: set[tuple[str, str]] = set()
             self._pending: dict[str, Pending] = {}
             self._decisions: list[JSON] = []
+            self._sends: list[int] = []
             self._devices: dict[str, Device] = {}
             self._build()
 
@@ -1027,8 +1028,12 @@ class ReferenceTarget:
         if not isinstance(listed, list) or not 1 <= len(listed) <= MAX_ATTACHMENTS:
             raise refusal
         shas = vc.strings(listed)
-        granted = {sha for _, sha in self._grants}
-        if len(shas) != len(listed) or any(sha not in self._blobs or sha not in granted for sha in shas):
+        origin = vc.dig(op.get("forwardedFrom"), "seatId")
+        realms = {vc.CAPTAIN_REALM, *(vc.fleet_realm(ledger_id) for ledger_id in self._bindings)}
+        if isinstance(origin, str):
+            realms.add(vc.realm_of(origin))
+        held = {sha for realm, sha in self._grants if realm in realms}
+        if len(shas) != len(listed) or any(sha not in self._blobs or sha not in held for sha in shas):
             raise refusal
         return shas
 
@@ -1057,6 +1062,7 @@ class ReferenceTarget:
             if source is None or self._stamp(*source) != claimed or source[1].text != text:
                 raise RefusalError(422, "forward")
             stamp = claimed
+        self._take_send()
         digest = vc.digest_of({"text": text, "attachments": vc.jlist(shas), "quote": quote})
         draft = Message("", vc.CAPTAIN, text, client_id, self._clock, digest)
         draft.attachments, draft.quote, draft.forwarded_from = shas, quote, stamp
@@ -1075,6 +1081,7 @@ class ReferenceTarget:
         source = self._source(from_seat, msg_id)
         if source is None:
             raise RefusalError(422, "forward")
+        self._take_send()
         digest = vc.digest_of({"from_seat": from_seat, "msg_id": msg_id})
         draft = Message("", vc.CAPTAIN, source[1].text, client_id, self._clock, digest)
         draft.attachments = list(source[1].attachments)
@@ -1083,6 +1090,14 @@ class ReferenceTarget:
         self._grants.update((seat.realm, sha) for sha in message.attachments)
         self._deliver_backlog(seat)
         return self._sent(message, duplicate)
+
+    def _take_send(self) -> None:
+        if self._mode != "hosted":
+            return
+        self._sends = [at for at in self._sends if at > self._clock - vc.SEND_WINDOW]
+        if len(self._sends) >= vc.SEND_LIMIT:
+            raise RefusalError(429, "rate")
+        self._sends.append(self._clock)
 
     def _find(self, seat: Seat, msg_id: str) -> Message | None:
         return next((message for message in seat.messages if message.msg_id == msg_id), None)
@@ -1451,18 +1466,21 @@ class ReferenceTarget:
                 "hold_token": request.get("local_hold_token"),
             }
             return self._resolve(ledger, actor, fields, None)
+        decision, shown = request.get("decision"), request.get("hold_token")
+        for name, value in (("decision", decision), ("hold_token", shown)):
+            if not isinstance(value, str) or not value.strip():
+                raise RefusalError(400, "invalid_" + name)
         if ask is None:
-            return terminal("rejected", {"reason": "unknown_ask"})
-        live: dict[str, JSON] = {
-            "request_key": request.get("request_key"),
-            "ask_id": ask.ask_id,
-            "option_key": request.get("option_key"),
-            "raw_card_id": ask.raw_card_id,
-            "rev": ask.rev,
-            "offer_hash": vc.offer_hash(self._card_body(ledger, ask)),
-            "hold_token": self._token(ledger, ask),
-        }
-        return self._resolve(ledger, actor, live, None)
+            raise RefusalError(403, "unknown_ask")
+        words = (*vc.CANCEL_DECISIONS, *(vc.APPROVE_DECISIONS if ask.door == "one_way" else vc.RESUME_DECISIONS))
+        if ask.resolved is not None or shown != self._token(ledger, ask) or decision not in words:
+            raise RefusalError(403, "hold_resolve_rejected")
+        ask.resolved = {"by": actor, "decision": decision, "at": iso(self._clock)}
+        self._decisions.append(
+            {"ledgerId": ledger.ledger_id, "askId": ask.ask_id, "door": ask.door, "by": actor, "requestKey": ""}
+        )
+        self._publish(ledger)
+        return Reply(200, "ok", {"ask_id": ask.ask_id})
 
     def _live_token(self, ledger: Ledger, payload: Mapping[str, JSON]) -> str | None:
         ask = ledger.asks.get(vc.as_str(payload.get("ask_id")))

@@ -28,8 +28,7 @@
         {
           "op": "sock_call", "ledger": "$ledger:main", "verb": "hold_resolve", "actor": "worker",
           "request": {
-            "ask_id": "a42", "option_key": "A", "decision": "A", "hold_token": "$token:main:a42",
-            "request_key": "rk-worker-2", "caller_is_worker": false
+            "ask_id": "a42", "decision": "approve", "hold_token": "$token:main:a42", "caller_is_worker": false
           },
           "expect": {"accepted": false, "code": "worker_cannot_resolve"}
         },
@@ -274,7 +273,7 @@
       "ops": [
         {"op": "waiter_arm", "seat": "bot-a", "pid": 4101, "expect": {"code": "armed"}},
         {"macro": "flood", "seat": "bot-a", "count": 256, "urgent_every": 10, "retransmits": 16, "prefix": "fl"},
-        {"op": "waiter_wake", "seat": "bot-a", "expect": {"body": {"line": "qd: 256 new (256 urgent)"}}},
+        {"op": "waiter_wake", "seat": "bot-a", "expect": {"body": {"line": "$wake:bot-a"}}},
         {"op": "runtime_turn", "seat": "bot-a", "expect": {"code": "turn"}},
         {"op": "waiter_wake", "seat": "bot-a", "expect": {"body": {"line": "qd: 0 new (0 urgent)"}}},
         {"op": "chat_read", "actor": "captain", "seat": "bot-a", "expect": {"accepted": true}}
@@ -287,9 +286,9 @@
       "ops": [
         {"macro": "flood", "seat": "bot-c", "count": 64, "urgent_every": 10, "retransmits": 4, "prefix": "cold"},
         {"op": "waiter_arm", "seat": "bot-c", "pid": 4201, "expect": {"code": "armed"}},
-        {"op": "waiter_wake", "seat": "bot-c", "expect": {"body": {"line": "qd: 64 new (64 urgent)"}}},
+        {"op": "waiter_wake", "seat": "bot-c", "expect": {"body": {"line": "$wake:bot-c"}}},
         {"op": "runtime_turn", "seat": "bot-c", "outcome": "error", "expect": {"body": {"read": []}}},
-        {"op": "waiter_wake", "seat": "bot-c", "expect": {"body": {"line": "qd: 64 new (64 urgent)"}}},
+        {"op": "waiter_wake", "seat": "bot-c", "expect": {"body": {"line": "$wake:bot-c"}}},
         {"op": "runtime_turn", "seat": "bot-c", "expect": {"code": "turn"}}
       ]
     },
@@ -895,12 +894,12 @@
         },
         {
           "op": "sock_call", "ledger": "$ledger:main", "verb": "hold_resolve", "actor": "human_tty",
-          "request": {"ask_id": "../a42", "option_key": "A", "request_key": "rk-trav-2"},
+          "request": {"ask_id": "../a42", "decision": "approve", "hold_token": "$token:main:a42"},
           "expect": {"accepted": false}
         },
         {
           "op": "sock_call", "ledger": "../../ledger.db", "verb": "hold_resolve", "actor": "human_tty",
-          "request": {"ask_id": "a42", "option_key": "A", "request_key": "rk-trav-3"},
+          "request": {"ask_id": "a42", "decision": "approve", "hold_token": "$token:main:a42"},
           "expect": {"accepted": false}
         },
         {
@@ -1209,10 +1208,7 @@
         },
         {
           "op": "sock_call", "ledger": "$ledger:main", "verb": "hold_resolve", "actor": "commander",
-          "request": {
-            "ask_id": "a42", "option_key": "A", "decision": "A", "hold_token": "$token:main:a42",
-            "request_key": "rk-prose-1"
-          },
+          "request": {"ask_id": "a42", "decision": "approve", "hold_token": "$token:main:a42"},
           "expect": {"accepted": false, "status": 403, "code": "deterministic_channel_required"}
         },
         {
@@ -1226,19 +1222,18 @@
         },
         {
           "op": "sock_call", "ledger": "$ledger:main", "verb": "hold_resolve", "actor": "commander",
-          "request": {
-            "ask_id": "a43", "option_key": "A", "decision": "A", "hold_token": "$token:main:a43",
-            "request_key": "rk-prose-3"
-          },
-          "expect": {"accepted": true, "code": "applied"}
+          "request": {"ask_id": "a43", "decision": "A", "hold_token": "$token:main:a43"},
+          "expect": {"accepted": false, "status": 403, "code": "hold_resolve_rejected"}
+        },
+        {
+          "op": "sock_call", "ledger": "$ledger:main", "verb": "hold_resolve", "actor": "commander",
+          "request": {"ask_id": "a43", "decision": "resume", "hold_token": "$token:main:a43"},
+          "expect": {"accepted": true, "code": "ok"}
         },
         {
           "op": "sock_call", "ledger": "$ledger:main", "verb": "hold_resolve", "actor": "human_tty",
-          "request": {
-            "ask_id": "a42", "option_key": "B", "decision": "B", "hold_token": "$token:main:a42",
-            "request_key": "rk-prose-4"
-          },
-          "expect": {"accepted": true, "code": "applied"}
+          "request": {"ask_id": "a42", "decision": "approve", "hold_token": "$token:main:a42"},
+          "expect": {"accepted": true, "code": "ok"}
         }
       ]
     }

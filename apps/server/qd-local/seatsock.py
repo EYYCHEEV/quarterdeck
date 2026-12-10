@@ -200,7 +200,7 @@ class SeatDesk:
         if not all(isinstance(item, str) for item in answers):
             raise _refuse()
         attachments = (
-            checked_attachments(self._store, request["attachments"], "seat:" + seat_id)
+            checked_attachments(self._store, request["attachments"], ["seat:" + seat_id])
             if "attachments" in request
             else []
         )

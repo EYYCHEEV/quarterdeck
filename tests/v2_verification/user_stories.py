@@ -36,7 +36,6 @@ PNG = b"".join(
 )
 DRAFT = "Line one with accents: caf\u00e9 na\u00efve\nline two\twith a tab\n\u6700\u5f8c\u306e\u884c"
 MADE_UP_QUOTE = "a quote the seat made up"
-SEND_WINDOW_SECONDS = 60
 OFFLINE_COPY = (
     r" is offline\. (?:Decisions offline since|Last heard|Checked at) \d{1,2}:\d\d(?: [AP]M)?\. No approval sent\."
 )
@@ -161,7 +160,7 @@ def send_at_the_pace_the_home_allows(run: StoryRun, seat: str, client_id: str, t
     message = captain("chat_send", seat=seat, client_id=client_id, text=text)
     sent = run.do(message)
     if (sent.status, sent.code) == (429, "rate"):
-        run.do(control("clock_advance", seconds=SEND_WINDOW_SECONDS))
+        run.do(control("clock_advance", seconds=vc.SEND_WINDOW))
         sent = run.do(message)
     return vc.as_str(sent.body.get("msg_id"))
 
@@ -275,6 +274,12 @@ def forward_proof(run: StoryRun) -> None:
     run.check("client_written_provenance_refused", refused(forged) and len(lone) == 1, forged)
     seat = run.do({**forward, "actor": SEAT_C, "client_id": "story3-forged"})
     run.check("seat_cannot_forge_forward", unauthorized(seat), seat.status)
+    notes: Op = {"op": "media_put", "actor": SEAT_B, "name": "story3-notes.txt", "declared_mime": "text/plain"}
+    private = vc.as_str(run.do({**notes, "content": "working notes of another seat"}).body.get("sha256"))
+    lift = captain("chat_send", seat=SEAT_C, client_id="story3-lift", text="See these notes.", attachments=[private])
+    lifted = run.do(lift)
+    reached = run.do({"op": "media_probe", "actor": SEAT_C, "sha256": private})
+    run.check("other_seat_file_not_attached", bool(private) and refused(lifted) and reached.status == 404, lifted)
 
 
 def multi_select_copy(run: StoryRun) -> None:
@@ -672,6 +677,7 @@ STORIES: tuple[Story, ...] = (
             "provenance_immutable_on_retry",
             "client_written_provenance_refused",
             "seat_cannot_forge_forward",
+            "other_seat_file_not_attached",
         ),
         forward_proof,
     ),

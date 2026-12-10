@@ -373,6 +373,9 @@ class FleetWatcher:
                 return ledger
         return None
 
+    def ledger_ids(self) -> list[str]:
+        return [ledger.ledger_id for ledger in self.ledgers() if ledger.snapshot is not None]
+
     def waiters_down(self) -> dict[str, str]:
         down: dict[str, str] = {}
         for ledger in self.ledgers():

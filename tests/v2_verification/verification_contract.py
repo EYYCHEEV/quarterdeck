@@ -38,6 +38,8 @@ SPOOL_LIMIT = 1024 * 1024
 INLINE_LIMIT = 65536
 REPEAT_CAP = 64 * 1024 * 1024
 COMMAND_TTL = 30
+SEND_LIMIT = 10
+SEND_WINDOW = 60
 SNIFF_BYTES = 512
 
 THEMES = ("system", "light", "dark")
@@ -58,6 +60,10 @@ PRIVILEGED_VERBS = frozenset(
 SPOOL_ALLOWLIST = frozenset({"ask_create"})
 DETERMINISTIC_CHANNELS = frozenset({"web", "uplink", "human_tty"})
 SOCK_ACTORS = frozenset({"web", "uplink", "human_tty", "commander"})
+APPROVE_DECISIONS = ("approve", "approved")
+RESUME_DECISIONS = (*APPROVE_DECISIONS, "answer", "resolved", "resume")
+CANCEL_DECISIONS = ("deny", "denied", "cancel")
+HOLD_DECISIONS = frozenset({*RESUME_DECISIONS, *CANCEL_DECISIONS, "rework", "revise_plan"})
 RESULT_STATUS = {
     "applied": 200,
     "ok": 200,

@@ -1,7 +1,7 @@
 import hashlib
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 import media_rules
 from localstore import Draft, KeyConflictError, LocalStore, Message, Seat, ThreadFacts, UnknownAnswerError
@@ -28,6 +28,7 @@ ATTACHMENTS = 10
 NAME_CHARS = 255
 ATTACHMENT_SHAPES = ({"sha256", "name"}, {"sha256", "mime", "size", "name"})
 ENVELOPE_KEYS = {"seatId", "messageId", "from", "at", "textSha256"}
+CAPTAIN_REALM = "captain"
 
 
 def text_sha256(text: str) -> str:
@@ -108,7 +109,7 @@ def checked_quote(store: LocalStore, seat_id: str, raw: object) -> Json:
     }
 
 
-def checked_attachments(store: LocalStore, raw: object, realm: str | None) -> list[Json]:
+def checked_attachments(store: LocalStore, raw: object, realms: Sequence[str]) -> list[Json]:
     if not isinstance(raw, list) or len(raw) > ATTACHMENTS:
         raise RefusedError(400, "bad_request")
     kept: list[Json] = []
@@ -121,7 +122,7 @@ def checked_attachments(store: LocalStore, raw: object, realm: str | None) -> li
         if name is None or "/" in name or "\\" in name:
             raise RefusedError(400, "bad_request")
         blob = store.blob(sha256)
-        if blob is None or not store.has_grant(sha256, realm):
+        if blob is None or not any(store.has_grant(sha256, realm) for realm in realms):
             raise RefusedError(422, "attachment")
         held = (blob.mime, blob.size_bytes)
         claimed = (item["mime"], item["size"]) if "mime" in item else held
@@ -175,10 +176,12 @@ class ChatDesk:
         self,
         store: LocalStore,
         waiters_down: Callable[[], Mapping[str, str]],
+        ledger_ids: Callable[[], Iterable[str]],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
         self._waiters_down = waiters_down
+        self._ledger_ids = ledger_ids
         self._clock = clock
 
     def _seat(self, seat_id: str) -> Seat:
@@ -265,11 +268,9 @@ class ChatDesk:
         if text is None:
             raise RefusedError(400, "bad_request")
         source = self._source(body["forwardedFrom"], text) if "forwardedFrom" in body else None
-        attachments = checked_attachments(self._store, body["attachments"], None) if "attachments" in body else []
-        if source is not None:
-            carried = {item["sha256"] for item in source.attachments}
-            if any(item["sha256"] not in carried for item in attachments):
-                raise RefusedError(422, "attachment")
+        origin = [] if source is None else ["seat:" + source.seat_id]
+        realms = [CAPTAIN_REALM, *origin, *("fleet:" + ledger_id for ledger_id in self._ledger_ids())]
+        attachments = checked_attachments(self._store, body["attachments"], realms) if "attachments" in body else []
         if not text and not attachments:
             raise RefusedError(400, "bad_request")
         draft = Draft(

@@ -1192,6 +1192,28 @@ class CaptainMailboxRouteTests(HostedCase):
         self.assertEqual((granted.mime, granted.size_bytes), (self.held["mime"], self.held["size"]))
         self.assertIsNone(self.store.blob(self.held["sha256"], "captain"))
 
+    def fleet_proof(self, ledger: str) -> dict[str, Any]:
+        target = support.v2_media.Target(f"fleet:{ledger}", False, None, None)
+        proof = io.BytesIO(support.PROOF_BYTES)
+        return self.attachment(self.hosted.bots.keep(proof, len(support.PROOF_BYTES), target))
+
+    def test_a_proof_a_fleet_holds_is_attached_and_the_seat_then_holds_it(self) -> None:
+        support.enrol(self.store, "m-1")
+        self.store.ingest_snapshot("m-1", "nonce-one", support.snapshot(5))
+        proof = self.fleet_proof(LEDGER)
+        self.assertIsNone(self.store.blob(proof["sha256"], "seat:bot-c"))
+        self.settled(self.send(text="See the proof", attachments=[proof]), "See the proof", attachments=[proof])
+        granted = self.store.blob(proof["sha256"], "seat:bot-c")
+        self.assertEqual((granted.mime, granted.size_bytes), (proof["mime"], proof["size"]))
+        self.assertIsNone(self.store.blob(proof["sha256"], "seat:bot-b"))
+        self.assertIsNone(self.store.blob(proof["sha256"], "captain"))
+
+    def test_a_file_under_a_fleet_name_no_ledger_backs_is_not_attached(self) -> None:
+        stray = self.fleet_proof(support.SIBLING)
+        self.assertEqual(self.send(text="See the proof", attachments=[stray]), (422, {"error": "attachment"}))
+        self.assertEqual(self.mailed(), [])
+        self.assertIsNone(self.store.blob(stray["sha256"], "seat:bot-c"))
+
     def test_forwarded_words_are_mailed_with_where_they_came_from(self) -> None:
         origin = self.hear("b1", "the original words")
         self.settled(self.forward(origin), "the original words", forwardedFrom=origin)

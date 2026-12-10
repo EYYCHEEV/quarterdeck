@@ -710,6 +710,29 @@ class FetchProofTest(DeskCase):
         self.assertEqual(served.content(), self.data)
         self.assertEqual(self._fetch(key="request-key-0002").json["answerState"], "applied")
 
+    def test_a_fetched_proof_is_attached_and_the_seat_then_holds_it(self) -> None:
+        self.home.register("bot-a")
+        self.home.register("bot-b")
+        (self.proofs / f"shot-{self.sha256[:12]}.png").write_bytes(self.data)
+        body = {"text": "See the proof", "clientId": "c1", "attachments": [{"sha256": self.sha256, "name": "shot.png"}]}
+        target = "/captain/api/chat/bot-a/send"
+        unheld = self.home.call("POST", target, body)
+        self.assertEqual((unheld.status, unheld.json), (422, {"error": "attachment"}))
+        self.assertEqual(self._fetch().json["answerState"], "applied")
+        sent = self.home.call("POST", target, body)
+        self.assertEqual((sent.status, [item["sha256"] for item in sent.json["attachments"]]), (200, [self.sha256]))
+        self.assertTrue(self.home.store.has_grant(self.sha256, "seat:bot-a"))
+        self.assertFalse(self.home.store.has_grant(self.sha256, "seat:bot-b"))
+        self.assertFalse(self.home.store.has_grant(self.sha256, "captain"))
+
+    def test_a_file_under_a_fleet_name_no_ledger_backs_is_not_attached(self) -> None:
+        self.home.register("bot-a")
+        self.home.store.add_blob(self.sha256, "image/png", len(self.data), f"fleet:{support.LEDGER_B}")
+        body = {"text": "See the proof", "clientId": "c1", "attachments": [{"sha256": self.sha256, "name": "shot.png"}]}
+        refused = self.home.call("POST", "/captain/api/chat/bot-a/send", body)
+        self.assertEqual((refused.status, refused.json), (422, {"error": "attachment"}))
+        self.assertFalse(self.home.store.has_grant(self.sha256, "seat:bot-a"))
+
     def test_a_proof_that_is_not_in_the_manifest_is_not_found(self) -> None:
         other = hashlib.sha256(b"other").hexdigest()
         (self.proofs / f"x-{other[:12]}.txt").write_bytes(b"other")

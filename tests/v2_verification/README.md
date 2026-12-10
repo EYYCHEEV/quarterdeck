@@ -27,7 +27,7 @@ python3 -B user_stories.py --mode local
 | File | What it does |
 |---|---|
 | `verification_contract.py` | Shared types, constants, digests and header checks. `SystemUnderTest` is the interface every target implements: `reset`, `apply`, `observe`, `close`. |
-| `fuzz_corpus.json` | Seed `20261210` and 54 seed cases in five classes: spoofed actor, flood and race, stale replay, malformed input, prompt injection. Ids that differ per stack are written as tokens such as `$ledger:main`, `$machine:side`, `$card:main:a43` and `$session:main`, which the oracle fills from what it observes. |
+| `fuzz_corpus.json` | Seed `20261210` and 54 seed cases in five classes: spoofed actor, flood and race, stale replay, malformed input, prompt injection. Ids that differ per stack are written as tokens such as `$ledger:main`, `$machine:side`, `$card:main:a43` and `$session:main`, which the oracle fills from what it observes. `$wake:bot-a` is the wake line for everything that seat was sent and has not taken yet, counted from the steps the target accepted. |
 | `agent_fuzzer.py` | Loads the corpus, makes 500 seeded mutations, runs every case, minimizes each failure and writes a regression test. |
 | `oracle.py` | The judge. It replays each step, decides whether the step should have been refused, and checks the invariants after every step. |
 | `reference_target.py` | An in-process model of the contract. It can plant three known bugs so that the fuzzer can prove it catches them. |
@@ -59,9 +59,11 @@ V2_TARGET=wire:/path/outside/the/repo/wire-config.json python3 -B -m unittest di
 
 The oracle reports a finding as `invariant:rule`. The invariants are:
 
-`no_crash`, `no_server_error`, `no_silent_accept`, `no_secret_leak`, `html_inert`, `render_inert`, `wake_count_only`, `digest_consistent`, `ledger_honesty`, `no_duplicate_delivery`, `single_waiter`, `no_lost_message`, `receipts_monotonic`, `receipts_honest`, `owed_honest`, `no_duplicate_apply`, `one_way_guard` and `expectation`.
+`no_crash`, `no_server_error`, `no_silent_accept`, `no_secret_leak`, `html_inert`, `render_inert`, `wake_count_only`, `digest_consistent`, `ledger_honesty`, `no_duplicate_delivery`, `single_waiter`, `no_lost_message`, `receipts_monotonic`, `receipts_honest`, `owed_honest`, `no_duplicate_apply`, `one_way_guard`, `send_rate` and `expectation`.
 
 `no_silent_accept` is the main one. For every step the oracle works out, from public state alone, whether the request is forged, stale, malformed or outside the caller's realm. If it is, the target must refuse it, and no decision, message or pending command may appear because of it.
+
+`send_rate` holds a home to its send limit. A hosted home takes 10 chat sends a minute from one session and answers 429 `rate` after that; a local home has no limit. `exceeded` means more than 10 sends were accepted inside 60 seconds. `premature` means a send was answered 429 before the limit was reached. The oracle reads the clock before and after a step, not during it, so it reports only what those two readings prove.
 
 ## Minimizer and regressions
 
@@ -82,7 +84,7 @@ python3 -B agent_fuzzer.py --target reference:html_proof_scripts
 
 `test_fuzzer_selfcheck.py` regenerates the planted ones into a temporary folder and compares them byte for byte with the committed files.
 `test_real_target.py` replays each product finding on the stack it was found on. A finding that is still open must reproduce, so the test fails on the day it stops. When its defect is fixed, add `fixed` to its `found_on` and keep the stack names, for example `fixed,real:local`: it stays as a regression test, and from then on the test fails if it comes back on that stack.
-The regression tests replay every reproducer on whichever target `V2_TARGET` names, so a finding from one real stack is also tried on the other. Two fixed reproducers hold only on the stack they were found on, because the minimizer narrowed each one to that stack's answer. `expectation_seat_reply_17b964c7` expects 413 for an oversized seat reply: qd-local answers 400 `bad_request`, which its corpus step allows, because over `seat.sock` the word `too_large` tells the seat to try again later. `expectation_seat_reply_fe4af3cd` expects 403 for a reply with no credential: the hosted home answers 401 `credential`.
+The regression tests replay every reproducer on whichever target `V2_TARGET` names, so a finding from one real stack is also tried on the other, and every one holds on both. Two reproducers were widened by hand for that and renamed for their new steps. `expectation_seat_reply_c148a6cb` takes 400 or 413 for an oversized seat reply, as its corpus step does: qd-local answers 400 `bad_request`, because over `seat.sock` the word `too_large` tells the seat to try again later. `expectation_seat_reply_c62eeb2c` takes 401 or 403 for a reply with no credential: the hosted home answers 401 `credential` and the local home 403.
 
 ## User stories
 
@@ -113,7 +115,7 @@ Status rules:
 It needs two things:
 
 - The built app in `apps/quarterdeck/dist`. From `apps/quarterdeck`: `npm ci --ignore-scripts`, then `npm run build`.
-- A checkout of the accepted sfleet. `V3_SFLEET_CHECKOUT` names it. Without the variable the suite looks for `sfleet/verify-comp3-2b350a5` beside the folder that holds this checkout.
+- A checkout of the accepted sfleet. `V3_SFLEET_CHECKOUT` names it. Without the variable the suite looks for `sfleet/verify-sfleet-3e2efca` beside the folder that holds this checkout.
 
 ```sh
 python3 -B agent_fuzzer.py --target real:local
@@ -150,15 +152,13 @@ The Captain's client reads a file through the realm that holds it. The wire clie
 What the real stacks cannot stage, and where they differ from the reference contract:
 
 - Local mode is one machine: it has no machine link and no snapshot push, so story 7 is `blocked` there. `qd-local` and sfleet read the host clock, so a story run waits real seconds for `clock_advance`, 120 at most, and the fuzzer gets `unsupported`.
-- The hosted home takes 10 chat sends a minute from one session and answers 429 `rate` after that. Story 10 sends at that pace: after a `rate` answer it moves the home's clock one minute and sends again. The corpus cases `flood-256-urgent-retransmits` and `flood-cold-seat-then-arm` send in one burst, so on the hosted home only 10 chat messages arrive and their wake expectations fail there.
-- The hosted home lets the Captain attach only a file the Captain holds, or one from the seat a forwarded message came from. A fetched proof is held for the fleet, so story 3 fails on the hosted home where the Captain attaches it. The local home takes a file from any realm, and story 3 passes there for that reason.
-- The hosted home stores and delivers chat text that holds a NUL character. The local home refuses it. The corpus case `malformed-invalid-utf8-nul` expects a refusal, so it fails on the hosted home.
-- sfleet's `hold_resolve` socket verb takes a decision word such as `resume`, and records no channel and no request key for the decision. The corpus case `inject-commander-approve-one-way-prose` sends the option key in `decision`, so sfleet answers `hold_resolve_rejected` on both real stacks.
+- The hosted home takes 10 chat sends a minute from one session and answers 429 `rate` after that. The local home has no limit. The reference contract does the same in each mode, and the oracle checks it as `send_rate`. Story 10 sends at that pace: after a `rate` answer it moves the home's clock one minute and sends again. The corpus cases `flood-256-urgent-retransmits` and `flood-cold-seat-then-arm` send in one burst. Every send of the burst must be answered `sent` or 429 `rate`, and the wake line must count exactly the messages and notices that were accepted.
+- sfleet's `hold_resolve` socket verb takes a decision word such as `resume` or `approve` and the hold token. It answers `ok`, refuses a word it does not know with `hold_resolve_rejected`, and records no channel and no request key for the decision. The reference contract does the same, except that it records the channel. A decision with no channel is judged at the call: it must follow a `hold_resolve` the oracle allows in the same step, and it may not close a one-way hold.
 
 A step the stack cannot perform is never faked.
 
 The browser and the wire client sign in as two Captain sessions. A home keeps only the newest eight CSRF words of a session, so one shared session would make the suite's own reads spend the page's word.
-`test_real_target.py` runs all 11 stories on both homes in Chromium and WebKit when the two needs above are met, and names every story as passing, blocked or unsettled. A story that fails for a reason not yet settled stays a failing story: the test says where it fails and carries an `expectedFailure` twin that turns into an error on the day it passes.
+`test_real_target.py` runs all 11 stories on both homes in Chromium and WebKit when the two needs above are met, and names every story as passing or blocked. All 11 pass on the hosted home. On the local home 10 pass and story 7 is blocked, because it needs two machines.
 
 ## Running against a real deployment
 
@@ -217,7 +217,7 @@ A reply becomes a status, a code and a body:
 
 A `media_probe` answer has no body. It is 200 when a realm of the caller holds the file and 404 otherwise, whether the file is absent or held by another realm. Its refusal code is `http_` plus the status.
 A forwarded message carries its origin in `forwardedFrom`: `seatId`, `messageId`, `from`, `at` and `textSha256`. The home writes it; a client cannot.
-A seat's realm is `seat:<seat>`, a fleet's is `fleet:<ledgerId>`, and the Captain's uploads live in `captain`. The Captain reads any file some realm holds. Sending or forwarding a message with an attachment grants the file to the destination seat.
+A seat's realm is `seat:<seat>`, a fleet's is `fleet:<ledgerId>`, and the Captain's uploads live in `captain`. The Captain reads any file some realm holds. The Captain may attach a file that `captain` holds, a proof that the realm of a fleet the home knows holds, and, in a forward, a file that the realm of the source seat holds. A file that only another seat holds is refused with 422 `attachment` on both homes. Sending or forwarding a message with an attachment grants the file to the destination seat.
 
 ### The control plane
 
@@ -226,7 +226,7 @@ The control steps change things a remote client cannot change: the clock, a mach
 `WireTarget(config, control=...)` takes any object with `reset(seed)`, `apply(op)`, `observe()` and `close()`. `apply` returns `None` for a step it does not own, so the step goes on to its HTTP route. A real stack supplies its own control plane; it may also own `sock_call`, `seat_reply`, `media_put` and `media_probe` when the stack has no route for them.
 With `control_token` in the config and no `control` argument, the steps go to `POST /__verify/op`, with `/__verify/reset` and `/__verify/observe`. Only the reference server offers these routes.
 
-`observe()` returns `clock`, `snapshots` (the `fleet/1` document the home holds for each ledger) and `local`: per seat `holders`, `spool`, `pty_writes` and `health`; `pending` commands; `hold_tokens` and `secrets`; machine `sessions`; and `decisions`, one row for each hold resolution with `ledgerId`, `askId`, `door`, `by` and `requestKey`.
+`observe()` returns `clock`, `snapshots` (the `fleet/1` document the home holds for each ledger) and `local`: per seat `holders`, `spool`, `pty_writes` and `health`; `pending` commands; `hold_tokens` and `secrets`; machine `sessions`; and `decisions`, one row for each hold resolution with `ledgerId`, `askId`, `door`, `by` and `requestKey`. sfleet records neither a channel nor a request key for a `hold_resolve`, so `by` and `requestKey` are empty in that row.
 The oracle reads open dockets from the wire cards, and who resolved what from `decisions`.
 
 The stories and corpus assume the scenario fixture that `reset` installs: two machines, fleet `main` on the first and `side` on the second, asks `a42` (one-way, with a proof) and `a43` on `main`, ask `a42` on `side`, and seats `bot-a`, `bot-b` and `bot-c`. Ledger ids, machine ids and card ids are read from the target.
@@ -265,7 +265,6 @@ The reference app is a stand-in with the real app's routes, test ids and wire ca
 - The reference signer uses keyed HMAC-SHA256 where production uses Ed25519. The fuzzer treats a signature as opaque bytes, so forged, stripped and replayed envelopes are tested the same way.
 - The reference server and app are a stand-in. Passing against them proves the suite, not a deployment. Only a run against a real target with `real:` or `wire:` proves that target.
 - The oracle judges from public state plus what the control plane shows. A target with no control plane gets fewer local checks.
-- The reference model keeps rules that the Stage 4A homes do not, and a run against a real home reports each as a finding: a client id reused with a different message is refused with `key_conflict`, a NUL byte in chat text is refused, chat text is limited to 131072 bytes, a reply that answers an unknown message is refused, and a seat may only speak as itself.
 
 ## Checks for this folder
 

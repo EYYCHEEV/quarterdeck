@@ -226,7 +226,7 @@ class ShapeTest(ContractCase):
         self.assertEqual(sorted(body), ["cards", "csrf"])
 
     def test_chat_rows_threads_and_messages(self) -> None:
-        blob = self.home.upload("bot-a", self.data, "log.txt")
+        blob = self.home.keep(self.data)
         files = [{"sha256": blob["sha256"], "name": "log.txt"}]
         first = self.home.say("bot-a", "hello there", "c1", attachments=files)
         self.home.receipt("bot-a", first["id"], "delivered")

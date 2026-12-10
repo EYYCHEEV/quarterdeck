@@ -279,7 +279,7 @@ class Home:
         self.app = LocalApp(
             store=self.store,
             sessions=self.sessions,
-            chat=ChatDesk(self.store, self.watcher.waiters_down, self.clock),
+            chat=ChatDesk(self.store, self.watcher.waiters_down, self.watcher.ledger_ids, self.clock),
             fleet=self.fleet,
             blobs=self.blobs,
             feed=self.feed,
@@ -413,3 +413,18 @@ class Home:
     def upload(self, seat_id: str, data: bytes, name: str = "file.bin") -> Json:
         request = {"op": "media", "seat_id": seat_id, "size": len(data), "name": name}
         return self.seat(request, data)
+
+    def keep(self, data: bytes) -> Json:
+        headers = [
+            ("Host", HOST),
+            ("Origin", ORIGIN),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Cookie", f"{localguard.SESSION_COOKIE}={self.cookie}"),
+            ("Content-Length", str(len(data))),
+            ("X-Csrf-Token", self.csrf),
+        ]
+        reply = self.raw("POST", "/captain/media", headers, data)
+        if reply.status != 200:
+            raise AssertionError(reply.body)
+        kept: Json = reply.json
+        return kept

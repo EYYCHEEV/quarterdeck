@@ -19,10 +19,9 @@ FIXED = "fixed"
 ONE_MACHINE_LACKS = frozenset({"clock_advance", "machine_link", "snapshot_push"})
 PASSING: dict[str, tuple[int, ...]] = {
     "local": (1, 2, 3, 4, 5, 6, 8, 9, 10, 11),
-    "hosted": (1, 2, 4, 5, 6, 7, 8, 9, 10, 11),
+    "hosted": (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
 }
 BLOCKED: dict[str, dict[int, frozenset[str]]] = {"local": {7: ONE_MACHINE_LACKS}, "hosted": {}}
-UNSETTLED: dict[str, tuple[int, ...]] = {"local": (), "hosted": (3,)}
 STORY_NINE_SCREEN_CHECKS = (
     "viewed_revision_shows_no_bars",
     "tap_two_gets_409_hold_superseded",
@@ -110,9 +109,8 @@ class RealLane(unittest.TestCase):
         receipt = self.receipts[story]
         return receipt.get("status"), receipt.get("failed_checks"), receipt.get("invariant_findings")
 
-    def test_every_story_is_named_as_passing_blocked_or_unsettled(self) -> None:
-        named = [*PASSING[self.mode], *BLOCKED[self.mode], *UNSETTLED[self.mode]]
-        self.assertEqual(sorted(named), sorted(self.receipts))
+    def test_every_story_is_named_as_passing_or_blocked(self) -> None:
+        self.assertEqual(sorted([*PASSING[self.mode], *BLOCKED[self.mode]]), sorted(self.receipts))
 
     def test_the_stories_pass_on_the_real_stack_with_no_step_left_out(self) -> None:
         for story in PASSING[self.mode]:
@@ -127,23 +125,12 @@ class RealLane(unittest.TestCase):
                 self.assertEqual((receipt.get("status"), receipt.get("invariant_findings")), ("blocked", []), receipt)
                 self.assertEqual(self.skipped_steps[story], steps, receipt)
 
+    def test_story_three_attaches_a_fetched_proof_and_refuses_a_file_only_another_seat_holds(self) -> None:
+        self.assertEqual(answers_to(self.receipts[3], "web_fetch_proof"), [(200, "applied")])
+        self.assertEqual(answers_to(self.receipts[3], "chat_send"), [(200, "sent"), (422, "attachment")])
+
     def test_story_nine_shows_the_replacement_revision_on_the_real_screen(self) -> None:
         self.assertLessEqual(set(STORY_NINE_SCREEN_CHECKS), self.held[9], self.receipts[9])
-
-
-class HostedLane(RealLane):
-    mode = "hosted"
-
-    def test_story_three_fails_only_where_the_captain_attaches_a_proof_held_for_the_fleet(self) -> None:
-        status, failed, findings = self.outcome(3)
-        self.assertEqual((status, findings, self.skipped_steps[3]), ("fail", [], frozenset()), self.receipts[3])
-        self.assertEqual(vc.strings(failed)[:1], ["proof_shared_with_commander"], self.receipts[3])
-        self.assertEqual(answers_to(self.receipts[3], "web_fetch_proof"), [(200, "applied")])
-        self.assertEqual(answers_to(self.receipts[3], "chat_send"), [(422, "attachment")])
-
-    @unittest.expectedFailure
-    def test_story_three_passes_once_the_rule_for_a_captain_attachment_is_settled(self) -> None:
-        self.assertEqual(self.receipts[3].get("status"), "pass")
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)
@@ -157,16 +144,16 @@ class LocalWebKitTest(RealLane):
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)
-class HostedChromiumTest(HostedLane):
-    engine = "chromium"
+class HostedChromiumTest(RealLane):
+    mode, engine = "hosted", "chromium"
 
 
 @unittest.skipUnless(ready("webkit"), NEEDS_REAL)
-class HostedWebKitTest(HostedLane):
-    engine = "webkit"
+class HostedWebKitTest(RealLane):
+    mode, engine = "hosted", "webkit"
 
 
-del RealLane, HostedLane
+del RealLane
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)

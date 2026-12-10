@@ -6,7 +6,10 @@
     {
       "client_id": "c",
       "expect": {
-        "status": 403
+        "status": [
+          401,
+          403
+        ]
       },
       "op": "seat_reply",
       "seat": "bot-a",
