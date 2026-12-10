@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { CARD_DEPLOY, CARD_PLAIN, CARD_STUDIO, exampleCards, exampleMachines } from "./fixture.ts";
-import { age, cardHeader, coverage, formatForCopy, holdRefusal, looksLikeSender, plainTime, sizeOf } from "./format.ts";
+import { CARD_DEPLOY, CARD_PLAIN, CARD_STUDIO, exampleAsks, exampleCards, exampleMachines } from "./fixture.ts";
+import {
+  age,
+  cardHeader,
+  coverage,
+  formatForCopy,
+  holdRefusal,
+  looksLikeSender,
+  plainTime,
+  rankRefusal,
+  sizeOf,
+} from "./format.ts";
 
 const card = (id: string) => {
   const found = exampleCards().find((item) => item.id === id);
@@ -43,6 +53,14 @@ describe("why a decision cannot be sent", () => {
   it("refuses a one-way hold where decisions are read-only, and only there", () => {
     expect(holdRefusal(card(CARD_DEPLOY), "read-only", null, null)).toMatch(/read-only here.*No approval sent/);
     expect(holdRefusal(card(CARD_PLAIN), "read-only", null, null)).toBeNull();
+  });
+
+  it("refuses a rank edit while the browser or the ask's ledger is offline, and allows it otherwise", () => {
+    const [current, studio] = [exampleAsks().find((ask) => ask.askId === "a42"), exampleAsks().find((ask) => ask.askId === "a12")];
+    if (current === undefined || studio === undefined) throw new Error("the fixture asks are missing");
+    expect(rankRefusal(current, null)).toBeNull();
+    expect(rankRefusal(studio, null)).toBe("m3-max/studio is offline. No rank change sent.");
+    expect(rankRefusal(current, since)).toMatch(/^This browser is offline since \d{1,2}:\d\d [AP]M\. No rank change sent\.$/);
   });
 });
 

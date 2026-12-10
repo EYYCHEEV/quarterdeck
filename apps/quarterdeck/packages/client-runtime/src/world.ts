@@ -29,7 +29,7 @@ import {
   exampleSeats,
   exampleThreads,
 } from "./fixture.ts";
-import { sortAsks, sortCards } from "./queue.ts";
+import { projectsOf, queueOf, sortAsks, sortCards } from "./queue.ts";
 
 export interface WorldOptions {
   readonly mode: Mode;
@@ -48,7 +48,10 @@ export interface World {
   readonly forward: (targetSeatId: string, request: ForwardRequest) => Message | null;
   readonly fleets: () => Fleets;
   readonly answer: (cardId: string, request: AnswerRequest) => AnswerOutcome | null;
+  readonly rank: (askId: string, captainRank: number) => AnswerOutcome | null;
   readonly fetchProof: (cardId: string, sha256: string) => boolean;
+  readonly fence: (machineUid: string) => boolean;
+  readonly claimTwice: (ledgerId: string) => boolean;
   readonly theme: () => Theme;
   readonly setTheme: (theme: Theme) => void;
   readonly subscribe: (listener: (event: QdEvent) => void) => () => void;
@@ -236,11 +239,11 @@ export const createWorld = (options: WorldOptions): World => {
         },
       });
     },
-    fleets: () => ({
-      machines,
-      asks: sortAsks(asks.map((ask) => ({ ...ask, ledgerState: stateOf(ask.ledgerId) }))),
-      cards: sortCards(cards.map(live)),
-    }),
+    fleets: () => {
+      const lanes = sortAsks(asks.map((ask) => ({ ...ask, ledgerState: stateOf(ask.ledgerId) })));
+      const held = sortCards(cards.map(live));
+      return { machines, asks: lanes, projects: projectsOf(lanes), queue: queueOf(held, lanes), cards: held };
+    },
     answer: (cardId, request) => {
       const card = cards.find((item) => item.id === cardId);
       if (card === undefined) return null;
@@ -267,6 +270,20 @@ export const createWorld = (options: WorldOptions): World => {
       const outcome: AnswerOutcome = { outcome: "applied" };
       answered.set(request.requestKey, outcome);
       return outcome;
+    },
+    rank: (askId, captainRank) => {
+      const ask = asks.find((item) => item.id === askId);
+      if (ask === undefined) return null;
+      const ledgerState = stateOf(ask.ledgerId);
+      if (ledgerState !== "current") return { outcome: "ledger_not_current", ledgerState };
+      asks = asks.map((item) =>
+        item.id === askId ? { ...item, sort: [item.sort[0], captainRank, item.sort[2], item.sort[3]] } : item,
+      );
+      cards = cards.map((item) =>
+        item.id === ask.cardId ? { ...item, sort: [item.sort[0], captainRank, item.sort[2], item.sort[3]] } : item,
+      );
+      emit({ kind: "stale", chats: false, fleets: true });
+      return { outcome: "applied" };
     },
     fetchProof: (cardId, sha256) => {
       const card = cards.find((item) => item.id === cardId && item.proof.some((proof) => proof.sha256 === sha256));
@@ -335,6 +352,36 @@ export const createWorld = (options: WorldOptions): World => {
         asOf: iso(),
       });
     },
+    fence: (machineUid) => {
+      if (!machines.some((machine) => machine.machineUid === machineUid)) return false;
+      machines = machines.map((machine) =>
+        machine.machineUid === machineUid
+          ? {
+              ...machine,
+              machineState: "offline",
+              ledgers: machine.ledgers.map((ledger) => ({ ...ledger, ledgerState: "offline" })),
+            }
+          : {
+              ...machine,
+              ledgers: machine.ledgers.map((ledger) =>
+                ledger.ledgerState === "claimed_twice" ? { ...ledger, ledgerState: "current" } : ledger,
+              ),
+            },
+      );
+      emit({ kind: "stale", chats: false, fleets: true });
+      return true;
+    },
+    claimTwice: (ledgerId) => {
+      if (!machines.some((machine) => machine.ledgers.some((ledger) => ledger.ledgerId === ledgerId))) return false;
+      machines = machines.map((machine) => ({
+        ...machine,
+        ledgers: machine.ledgers.map((ledger) =>
+          ledger.ledgerId === ledgerId ? { ...ledger, ledgerState: "claimed_twice" } : ledger,
+        ),
+      }));
+      emit({ kind: "stale", chats: false, fleets: true });
+      return true;
+    },
   };
 };
 
@@ -364,7 +411,11 @@ export const createExampleClient = (world: World): QdClient => {
     },
     fleets: async () => world.fleets(),
     answer: async (card, request) => world.answer(card.id, request) ?? { outcome: "unknown" },
-    fetchProof: async (card, sha256) => world.fetchProof(card.id, sha256),
+    rankAsk: async (askId, captainRank) => world.rank(askId, captainRank) ?? { outcome: "unknown" },
+    fetchProof: async (card, sha256) =>
+      world.fetchProof(card.id, sha256) ? { outcome: "applied" } : { outcome: "refused", state: "rejected" },
+    fenceMachine: async (machineUid) =>
+      world.fence(machineUid) ? { outcome: "applied" } : { outcome: "refused", state: "rejected" },
     putTheme: async (theme) => world.setTheme(theme),
     mediaUrl: (sha256) => EXAMPLE_FILES[sha256] ?? `/captain/media/${sha256}`,
     subscribe: (onEvent, onLink) => {

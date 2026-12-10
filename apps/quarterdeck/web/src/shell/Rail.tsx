@@ -1,4 +1,4 @@
-import { coverage } from "@quarterdeck/client-runtime";
+import { coverage, waitingOnCaptain } from "@quarterdeck/client-runtime";
 import { Link, useRouterState } from "@tanstack/react-router";
 
 import { CHAT_LIST, SeatRow } from "../screens/chat/ChatScreen.tsx";
@@ -13,11 +13,7 @@ export const useSection = (): "dockets" | "projects" | "chats" | "settings" => {
   return "dockets";
 };
 
-export const useActionable = (): number =>
-  useAppState(
-    (state) =>
-      state.cards.filter((card) => card.answerState === "open" && card.ledgerState === "current").length,
-  );
+export const useActionable = (): number => useAppState((state) => waitingOnCaptain(state.queue, state.cards));
 
 function Brand() {
   return (

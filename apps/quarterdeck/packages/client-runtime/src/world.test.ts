@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { BENCH_CARD_TITLE, BENCH_PROOF_LINE, CARD_DEPLOY, CARD_PLAIN, CARD_STUDIO } from "./fixture.ts";
+import { BENCH_CARD_TITLE, BENCH_PROOF_LINE, CARD_DEPLOY, CARD_PLAIN, CARD_STUDIO, LEDGER_MAIN, LEDGER_STUDIO } from "./fixture.ts";
 import { receiptOf } from "./receipts.ts";
 import { createWorld, DELIVER_AFTER_MS, READ_AFTER_MS } from "./world.ts";
 
@@ -118,5 +118,52 @@ describe("the example world", () => {
     expect(cardOf(bench, CARD_DEPLOY).title).toBe(BENCH_CARD_TITLE);
     expect(bench.thread("alba")?.at(-1)?.text).toBe(BENCH_PROOF_LINE);
     expect(cardOf(make().world, CARD_DEPLOY).title).not.toBe(BENCH_CARD_TITLE);
+  });
+
+  it("re-ranks an ask and its card together, and refuses while the ledger is not current", () => {
+    const { world } = make();
+    const kinds: Array<string> = [];
+    world.subscribe((event) => kinds.push(event.kind));
+    expect(world.rank(`${LEDGER_MAIN}:3:a42`, 4)).toEqual({ outcome: "applied" });
+    expect(world.fleets().asks.find((ask) => ask.askId === "a42")?.sort[1]).toBe(4);
+    expect(cardOf(world, CARD_DEPLOY).sort[1]).toBe(4);
+    expect(kinds).toEqual(["stale"]);
+    expect(world.rank(`${LEDGER_STUDIO}:1:a12`, 1)).toEqual({ outcome: "ledger_not_current", ledgerState: "offline" });
+    expect(world.rank("no-such-ask", 1)).toBeNull();
+  });
+
+  it("lists projects by name with their lane counts, and queues only open cards that wait on the captain", () => {
+    const { world } = make();
+    const fleets = world.fleets();
+    expect(fleets.projects.map((project) => [project.project, project.counts, project.lanes.length])).toEqual([
+      ["quarterdeck", { waiting: 1, active: 2, stalled: 0, done: 0 }, 3],
+      ["studio", { waiting: 1, active: 1, stalled: 0, done: 1 }, 3],
+      ["workstation", { waiting: 1, active: 0, stalled: 1, done: 1 }, 3],
+    ]);
+    expect(fleets.queue.map((entry) => [entry.cardId, entry.kind, entry.actionable])).toEqual([
+      [CARD_DEPLOY, "fleet", true],
+      [`fleet:${LEDGER_MAIN}:3:card-a57-1`, "fleet", true],
+      [CARD_PLAIN, "seat", true],
+      [CARD_STUDIO, "fleet", false],
+    ]);
+    const card = cardOf(world, CARD_DEPLOY);
+    world.answer(CARD_DEPLOY, { optionKey: "A", note: "", rev: card.rev, offerHash: card.offerHash, requestKey: "r1" });
+    expect(world.fleets().queue.map((entry) => entry.cardId)).not.toContain(CARD_DEPLOY);
+  });
+
+  it("keeps a ledger claimed by two machines unwritable until one machine is fenced", () => {
+    const { world } = make();
+    const card = cardOf(world, CARD_DEPLOY);
+    const request = { optionKey: "B", note: "", rev: card.rev, offerHash: card.offerHash, requestKey: "r1" };
+    expect(world.claimTwice(LEDGER_MAIN)).toBe(true);
+    expect(world.answer(CARD_DEPLOY, request)).toEqual({ outcome: "ledger_not_current", ledgerState: "claimed_twice" });
+    const other = world.fleets().machines.find((machine) => machine.label === "m3-max");
+    expect(world.fence("no-such-machine")).toBe(false);
+    expect(world.fence(other?.machineUid ?? "")).toBe(true);
+    expect(world.fleets().machines.map((machine) => [machine.label, machine.machineState, machine.ledgers[0]?.ledgerState])).toEqual([
+      ["devbox-s1", "connected", "current"],
+      ["m3-max", "offline", "offline"],
+    ]);
+    expect(world.answer(CARD_DEPLOY, request)).toEqual({ outcome: "applied" });
   });
 });

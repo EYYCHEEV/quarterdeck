@@ -3,11 +3,16 @@ import "./styles/index.css";
 import {
   BENCH_CARD_TITLE,
   CARD_DEPLOY,
+  CARD_RETRY,
   createExampleClient,
   createWorld,
+  LEDGER_MAIN,
+  type QdClient,
+  sha256Hex,
   THEME_KEY,
   type World,
 } from "@quarterdeck/client-runtime";
+import { type Attachment, type Mode, STEP_UP_HREF } from "@quarterdeck/contracts";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
@@ -16,6 +21,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { makeRouter } from "./router.tsx";
 import { type App, createApp } from "./state/app.ts";
 import { AppProvider } from "./state/context.tsx";
+import { REVOKE_AFTER_MS } from "./ui/VerifiedDownload.tsx";
 
 interface Running {
   readonly app: App;
@@ -80,11 +86,17 @@ const rowWith = async (text: string | RegExp): Promise<HTMLElement> => {
 
 const start = async (
   path: string,
-  options: { readonly width?: number; readonly height?: number; readonly before?: (world: World) => void } = {},
+  options: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly mode?: Mode;
+    readonly before?: (world: World) => void;
+    readonly wrap?: (client: QdClient) => QdClient;
+  } = {},
 ): Promise<Running> => {
   await page.viewport(options.width ?? 1440, options.height ?? 900);
   const world = createWorld({
-    mode: "example",
+    mode: options.mode ?? "example",
     seed: "bench",
     now: () => Date.now(),
     later: (run, ms) => {
@@ -93,9 +105,10 @@ const start = async (
     theme: "dark",
   });
   options.before?.(world);
+  const client = (): QdClient => (options.wrap ?? ((made) => made))(createExampleClient(world));
   const app = createApp({
-    client: createExampleClient(world),
-    example: () => createExampleClient(world),
+    client: client(),
+    example: client,
     onMeta: () => undefined,
     eager: false,
   });
@@ -152,6 +165,7 @@ it("reply: quoting a message cites it, and the citation jumps back to the origin
   const original = await rowWith("Benchmark proof");
   await act(original, "reply");
   await one("quote-chip");
+  expect(document.activeElement).toBe(await one("composer-input"));
   await userEvent.keyboard("Agreed, ship it{Enter}");
   const reply = await rowWith("Agreed, ship it");
   expect(world.thread("alba")?.at(-1)?.quotes[0]?.messageId).toBe(original.dataset.id);
@@ -370,4 +384,136 @@ it("long thread: 450 messages open at the newest with only a window of rows in t
   await until("rows from the middle", () => all("msg-row").every((row) => !(row.textContent ?? "").includes("line 449")));
   expect(all("msg-row").length).toBeGreaterThan(0);
   expect(all("msg-row").length).toBeLessThan(150);
+});
+
+it("attachment download: tampered bytes fail the SHA-256 check and are never saved, intact bytes are", async () => {
+  const intact = "run log: 99 of 99 checks pass\n";
+  const sha256 = await sha256Hex(await new Blob([intact]).arrayBuffer());
+  const file: Attachment = { kind: "file", sha256, name: "run-log.txt", mime: "text/plain", bytes: intact.length };
+  await start("/chat/alba", {
+    wrap: (client) => ({
+      ...client,
+      thread: async (seatId, before) => {
+        const held = await client.thread(seatId, before);
+        return { ...held, messages: held.messages.map((message, index) => (index === held.messages.length - 1 ? { ...message, attachments: [file] } : message)) };
+      },
+    }),
+  });
+  let served = "run log: 98 of 99 checks pass\n";
+  vi.spyOn(window, "fetch").mockImplementation(async () => new Response(served));
+  const made = vi.spyOn(URL, "createObjectURL");
+  const revoked = vi.spyOn(URL, "revokeObjectURL");
+  const clicked = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  const timers = vi.spyOn(window, "setTimeout");
+  const download = await one("attachment-download");
+  await userEvent.click(download);
+  await until("the mismatch", () => download.dataset.state === "mismatch");
+  expect(download.textContent).toBe("Hash mismatch · not saved");
+  expect((await one("attachment-download-mismatch")).getAttribute("role")).toBe("alert");
+  expect(made).not.toHaveBeenCalled();
+  expect(clicked).not.toHaveBeenCalled();
+  served = intact;
+  await userEvent.click(download);
+  await until("the save", () => download.dataset.state === "saved");
+  expect(all("attachment-download-mismatch")).toEqual([]);
+  expect(clicked).toHaveBeenCalledTimes(1);
+  expect(revoked).not.toHaveBeenCalled();
+  const later = timers.mock.calls.find((call) => call[1] === REVOKE_AFTER_MS)?.[0];
+  if (typeof later !== "function") throw new Error("the blob link is never released");
+  later();
+  expect(revoked).toHaveBeenCalledWith(made.mock.results[0]?.value);
+});
+
+it("proof fetch: a fetch the machine has not confirmed yet shows as fetching, not as failed", async () => {
+  await start(`/queue/${encodeURIComponent(CARD_DEPLOY)}`, {
+    wrap: (client) => ({ ...client, fetchProof: async () => ({ outcome: "pending" }) }),
+  });
+  const fetching = await one("proof-fetch");
+  await userEvent.click(fetching);
+  await until("the fetching label", () => fetching.dataset.state === "pending");
+  expect(fetching.textContent).toBe("Fetching proof from devbox-s1… · Ask again");
+  expect(all("toast")).toEqual([]);
+});
+
+it("step-up: an answer that needs a fresh sign-in offers the sign-in page and keeps the note", async () => {
+  const { world } = await start(`/queue/${encodeURIComponent(CARD_RETRY)}`, {
+    wrap: (client) => ({ ...client, answer: async () => ({ outcome: "step_up_required", href: STEP_UP_HREF }) }),
+  });
+  const note = (await one("docket-more-input")) as HTMLTextAreaElement;
+  await userEvent.click(note);
+  await userEvent.keyboard("Keep this note");
+  await userEvent.click(await one("docket-option-B"));
+  await userEvent.click(await one("docket-submit"));
+  const link = await one("step-up-link");
+  expect([link.getAttribute("href"), link.getAttribute("target"), link.getAttribute("rel")]).toEqual([STEP_UP_HREF, "_blank", "noopener"]);
+  expect((await one("docket-notice")).textContent).toMatch(/fresh sign-in is needed.*Nothing was sent/);
+  expect(note.value).toBe("Keep this note");
+  expect(world.fleets().cards.find((item) => item.id === CARD_RETRY)?.answerState).toBe("open");
+});
+
+it("rank: a lane's priority moves up and down on the ledger, and an offline ledger says why it cannot", async () => {
+  const { world } = await start(`/lanes/${encodeURIComponent(`${LEDGER_MAIN}:3:a57`)}`);
+  const ranked = (): number | undefined => world.fleets().asks.find((ask) => ask.askId === "a57")?.sort[1];
+  const shown = (): string | null => all("lane-rank")[0]?.textContent ?? null;
+  const raise = (await one("lane-rank-raise")) as HTMLButtonElement;
+  const lower = (await one("lane-rank-lower")) as HTMLButtonElement;
+  expect([shown(), raise.disabled, lower.disabled]).toEqual(["P1", true, false]);
+  await userEvent.click(lower);
+  await until("P2", () => shown() === "P2");
+  expect(ranked()).toBe(2);
+  await userEvent.click(raise);
+  await until("P1", () => shown() === "P1");
+  expect(ranked()).toBe(1);
+  world.setMachine("devbox-s1", "offline");
+  expect((await one("lane-rank-refusal")).textContent).toContain("devbox-s1/main is offline. No rank change sent.");
+  expect(lower.disabled).toBe(true);
+});
+
+it("fence: a hosted captain clears a twice-claimed ledger by fencing one machine in two taps", async () => {
+  const { world } = await start("/settings/machines", {
+    mode: "hosted",
+    before: (seeded) => {
+      seeded.claimTwice(LEDGER_MAIN);
+    },
+  });
+  const ledger = (): string | undefined => world.fleets().machines.find((machine) => machine.label === "devbox-s1")?.ledgers[0]?.ledgerState;
+  await until("a fence for each machine", () => all("machine-fence-button").length === 2);
+  const fence = all("machine-fence-button").find((button) => (button.textContent ?? "").includes("m3-max"));
+  if (fence === undefined) throw new Error("m3-max cannot be fenced");
+  await userEvent.click(fence);
+  expect((await one("machine-fence-armed")).textContent).toContain("m3-max loses its credentials");
+  expect(ledger()).toBe("claimed_twice");
+  await userEvent.click(fence);
+  await until("the fence controls to go", () => all("machine-fence-button").length === 0);
+  expect(ledger()).toBe("current");
+});
+
+it("forward: when only some messages go through, the toast says how many and the rest stay in the dialog", async () => {
+  let asked = 0;
+  const { world } = await start("/chat/alba", {
+    wrap: (client) => ({
+      ...client,
+      forward: async (targetSeatId, request) => {
+        asked += 1;
+        if (asked > 1) throw new Error("the server refused the second one");
+        return client.forward(targetSeatId, request);
+      },
+    }),
+  });
+  const last = await rowWith("Benchmark proof");
+  const earlier = all("msg-row").at(-2);
+  if (earlier === undefined) throw new Error("the thread is too short");
+  await act(last, "select");
+  await one("bulk-bar");
+  await userEvent.click(bodyOf(earlier));
+  await until("two selected", () => all("msg-row").filter((row) => row.dataset.selected === "true").length === 2);
+  await userEvent.click(await one("bulk-forward"));
+  await one("forward-target");
+  const dale = all("forward-target").find((node) => node.dataset.seatId === "dale");
+  if (dale === undefined) throw new Error("Dale is not offered");
+  await userEvent.click(dale);
+  await userEvent.click(await one("forward-send"));
+  await until("the partial toast", () => /Forwarded 1 of 2 to Dale\. 1 not sent\./.test(all("toast")[0]?.textContent ?? ""));
+  expect((await one("forward-dialog")).textContent).toContain("Forward 1 message");
+  expect(world.thread("dale")?.filter((message) => message.forwardedFrom !== null).length).toBe(1);
 });

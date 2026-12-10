@@ -125,3 +125,15 @@ export const isEditable = (target: EventTarget | null): boolean => {
 export const focusComposer = (): void => {
   document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus({ preventScroll: true });
 };
+
+export function StepUpLink(props: { readonly href: string | null }) {
+  if (props.href === null) return null;
+  return (
+    <>
+      {" "}
+      <a className="qd-link" href={props.href} target="_blank" rel="noopener" data-testid="step-up-link">
+        Sign in again
+      </a>
+    </>
+  );
+}

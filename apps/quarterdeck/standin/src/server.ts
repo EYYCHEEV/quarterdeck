@@ -83,10 +83,17 @@ const BODIES: Readonly<Record<string, readonly [ReadonlyArray<string>, ReadonlyA
   session: [["bootstrap"], []],
   preferences: [["theme", "csrf"], []],
   answer: [["rev", "offerHash", "pick", "note", "requestKey", "csrf"], []],
+  rank: [["captainRank", "requestKey", "csrf"], []],
   "fetch-proof": [["proofSha256", "requestKey", "csrf"], []],
+  fence: [["csrf"], []],
   send: [["text", "clientId", "csrf"], ["quote", "attachments", "forwardedFrom"]],
   forward: [["fromSeatId", "messageId", "clientId", "csrf"], []],
 };
+
+const CARD_ANSWER =
+  /^\/captain\/cards\/((?:fleet:[0-9a-f-]{36}:[0-9]{1,9}|seat:[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}):[A-Za-z0-9._-]{1,80})\/answer$/;
+const ASK_ACTION = /^\/captain\/asks\/([0-9a-f-]{36}:[0-9]{1,9}:[a-z0-9][a-z0-9_-]{0,28})\/(rank|fetch-proof)$/;
+const MACHINE_FENCE = /^\/captain\/api\/machines\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/fence$/;
 
 const shaped = (name: string, body: Readonly<Record<string, unknown>>): boolean => {
   const [required, optional] = BODIES[name] ?? [[], []];
@@ -225,6 +232,8 @@ export const createStandin = (options: StandinOptions): Server => {
       json(response, 200, { ok: world.setMachine(word(body.label), word(body.machineState) as MachineState) });
     } else if (name === "bump-rev") {
       json(response, 200, { ok: world.bumpRev(word(body.cardId)) !== null });
+    } else if (name === "claim-twice") {
+      json(response, 200, { ok: world.claimTwice(word(body.ledgerId)) });
     } else if (name === "reset") {
       detach();
       world = options.makeWorld();
@@ -357,12 +366,26 @@ export const createStandin = (options: StandinOptions): Server => {
       if (message === null) return json(response, 404, { error: "not_found" });
       return json(response, 200, { ...messageToWire(message, world.find), csrf: CSRF });
     }
-    if (path.startsWith("/captain/cards/") && part.length === 5 && name === "answer") {
-      return answer(part[3] ?? "", body, response);
-    }
-    if (path.startsWith("/captain/asks/") && part.length === 5 && name === "fetch-proof") {
+    const answered = CARD_ANSWER.exec(path);
+    if (answered !== null) return answer(answered[1] ?? "", body, response);
+    const asked = ASK_ACTION.exec(path);
+    if (asked !== null && asked[2] === "rank") {
       const requestKey = word(body.requestKey);
-      const card = world.fleets().cards.find((item) => item.origin.askRef === part[3]);
+      const captainRank = body.captainRank;
+      if (typeof captainRank !== "number" || !Number.isInteger(captainRank)) {
+        return json(response, 400, { error: "bad_request" });
+      }
+      const outcome = world.rank(asked[1] ?? "", captainRank);
+      if (outcome === null) return json(response, 404, { error: "not_found" });
+      if (outcome.outcome === "ledger_not_current") {
+        return json(response, 409, { error: "ledger_not_current", ledgerState: outcome.ledgerState });
+      }
+      tell("answer", { requestKey, answerState: "applied" });
+      return json(response, 200, { requestKey, answerState: "applied", detail: {}, csrf: CSRF });
+    }
+    if (asked !== null) {
+      const requestKey = word(body.requestKey);
+      const card = world.fleets().cards.find((item) => item.origin.askRef === asked[1]);
       if (card === undefined) return json(response, 404, { error: "not_found" });
       if (card.ledgerState !== "current") {
         return json(response, 409, { error: "ledger_not_current", ledgerState: card.ledgerState });
@@ -376,6 +399,12 @@ export const createStandin = (options: StandinOptions): Server => {
         detail: fetched ? { sha256, available: true } : { reason: "absent" },
         csrf: CSRF,
       });
+    }
+    const fenced = MACHINE_FENCE.exec(path);
+    if (fenced !== null) {
+      const machineUid = fenced[1] ?? "";
+      if (!world.fence(machineUid)) return json(response, 404, { error: "not_found" });
+      return json(response, 200, { machineUid, revokedCredentials: 1, csrf: CSRF });
     }
     return json(response, 404, { error: "not_found" });
   };

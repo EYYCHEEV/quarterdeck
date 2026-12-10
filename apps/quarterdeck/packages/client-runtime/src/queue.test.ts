@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { exampleAsks, exampleCards } from "./fixture.ts";
-import { compareQueue, sortAsks, sortCards } from "./queue.ts";
+import { compareQueue, queueOf, sortAsks, sortCards, waitingOnCaptain } from "./queue.ts";
 
 const row = (sort: readonly [number, number, number, number], askId = "a1", ledgerId = "l1") => ({ sort, askId, ledgerId });
 
@@ -24,5 +24,14 @@ describe("the queue order", () => {
     expect(sortCards(cards.toReversed()).map((card) => card.id)).toEqual(sortCards(cards).map((card) => card.id));
     expect(sortAsks(asks.toReversed()).map((ask) => ask.id)).toEqual(sortAsks(asks).map((ask) => ask.id));
     expect(sortAsks(asks)[0]?.door).toBe("one_way");
+  });
+
+  it("counts what waits on the captain from the server queue, less what was answered since", () => {
+    const cards = exampleCards();
+    const queue = queueOf(cards, exampleAsks());
+    expect(waitingOnCaptain(queue, cards)).toBe(3);
+    const answered = cards.map((card, index) => (index === 0 ? { ...card, answerState: "applied" as const } : card));
+    expect(waitingOnCaptain(queue, answered)).toBe(2);
+    expect(waitingOnCaptain([], cards)).toBe(0);
   });
 });

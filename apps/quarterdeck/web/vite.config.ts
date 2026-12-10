@@ -62,6 +62,13 @@ export default defineConfig(({ mode }) => ({
     sourcemap: false,
     manifest: false,
     assetsInlineLimit: 0,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: "vendor", test: /[\\/]node_modules[\\/]/ }],
+        },
+      },
+    },
   },
   test: {
     projects: mode === "test" ? [defineProject(browserProject())] : [],

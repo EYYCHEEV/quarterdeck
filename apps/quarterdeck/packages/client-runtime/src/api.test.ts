@@ -1,13 +1,23 @@
-import type { Quote } from "@quarterdeck/contracts";
+import { type Card, type Quote, STEP_UP_HREF } from "@quarterdeck/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createHttpClient, createSseParser, type HttpDeps, quoteAsText, RETRY_FIRST_MS, SessionNeeded, type SseFrame } from "./api.ts";
+import {
+  createHttpClient,
+  createSseParser,
+  encodeColonPathId,
+  type HttpDeps,
+  quoteAsText,
+  RETRY_FIRST_MS,
+  SessionNeeded,
+  type SseFrame,
+} from "./api.ts";
 
 interface Call {
   readonly path: string;
   readonly method: string;
   readonly body: Record<string, unknown> | null;
   readonly headers: Record<string, string>;
+  readonly redirect: string | undefined;
 }
 
 const json = (status: number, value: unknown): Response =>
@@ -26,6 +36,7 @@ const harness = (answer: (call: Call, calls: ReadonlyArray<Call>) => Response | 
         method: init?.method ?? "GET",
         body: typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null,
         headers: { ...(init?.headers as Record<string, string> | undefined) },
+        redirect: init?.redirect,
       };
       calls.push(call);
       return answer(call, calls);
@@ -43,6 +54,38 @@ const harness = (answer: (call: Call, calls: ReadonlyArray<Call>) => Response | 
 };
 
 const quote: Quote = { messageId: "m1", seatId: "alba", author: "Alba", text: "the suite", start: 4, end: 13, prefix: "", suffix: "" };
+
+const LEDGER = "6f1c2d4e-0a51-4c1b-9a70-2f4c1d7e8a01";
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const HOSTED_ROUTES = [
+  new RegExp(`^/captain/cards/fleet:(${UUID}):([0-9]{1,9}):([A-Za-z0-9._-]{1,80})/answer$`),
+  new RegExp(`^/captain/asks/(${UUID}):([0-9]{1,9}):([a-z0-9][a-z0-9_-]{0,28})/(rank|fetch-proof)$`),
+];
+const BRIEFED_ROUTES = [
+  /^\/captain\/cards\/([^/]+:[^/]+:[^/]+)\/answer$/,
+  /^\/captain\/asks\/([^/]+:[^/]+:[^/]+)\/rank$/,
+  /^\/captain\/asks\/([^/]+:[^/]+:[^/]+)\/fetch-proof$/,
+];
+const LOCAL_IDS: Readonly<Record<string, RegExp>> = {
+  cards: /^(?:fleet:[0-9a-f-]{36}:[0-9]{1,9}|seat:[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}):[A-Za-z0-9._-]{1,80}$/,
+  asks: /^[0-9a-f-]{36}:[0-9]{1,9}:[a-z0-9][a-z0-9_-]{0,28}$/,
+};
+const localAccepts = (path: string): boolean => {
+  const [, , kind, id] = path.split("/").map((part) => decodeURIComponent(part));
+  return LOCAL_IDS[kind ?? ""]?.test(id ?? "") === true;
+};
+const fleetCard = { id: `fleet:${LEDGER}:3:card-a42-3`, origin: { askRef: `${LEDGER}:3:a42` } } as Card;
+const answerRequest = { optionKey: "A", note: "go", rev: 3, offerHash: "h3", requestKey: "r1" };
+const opaqueRedirect = (): Response =>
+  ({
+    type: "opaqueredirect",
+    status: 0,
+    ok: false,
+    headers: new Headers(),
+    json: async () => {
+      throw new Error("an opaque reply has no body");
+    },
+  }) as unknown as Response;
 
 describe("the event stream parser", () => {
   const collect = (...chunks: ReadonlyArray<string>): ReadonlyArray<SseFrame> => {
@@ -120,13 +163,115 @@ describe("the HTTP client", () => {
     expect(calls[0]?.body).toEqual({ text: "why?", clientId: "k2", quote: { cardId: "seat:dale:card-7", version: 2 } });
   });
 
-  it("percent-encodes ids in paths and sends exactly the answer fields the server allows", async () => {
+  it("keeps every colon of an id literal in paths, so the hosted and the local routes both match", async () => {
     const { client, calls } = harness(() => json(409, { error: "hold_superseded", currentRev: 4 }));
-    const card = { id: "fleet:l1:3:card a/1" } as Parameters<typeof client.answer>[0];
-    const outcome = await client.answer(card, { optionKey: "A", note: "go", rev: 3, offerHash: "h3", requestKey: "r1" });
+    const outcome = await client.answer(fleetCard, answerRequest);
+    await client.rankAsk(`${LEDGER}:3:a42`, 2, "rk-000001");
+    await client.fetchProof(fleetCard, "a".repeat(64), "rk-000002");
     expect(outcome).toEqual({ outcome: "hold_superseded", currentRev: 4 });
-    expect(calls[0]?.path).toBe("/captain/cards/fleet%3Al1%3A3%3Acard%20a%2F1/answer");
+    expect(calls.map((call) => call.path)).toEqual([
+      `/captain/cards/fleet:${LEDGER}:3:card-a42-3/answer`,
+      `/captain/asks/${LEDGER}:3:a42/rank`,
+      `/captain/asks/${LEDGER}:3:a42/fetch-proof`,
+    ]);
+    for (const call of calls) {
+      expect(call.path).not.toContain("%");
+      expect(HOSTED_ROUTES.some((route) => route.test(call.path))).toBe(true);
+      expect(BRIEFED_ROUTES.some((route) => route.test(call.path))).toBe(true);
+      expect(localAccepts(call.path)).toBe(true);
+    }
     expect(calls[0]?.body).toEqual({ rev: 3, offerHash: "h3", pick: "A", note: "go", requestKey: "r1" });
+    expect(calls[1]?.body).toEqual({ captainRank: 2, requestKey: "rk-000001" });
+    expect(calls[2]?.body).toEqual({ proofSha256: "a".repeat(64), requestKey: "rk-000002" });
+  });
+
+  it("encodes each part of an id on its own and refuses an id that could leave its path segment", async () => {
+    expect(encodeColonPathId("seat:dale:card 7")).toBe("seat:dale:card%207");
+    for (const id of ["fleet:l1:3:card a/1", "a::b", "a:..:b", "a:.:b", "a:b", "a:b\\c:d", ""]) {
+      expect(() => encodeColonPathId(id)).toThrow(/cannot be put in a path/);
+    }
+    const { client, calls } = harness(() => json(200, {}));
+    const card = { id: "fleet:l1:3:card a/1" } as Card;
+    await expect(client.answer(card, answerRequest)).rejects.toThrow(/cannot be put in a path/);
+    expect(calls).toEqual([]);
+  });
+
+  it("fences a machine with the csrf word alone", async () => {
+    const { client, calls } = harness((call) =>
+      call.method === "GET" ? json(200, { ...wireMeta, csrf: "word-1" }) : json(200, { revokedCredentials: 1, csrf: "word-2" }),
+    );
+    await client.meta();
+    expect(await client.fenceMachine("m-1")).toEqual({ outcome: "applied" });
+    expect(`${calls[1]?.method} ${calls[1]?.path}`).toBe("POST /captain/api/machines/m-1/fence");
+    expect(calls[1]?.body).toEqual({ csrf: "word-1" });
+    const refused = harness(() => json(404, { error: "not_found" }));
+    expect(await refused.client.fenceMachine("m-9")).toEqual({ outcome: "unknown" });
+  });
+
+  it("reports a fresh sign-in redirect as step-up required, never as an unknown outcome", async () => {
+    const location = "/captain/step-up?next=%2Fcaptain%2Fcards";
+    const named = harness(() => new Response(null, { status: 303, headers: { Location: location } }));
+    expect(await named.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "step_up_required", href: location });
+    expect(named.calls[0]?.redirect).toBe("manual");
+    const opaque = harness(opaqueRedirect);
+    expect(await opaque.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
+    expect(await opaque.client.fenceMachine("m-1")).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
+    const foreign = harness(() => new Response(null, { status: 303, headers: { Location: "https://example.test/captain/step-up?next=x" } }));
+    expect(await foreign.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
+  });
+
+  it("holds each write until the one before it has answered, so no csrf word is used twice", async () => {
+    const gates: Array<(response: Response) => void> = [];
+    const { client, calls } = harness((call) => {
+      if (call.method === "GET") return json(200, { ...wireMeta, csrf: "word-1" });
+      const { promise, resolve } = Promise.withResolvers<Response>();
+      gates.push(resolve);
+      return promise;
+    });
+    await client.meta();
+    const first = client.send("alba", { clientId: "k1", text: "one", quote: null, cardRef: null });
+    const second = client.send("alba", { clientId: "k2", text: "two", quote: null, cardRef: null });
+    await expect.poll(() => gates.length).toBe(1);
+    expect(calls.length).toBe(2);
+    gates[0]?.(json(200, { ...wireMessage, csrf: "word-2" }));
+    await expect.poll(() => gates.length).toBe(2);
+    gates[1]?.(json(200, { ...wireMessage, id: "m10", clientId: "k2", csrf: "word-3" }));
+    await Promise.all([first, second]);
+    expect(calls.slice(1).map((call) => [call.body?.text, call.body?.csrf])).toEqual([
+      ["one", "word-1"],
+      ["two", "word-2"],
+    ]);
+  });
+
+  it("fetches a new csrf word before the next write when a reply spent one and issued none", async () => {
+    let issued = 0;
+    const { client, calls } = harness((call) => {
+      if (call.method === "GET") {
+        issued += 1;
+        return json(200, { ...wireMeta, csrf: `word-${issued}` });
+      }
+      return call.body?.csrf === "word-1" ? json(409, { error: "hold_superseded", currentRev: 4 }) : json(200, wireMessage);
+    });
+    await client.meta();
+    await client.answer(fleetCard, answerRequest);
+    await client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      "GET /captain/api/meta",
+      `POST /captain/cards/fleet:${LEDGER}:3:card-a42-3/answer`,
+      "GET /captain/api/meta",
+      "POST /captain/api/chat/alba/send",
+    ]);
+    expect(calls[3]?.body?.csrf).toBe("word-2");
+  });
+
+  it("reads a proof fetch that the machine has not confirmed yet as pending, not as a failure", async () => {
+    const reply = (status: number, answerState: string) => harness(() => json(status, { requestKey: "rk-000002", answerState, detail: {} }));
+    const fetched = (status: number, answerState: string) => reply(status, answerState).client.fetchProof(fleetCard, "a".repeat(64), "rk-000002");
+    expect(await fetched(200, "pending")).toEqual({ outcome: "pending" });
+    expect(await fetched(200, "unknown")).toEqual({ outcome: "pending" });
+    expect(await fetched(200, "applied")).toEqual({ outcome: "applied" });
+    expect(await fetched(200, "rejected")).toEqual({ outcome: "refused", state: "rejected" });
+    expect(await fetched(503, "unknown")).toEqual({ outcome: "unknown" });
   });
 
   it("raises when a send is refused so the row can show Retry", async () => {

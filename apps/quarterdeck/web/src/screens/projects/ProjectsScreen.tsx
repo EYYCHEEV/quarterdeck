@@ -5,8 +5,9 @@ import { useState } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 
-import { useAppState } from "../../state/context.tsx";
-import { Icon } from "../../ui/kit.tsx";
+import type { Notice } from "../../state/app.ts";
+import { useApp, useAppState } from "../../state/context.tsx";
+import { Icon, StepUpLink } from "../../ui/kit.tsx";
 
 const view = createStore<{ readonly mode: "cards" | "list" }>(() => ({ mode: "cards" }));
 
@@ -55,6 +56,63 @@ function Lane(props: { readonly ask: Ask; readonly here: boolean; readonly now: 
   );
 }
 
+function Rank(props: { readonly ask: Ask }) {
+  const app = useApp();
+  const { ask } = props;
+  const refusal = useAppState(() => app.rankRefusalFor(ask));
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const rank = ask.sort[1];
+  const off = busy || refusal !== null || ask.lifecycle === "done";
+  const move = (captainRank: number): void => {
+    setBusy(true);
+    void app.rankAsk(ask, captainRank).then((result) => {
+      setNotice(result);
+      setBusy(false);
+    });
+  };
+  return (
+    <>
+      <span className="qd-pri" data-pri={rank} data-testid="lane-rank">
+        P{rank}
+      </span>{" "}
+      <button
+        type="button"
+        className="qd-key"
+        data-testid="lane-rank-raise"
+        aria-label={`Raise priority to P${rank - 1}`}
+        disabled={off || rank <= 1}
+        onClick={() => move(rank - 1)}
+      >
+        Raise
+      </button>{" "}
+      <button
+        type="button"
+        className="qd-key"
+        data-testid="lane-rank-lower"
+        aria-label={`Lower priority to P${rank + 1}`}
+        disabled={off}
+        onClick={() => move(rank + 1)}
+      >
+        Lower
+      </button>
+      {refusal === null ? null : (
+        <span className="qd-hint" role="status" data-testid="lane-rank-refusal">
+          {" "}
+          {refusal}
+        </span>
+      )}
+      {refusal !== null || notice === null ? null : (
+        <span className="qd-hint" role="status" data-testid="lane-rank-notice">
+          {" "}
+          {notice.text}
+          <StepUpLink href={notice.stepUp} />
+        </span>
+      )}
+    </>
+  );
+}
+
 function LaneSheet(props: { readonly ask: Ask }) {
   const { ask } = props;
   return (
@@ -83,6 +141,10 @@ function LaneSheet(props: { readonly ask: Ask }) {
           </dd>
           <dt>Waiting on</dt>
           <dd>{ask.waitingOn === "none" ? "Nobody" : ask.waitingOn}</dd>
+          <dt>Priority</dt>
+          <dd>
+            <Rank ask={ask} />
+          </dd>
           <dt>Source</dt>
           <dd className="mono">
             {ask.machineLabel}/{ask.fleet}/{ask.askId}
@@ -112,7 +174,7 @@ export function ProjectsScreen() {
   const { mode } = useStore(view);
   const [now] = useState(() => Date.now());
   const open = asks.find((ask) => ask.id === params.askId) ?? null;
-  const projects = [...new Set(asks.map((ask) => ask.project))];
+  const projects = useAppState((state) => state.projects);
   const showLanes = layout === "desk" || open === null;
   return (
     <div className="qd-screen" data-testid="projects">
@@ -132,18 +194,18 @@ export function ProjectsScreen() {
           <div className="qd-counts" data-testid="project-counts">
             {COUNTS.map(([life, label, tone]) => (
               <div key={life} className="qd-countbox" data-tone={tone} data-testid={`count-${life}`}>
-                <b>{asks.filter((ask) => ask.lifecycle === life).length}</b>
+                <b>{projects.reduce((sum, project) => sum + project.counts[life], 0)}</b>
                 <span className="qd-label">{label}</span>
               </div>
             ))}
           </div>
           <div className="qd-scroll">
-            {projects.map((project) => (
+            {projects.map(({ project, lanes }) => (
               <section key={project} aria-label={project}>
                 <h2 className="qd-label qd-project">{project}</h2>
                 <div className="qd-lanes" data-view={mode} data-testid="lanes">
                   {asks
-                    .filter((ask) => ask.project === project)
+                    .filter((ask) => lanes.includes(ask.id))
                     .map((ask) => (
                       <Lane key={`${ask.ledgerId}:${ask.id}`} ask={ask} here={ask.id === open?.id} now={now} />
                     ))}

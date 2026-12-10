@@ -13,6 +13,7 @@ import { memo, useState } from "react";
 
 import { useApp, useAppState, useMessage } from "../../state/context.tsx";
 import { Icon } from "../../ui/kit.tsx";
+import { VerifiedDownload } from "../../ui/VerifiedDownload.tsx";
 import { Markdown } from "./Markdown.tsx";
 
 const RECEIPT_WORDS: Readonly<Record<Receipt, string>> = {
@@ -127,9 +128,13 @@ function Attached(props: { readonly item: Attachment }) {
           Open inert preview
         </button>
       ) : (
-        <a className="qd-link" href={src} download={props.item.name}>
-          Download
-        </a>
+        <VerifiedDownload
+          className="qd-link"
+          testId="attachment-download"
+          url={src}
+          sha256={props.item.sha256}
+          name={props.item.name}
+        />
       )}
       <span>
         {props.item.name} · {sizeOf(props.item.bytes)}

@@ -1,4 +1,4 @@
-import type { Card, LedgerState, Machine, Mode, OneWayPolicy, SeatHealth } from "@quarterdeck/contracts";
+import type { Ask, Card, LedgerState, Machine, Mode, OneWayPolicy, SeatHealth } from "@quarterdeck/contracts";
 
 const two = (value: number): string => String(value).padStart(2, "0");
 
@@ -88,6 +88,15 @@ export const holdRefusal = (
   return card.door === "one_way" && policy === "read-only"
     ? "One-way holds are read-only here. Confirm at the machine. No approval sent."
     : null;
+};
+
+export const rankRefusal = (ask: Ask, linkDownSince: string | null): string | null => {
+  if (linkDownSince !== null) {
+    return `This browser is offline since ${plainTime(linkDownSince)}. No rank change sent.`;
+  }
+  return ask.ledgerState === "current"
+    ? null
+    : `${ask.machineLabel}/${ask.fleet} ${LEDGER_WORDS[ask.ledgerState]}. No rank change sent.`;
 };
 
 export const cardHeader = (card: Card, askerName: string): string => {

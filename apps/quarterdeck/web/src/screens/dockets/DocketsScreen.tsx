@@ -1,4 +1,4 @@
-import { age, cardHeader, isArmed, sha256Hex, sizeOf, stamp } from "@quarterdeck/client-runtime";
+import { age, cardHeader, isArmed, sizeOf, stamp } from "@quarterdeck/client-runtime";
 import { type Ask, type Card, type ProofItem, RISK_AXES, type RiskRow } from "@quarterdeck/contracts";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -7,7 +7,8 @@ import { createStore } from "zustand/vanilla";
 
 import { useApp, useAppState } from "../../state/context.tsx";
 import { useDraft } from "../../stores/draftStore.ts";
-import { Icon } from "../../ui/kit.tsx";
+import { Icon, StepUpLink } from "../../ui/kit.tsx";
+import { VerifiedDownload } from "../../ui/VerifiedDownload.tsx";
 import { Markdown } from "../chat/Markdown.tsx";
 
 interface Filters {
@@ -192,31 +193,10 @@ function DocketList(props: { readonly activeId: string | null }) {
 function Proof(props: { readonly card: Card; readonly proof: ProofItem; readonly writable: boolean }) {
   const app = useApp();
   const { proof } = props;
-  const [state, setState] = useState<"idle" | "busy" | "saved" | "mismatch" | "failed">("idle");
-  const download = async (): Promise<void> => {
-    setState("busy");
-    try {
-      const response = await fetch(app.mediaUrl(proof.sha256), { credentials: "same-origin" });
-      if (!response.ok) throw new Error("not served");
-      const bytes = await response.arrayBuffer();
-      if ((await sha256Hex(bytes)) !== proof.sha256) {
-        setState("mismatch");
-        return;
-      }
-      const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = proof.label.replace(/[^\w.-]+/g, "-") || proof.sha256.slice(0, 12);
-      link.click();
-      URL.revokeObjectURL(url);
-      setState("saved");
-    } catch {
-      setState("failed");
-    }
-  };
+  const [fetching, setFetching] = useState<"idle" | "busy" | "pending">("idle");
   const fetchHere = (): void => {
-    setState("busy");
-    void app.fetchProof(props.card, proof).then(() => setState("idle"));
+    setFetching("busy");
+    void app.fetchProof(props.card, proof).then((result) => setFetching(result === "pending" ? "pending" : "idle"));
   };
   return (
     <li className="qd-proof" data-testid="proof-item" data-kind={proof.kind}>
@@ -238,19 +218,19 @@ function Proof(props: { readonly card: Card; readonly proof: ProofItem; readonly
               View
             </button>
           ) : null}
-          <button type="button" data-testid="proof-download" disabled={state === "busy"} onClick={() => void download()}>
-            {state === "saved"
-              ? "Saved · SHA-256 verified"
-              : state === "mismatch"
-                ? "Hash mismatch · not saved"
-                : state === "failed"
-                  ? "Download failed · try again"
-                  : "Download · verify SHA-256"}
-          </button>
+          <VerifiedDownload testId="proof-download" url={app.mediaUrl(proof.sha256)} sha256={proof.sha256} name={proof.label} />
         </span>
       ) : (
-        <button type="button" data-testid="proof-fetch" disabled={!props.writable || state === "busy"} onClick={fetchHere}>
-          On {props.card.origin.machineLabel} only ({sizeOf(proof.bytes)}) · Fetch on demand
+        <button
+          type="button"
+          data-testid="proof-fetch"
+          data-state={fetching}
+          disabled={!props.writable || fetching === "busy"}
+          onClick={fetchHere}
+        >
+          {fetching === "pending"
+            ? `Fetching proof from ${props.card.origin.machineLabel}… · Ask again`
+            : `On ${props.card.origin.machineLabel} only (${sizeOf(proof.bytes)}) · Fetch on demand`}
         </button>
       )}
     </li>
@@ -398,6 +378,7 @@ function ActionDeck(props: { readonly card: Card; readonly nextId: string | null
         {deck.notice === null ? null : (
           <p className="qd-note" data-tone="new" data-testid="docket-notice" role="status">
             {deck.notice}
+            <StepUpLink href={deck.stepUp} />
           </p>
         )}
         <div className="qd-options" role="group" aria-label="Options">

@@ -191,35 +191,12 @@ export const seatCardsToWire = (fleets: Fleets): Json => ({
 
 export const fleetsToWire = (fleets: Fleets): Json => {
   const uidOf = new Map(fleets.machines.map((machine) => [machine.label, machine.machineUid]));
-  const cards = fleets.cards.filter((card) => card.origin.kind === "fleet");
-  const projects = [...new Set(fleets.asks.map((ask) => ask.project))].toSorted();
   return {
     machines: fleets.machines,
     asks: fleets.asks.map((ask) => askToWire(ask, uidOf.get(ask.machineLabel) ?? "")),
-    projects: projects.map((project) => {
-      const lanes = fleets.asks.filter((ask) => ask.project === project);
-      return {
-        project,
-        counts: Object.fromEntries(
-          (["active", "waiting", "stalled", "done"] as const).map((life) => [
-            life,
-            lanes.filter((ask) => ask.lifecycle === life).length,
-          ]),
-        ),
-        lanes: lanes.map((ask) => ask.id),
-      };
-    }),
-    queue: fleets.cards
-      .filter((card) => card.answerState === "open")
-      .map((card) => ({
-        cardId: card.id,
-        kind: card.origin.kind,
-        sort: card.sort,
-        askId: card.origin.kind === "fleet" ? card.origin.askRef : null,
-        ledgerId: card.origin.kind === "fleet" ? card.origin.ledgerId : null,
-        actionable: card.ledgerState === "current",
-      })),
-    cards: cards.map(fleetCardToWire),
+    projects: fleets.projects,
+    queue: fleets.queue,
+    cards: fleets.cards.filter((card) => card.origin.kind === "fleet").map(fleetCardToWire),
     csrf: CSRF,
   };
 };

@@ -1,10 +1,12 @@
 import { healthIsRed, healthLine, ledgerWords, plainTime } from "@quarterdeck/client-runtime";
-import type { Theme } from "@quarterdeck/contracts";
+import type { Machine, Theme } from "@quarterdeck/contracts";
 import { Link, useParams } from "@tanstack/react-router";
-import type { KeyboardEvent } from "react";
+import { type KeyboardEvent, useState } from "react";
 
 import { ShortcutList } from "../../shell/Overlays.tsx";
+import type { Notice } from "../../state/app.ts";
 import { useApp, useAppState } from "../../state/context.tsx";
+import { StepUpLink } from "../../ui/kit.tsx";
 
 const SECTIONS = [
   ["appearance", "Appearance"],
@@ -76,10 +78,58 @@ function Appearance() {
   );
 }
 
+function Fence(props: { readonly machine: Machine }) {
+  const app = useApp();
+  const offline = useAppState((state) => state.linkDownSince !== null);
+  const [step, setStep] = useState<"idle" | "armed" | "busy">("idle");
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const { label } = props.machine;
+  const press = (): void => {
+    setNotice(null);
+    if (step === "idle") {
+      setStep("armed");
+      return;
+    }
+    setStep("busy");
+    void app.fenceMachine(props.machine).then((result) => {
+      setNotice(result);
+      setStep("idle");
+    });
+  };
+  return (
+    <span className="qd-hint qd-wide" data-testid="machine-fence">
+      <button
+        type="button"
+        className="qd-key"
+        data-testid="machine-fence-button"
+        data-armed={step === "armed" ? "true" : undefined}
+        disabled={offline || step === "busy"}
+        onClick={press}
+      >
+        {step === "busy" ? "Fencing" : step === "armed" ? `Confirm: fence ${label}` : `Fence ${label}`}
+      </button>
+      {step === "armed" ? (
+        <span role="alert" data-testid="machine-fence-armed">
+          {" "}
+          ONE-WAY · {label} loses its credentials and its ledgers pass to the other machine. Tap again to confirm.
+        </span>
+      ) : null}
+      {notice === null ? null : (
+        <span role="status" data-testid="machine-fence-notice">
+          {" "}
+          {notice.text}
+          <StepUpLink href={notice.stepUp} />
+        </span>
+      )}
+    </span>
+  );
+}
+
 function Machines() {
   const meta = useAppState((state) => state.meta);
   const machines = useAppState((state) => state.machines);
   const seats = useAppState((state) => state.seats);
+  const fencing = meta?.mode === "hosted" && machines.some((machine) => machine.ledgers.some((ledger) => ledger.ledgerState === "claimed_twice"));
   return (
     <section className="qd-panel" data-testid="settings-machines">
       <h2 className="qd-label qd-rule">Machines</h2>
@@ -94,10 +144,15 @@ function Machines() {
             {machine.ledgers.map((ledger) => (
               <span key={ledger.ledgerId} className="qd-hint qd-wide" data-testid="ledger-row" data-state={ledger.ledgerState}>
                 fleet {ledger.fleet} · {ledgerWords(ledger.ledgerState)} · epoch {ledger.epoch} · seq {ledger.seq} · {ledger.actionableCount} waiting
-                {ledger.ledgerState === "claimed_twice" ? " · writes stay off until one machine is fenced at the machine" : ""}
+                {ledger.ledgerState === "claimed_twice"
+                  ? fencing
+                    ? " · writes stay off until you fence one machine here"
+                    : " · writes stay off until one machine is fenced at the machine"
+                  : ""}
                 {ledger.ledgerState === "mismatch" ? " · last verified data is shown read-only" : ""}
               </span>
             ))}
+            {fencing ? <Fence machine={machine} /> : null}
           </li>
         ))}
       </ul>

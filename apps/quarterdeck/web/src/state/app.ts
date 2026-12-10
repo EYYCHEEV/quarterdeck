@@ -6,6 +6,7 @@ import {
   formatForCopy,
   holdRefusal,
   inOrder,
+  ledgerWords,
   lookOf,
   fitQuote,
   mergeMessage,
@@ -15,6 +16,7 @@ import {
   type QdClient,
   quoteAsText,
   rangeTo,
+  rankRefusal,
   reduceDeck,
   restingDeck,
   rowKeyOf,
@@ -28,7 +30,21 @@ import {
   THEME_KEY,
   toggleKey,
 } from "@quarterdeck/client-runtime";
-import type { Ask, Card, Machine, Message, Meta, ProofItem, QdEvent, Quote, Seat, Theme } from "@quarterdeck/contracts";
+import type {
+  AnswerOutcome,
+  Ask,
+  Card,
+  Machine,
+  Message,
+  Meta,
+  ProjectSummary,
+  ProofItem,
+  QdEvent,
+  QueueEntry,
+  Quote,
+  Seat,
+  Theme,
+} from "@quarterdeck/contracts";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { createStore, type StoreApi } from "zustand/vanilla";
@@ -85,7 +101,13 @@ export interface Deck {
   readonly state: DeckState;
   readonly busy: boolean;
   readonly notice: string | null;
+  readonly stepUp: string | null;
   readonly receipt: boolean;
+}
+
+export interface Notice {
+  readonly text: string;
+  readonly stepUp: string | null;
 }
 
 export interface Find {
@@ -105,6 +127,8 @@ export interface AppState {
   readonly threads: Readonly<Record<string, ThreadState>>;
   readonly cards: ReadonlyArray<Card>;
   readonly asks: ReadonlyArray<Ask>;
+  readonly projects: ReadonlyArray<ProjectSummary>;
+  readonly queue: ReadonlyArray<QueueEntry>;
   readonly theme: Theme;
   readonly layout: Layout;
   readonly railed: boolean;
@@ -136,6 +160,29 @@ const NO_PILL: Pill = { count: 0, from: null, away: false };
 const NO_FIND: Find = { open: false, query: "", at: 0 };
 const TOAST_MS = 4000;
 const LAND_MS = 2600;
+const UNKNOWN: AnswerOutcome = { outcome: "unknown" };
+
+const noticeOf = (outcome: AnswerOutcome, place: string): Notice | null => {
+  switch (outcome.outcome) {
+    case "applied":
+    case "already_resolved":
+      return null;
+    case "pending":
+      return { text: `Sent. ${place} has not confirmed it yet.`, stepUp: null };
+    case "step_up_required":
+      return { text: "A fresh sign-in is needed first. Nothing was sent.", stepUp: outcome.href };
+    case "ledger_not_current":
+      return { text: `${place} ${ledgerWords(outcome.ledgerState ?? "syncing")}. Nothing was sent.`, stepUp: null };
+    case "read_only":
+      return { text: "This server is read-only here. Nothing was sent.", stepUp: null };
+    case "hold_superseded":
+    case "key_conflict":
+    case "refused":
+      return { text: "The ledger refused it. Nothing was changed.", stepUp: null };
+    case "unknown":
+      return { text: "Outcome unknown. Check here again before retrying.", stepUp: null };
+  }
+};
 
 const readRecord = <T>(key: string, keep: (value: unknown) => value is T): Record<string, T> => {
   try {
@@ -240,7 +287,10 @@ export interface App {
   readonly deckEvent: (card: Card, event: DeckEvent) => void;
   readonly toggleReceipt: (card: Card) => void;
   readonly markViewed: (card: Card) => void;
-  readonly fetchProof: (card: Card, proof: ProofItem) => Promise<void>;
+  readonly fetchProof: (card: Card, proof: ProofItem) => Promise<"fetched" | "pending" | "failed">;
+  readonly rankRefusalFor: (ask: Ask) => string | null;
+  readonly rankAsk: (ask: Ask, captainRank: number) => Promise<Notice | null>;
+  readonly fenceMachine: (machine: Machine) => Promise<Notice | null>;
 }
 
 export const createApp = (options: AppOptions): App => {
@@ -270,6 +320,8 @@ export const createApp = (options: AppOptions): App => {
     threads: {},
     cards: [],
     asks: [],
+    projects: [],
+    queue: [],
     theme: parseTheme(window.localStorage.getItem(THEME_KEY)) ?? "system",
     layout: layoutNow(),
     railed: layoutNow() !== "phone",
@@ -437,7 +489,7 @@ export const createApp = (options: AppOptions): App => {
   const loadFleets = async (): Promise<void> => {
     const fleets = await client.fleets();
     const cards = sortCards(fleets.cards);
-    set({ cards, asks: sortAsks(fleets.asks), machines: fleets.machines });
+    set({ cards, asks: sortAsks(fleets.asks), projects: fleets.projects, queue: fleets.queue, machines: fleets.machines });
     noteLedgers(cards);
     settleDeck(cards);
   };
@@ -607,7 +659,7 @@ export const createApp = (options: AppOptions): App => {
     const deck = get().deck;
     return deck !== null && deck.cardId === card.id
       ? deck
-      : { cardId: card.id, state: restingDeck(card.rev), busy: false, notice: null, receipt: false };
+      : { cardId: card.id, state: restingDeck(card.rev), busy: false, notice: null, stepUp: null, receipt: false };
   };
 
   const refusalFor = (card: Card): string | null =>
@@ -615,7 +667,7 @@ export const createApp = (options: AppOptions): App => {
 
   const submit = async (card: Card, optionKey: string): Promise<void> => {
     const base = deckFor(card);
-    set({ deck: { ...base, busy: true, notice: null } });
+    set({ deck: { ...base, busy: true, notice: null, stepUp: null } });
     const draftId = `card:${card.id}`;
     const outcome = await client
       .answer(card, {
@@ -625,10 +677,10 @@ export const createApp = (options: AppOptions): App => {
         offerHash: card.offerHash,
         requestKey: newId(),
       })
-      .catch(() => ({ outcome: "unknown" }) as const);
+      .catch(() => UNKNOWN);
     const rest = { cardId: card.id, state: restingDeck(card.rev), busy: false, receipt: false };
-    const settle = (notice: string | null): void => {
-      set({ deck: { ...rest, notice } });
+    const settle = (notice: string | null, stepUp: string | null = null): void => {
+      set({ deck: { ...rest, notice, stepUp } });
       void loadFleets().catch(() => undefined);
     };
     switch (outcome.outcome) {
@@ -661,6 +713,15 @@ export const createApp = (options: AppOptions): App => {
         return;
       case "refused":
         settle(`The ledger answered ${outcome.state.replace("_", " ")}. Nothing was applied. Your note is kept.`);
+        return;
+      case "pending":
+        settle("Sent. The machine has not confirmed it yet. This docket updates when it does. Do not send it again.");
+        return;
+      case "key_conflict":
+        settle("The ledger already holds a different answer under this request. Nothing was applied. Your note is kept.");
+        return;
+      case "step_up_required":
+        settle("A fresh sign-in is needed for this decision. Nothing was sent. Your note is kept.", outcome.href);
         return;
       case "unknown":
         settle("Outcome unknown. The answer is not sent again on its own. Check the docket before retrying.");
@@ -745,21 +806,29 @@ export const createApp = (options: AppOptions): App => {
     forward: async (targetSeatId, note) => {
       const overlay = get().overlay;
       if (overlay === null || overlay.t !== "forward") return false;
-      const ids = overlay.keys.map((key) => message(key)).filter((item) => item !== null && item.sentAt !== null);
+      const picked = overlay.keys.flatMap((key) => {
+        const item = message(key);
+        return item === null || item.sentAt === null ? [] : [{ key, item }];
+      });
       const name = get().seats.find((seat) => seat.seatId === targetSeatId)?.name ?? targetSeatId;
       const phone = get().layout === "phone";
       const made: Array<string> = [];
       try {
-        for (const item of ids) {
-          if (item === null) continue;
+        for (const { item } of picked) {
           const sent = await client.forward(targetSeatId, { fromSeatId: item.seatId, messageId: item.id, clientId: newId() });
           made.push(keep(sent));
         }
       } catch {
-        if (made.length === 0) {
-          say("Not forwarded. The server did not accept it.");
+        if (made.length > 0) {
+          if (get().threads[targetSeatId] !== undefined) append(targetSeatId, made);
+          set({ overlay: { ...overlay, keys: picked.slice(made.length).map(({ key }) => key) } });
+          say(`Forwarded ${made.length} of ${picked.length} to ${name}. ${picked.length - made.length} not sent. Forward again to retry.`);
           return false;
         }
+      }
+      if (made.length === 0) {
+        say("Not forwarded. The server did not accept it.");
+        return false;
       }
       if (get().threads[targetSeatId] !== undefined) append(targetSeatId, made);
       nonce += 1;
@@ -880,7 +949,8 @@ export const createApp = (options: AppOptions): App => {
       const deck = deckFor(card);
       const step = reduceDeck(deck.state, event);
       if (step.state !== deck.state || get().deck !== deck) {
-        set({ deck: { ...deck, state: step.state, notice: event.t === "pick" ? null : deck.notice } });
+        const fresh = event.t === "pick";
+        set({ deck: { ...deck, state: step.state, notice: fresh ? null : deck.notice, stepUp: fresh ? null : deck.stepUp } });
       }
       if (step.send !== null) void submit(card, step.send);
     },
@@ -895,9 +965,25 @@ export const createApp = (options: AppOptions): App => {
       writeRecord(VIEWED_KEY, viewedRev);
     },
     fetchProof: async (card, proof) => {
-      const fetched = await client.fetchProof(card, proof.sha256, newId()).catch(() => false);
-      if (!fetched) say(refusalFor(card) ?? "The proof could not be fetched.");
+      const outcome = await client.fetchProof(card, proof.sha256, newId()).catch(() => UNKNOWN);
       void loadFleets().catch(() => undefined);
+      if (outcome.outcome === "applied") return "fetched";
+      if (outcome.outcome === "pending") return "pending";
+      say(refusalFor(card) ?? "The proof could not be fetched.");
+      return "failed";
+    },
+    rankRefusalFor: (ask) => rankRefusal(ask, get().linkDownSince),
+    rankAsk: async (ask, captainRank) => {
+      const refusal = rankRefusal(ask, get().linkDownSince);
+      if (refusal !== null) return { text: refusal, stepUp: null };
+      const outcome = await client.rankAsk(ask.id, captainRank, newId()).catch(() => UNKNOWN);
+      void loadFleets().catch(() => undefined);
+      return noticeOf(outcome, `${ask.machineLabel}/${ask.fleet}`);
+    },
+    fenceMachine: async (machine) => {
+      const outcome = await client.fenceMachine(machine.machineUid).catch(() => UNKNOWN);
+      void loadFleets().catch(() => undefined);
+      return noticeOf(outcome, machine.label);
     },
   };
 };

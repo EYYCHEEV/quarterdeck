@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 
-import { CARD_DEPLOY, createWorld, EXAMPLE_MEDIA, LEDGER_MAIN } from "@quarterdeck/client-runtime";
+import { CARD_DEPLOY, createHttpClient, createWorld, EXAMPLE_MEDIA, EXAMPLE_VIDEO_SHA, LEDGER_MAIN } from "@quarterdeck/client-runtime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { createStandin } from "./server.ts";
@@ -104,7 +104,7 @@ describe("the stand-in server", () => {
   });
 
   it("answers a card once, refuses a stale revision with 409, and refuses an offline ledger with 409", async () => {
-    const path = `/captain/cards/${encodeURIComponent(CARD_DEPLOY)}/answer`;
+    const path = `/captain/cards/${CARD_DEPLOY}/answer`;
     const fleets = await bodyOf(await get("/captain/fleets"));
     const card = (fleets.cards as ReadonlyArray<Record<string, unknown>>).find((item) => item.id === CARD_DEPLOY);
     const answer = { rev: card?.rev, offerHash: card?.offerHash, pick: "A", note: "", requestKey: "r1", csrf: CSRF };
@@ -122,6 +122,51 @@ describe("the stand-in server", () => {
     const applied = await send(path, { ...answer, rev: now?.rev, offerHash: now?.offerHash, requestKey: "r3" });
     expect(await bodyOf(applied)).toMatchObject({ answerState: "applied", requestKey: "r3" });
     expect(String(now?.id)).toContain(LEDGER_MAIN);
+  });
+
+  it("matches ids only with literal colons, as the hosted server does, and never a percent-encoded one", async () => {
+    const ask = `${LEDGER_MAIN}:3:a42`;
+    const answer = { rev: 3, offerHash: "x", pick: "A", note: "", requestKey: "r1", csrf: CSRF };
+    expect((await send(`/captain/cards/${encodeURIComponent(CARD_DEPLOY)}/answer`, answer)).status).toBe(404);
+    expect((await send(`/captain/cards/${CARD_DEPLOY}/answer`, answer)).status).toBe(409);
+    const rank = { captainRank: 4, requestKey: "r2", csrf: CSRF };
+    expect((await send(`/captain/asks/${encodeURIComponent(ask)}/rank`, rank)).status).toBe(404);
+    expect(await bodyOf(await send(`/captain/asks/${ask}/rank`, rank))).toMatchObject({ answerState: "applied", requestKey: "r2" });
+    expect((await send(`/captain/asks/${ask}/rank`, { ...rank, captainRank: "4" })).status).toBe(400);
+    expect((await send(`/captain/asks/${ask}/rank`, { requestKey: "r2", csrf: CSRF })).status).toBe(400);
+    const proof = { proofSha256: EXAMPLE_VIDEO_SHA, requestKey: "r3", csrf: CSRF };
+    expect((await send(`/captain/asks/${encodeURIComponent(ask)}/fetch-proof`, proof)).status).toBe(404);
+    expect(await bodyOf(await send(`/captain/asks/${ask}/fetch-proof`, proof))).toMatchObject({ answerState: "applied" });
+  });
+
+  it("takes every write of the real client: answer, rank, proof fetch and machine fence", async () => {
+    const client = createHttpClient({
+      fetch: (path, init) => fetch(`${base}${path}`, init),
+      online: () => true,
+      onOnline: () => () => undefined,
+      later: () => () => undefined,
+      now: () => Date.now(),
+      bootstrap: null,
+    });
+    await client.meta();
+    const before = await client.fleets();
+    const card = before.cards.find((item) => item.id === CARD_DEPLOY);
+    const lane = before.asks.find((item) => item.cardId === CARD_DEPLOY);
+    if (card === undefined || lane === undefined) throw new Error("the seed has no deploy card");
+    expect(before.projects.map((project) => project.project)).toEqual(["quarterdeck", "studio", "workstation"]);
+    expect(before.queue[0]).toMatchObject({ cardId: CARD_DEPLOY, askId: lane.id, actionable: true });
+    expect(await client.rankAsk(lane.id, 5, "rank-0001")).toEqual({ outcome: "applied" });
+    expect(await client.fetchProof(card, EXAMPLE_VIDEO_SHA, "fetch-0001")).toEqual({ outcome: "applied" });
+    await send("/standin/claim-twice", { ledgerId: LEDGER_MAIN });
+    const request = { optionKey: "B", note: "", rev: card.rev, offerHash: card.offerHash, requestKey: "answer-0001" };
+    expect(await client.answer(card, request)).toEqual({ outcome: "ledger_not_current", ledgerState: "claimed_twice" });
+    const other = before.machines.find((machine) => machine.label === "m3-max");
+    expect(await client.fenceMachine(other?.machineUid ?? "")).toEqual({ outcome: "applied" });
+    expect(await client.fenceMachine("no-such-machine")).toEqual({ outcome: "unknown" });
+    expect(await client.answer(card, request)).toEqual({ outcome: "applied" });
+    const after = await client.fleets();
+    expect(after.asks.find((item) => item.id === lane.id)?.sort[1]).toBe(5);
+    expect(after.cards.find((item) => item.id === CARD_DEPLOY)?.proof.find((item) => item.sha256 === EXAMPLE_VIDEO_SHA)?.here).toBe(true);
   });
 
   it("serves proof bytes by their sha256, inert, and in ranges", async () => {

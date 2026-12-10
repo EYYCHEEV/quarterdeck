@@ -222,9 +222,26 @@ export interface Ask {
   readonly ledgerState: LedgerState;
 }
 
+export interface ProjectSummary {
+  readonly project: string;
+  readonly counts: Readonly<Record<Lifecycle, number>>;
+  readonly lanes: ReadonlyArray<string>;
+}
+
+export interface QueueEntry {
+  readonly cardId: string;
+  readonly kind: "fleet" | "seat";
+  readonly sort: readonly [number, number, number, number];
+  readonly askId: string | null;
+  readonly ledgerId: string | null;
+  readonly actionable: boolean;
+}
+
 export interface Fleets {
   readonly machines: ReadonlyArray<Machine>;
   readonly asks: ReadonlyArray<Ask>;
+  readonly projects: ReadonlyArray<ProjectSummary>;
+  readonly queue: ReadonlyArray<QueueEntry>;
   readonly cards: ReadonlyArray<Card>;
 }
 
@@ -243,6 +260,9 @@ export type AnswerOutcome =
   | { readonly outcome: "ledger_not_current"; readonly ledgerState: LedgerState | null }
   | { readonly outcome: "read_only" }
   | { readonly outcome: "refused"; readonly state: AnswerState }
+  | { readonly outcome: "pending" }
+  | { readonly outcome: "key_conflict" }
+  | { readonly outcome: "step_up_required"; readonly href: string }
   | { readonly outcome: "unknown" };
 
 export type QdEvent =
@@ -255,6 +275,8 @@ export type QdEvent =
   | { readonly kind: "reset" };
 
 export const STAGES = ["align_plan", "execute", "verify", "review", "closure"] as const;
+export const LIFECYCLES = ["waiting", "active", "stalled", "done"] as const;
+export const STEP_UP_HREF = "/captain/step-up?next=%2Fcaptain%2Fchat";
 export const RISK_AXES = [
   "Blast radius",
   "Behavior",
@@ -289,7 +311,9 @@ const oneOf = <T extends string>(value: unknown, allowed: ReadonlyArray<T>, fall
   allowed.includes(value as T) ? (value as T) : fallback;
 const kept = <T>(items: ReadonlyArray<T | null>): ReadonlyArray<T> => items.filter((item): item is T => item !== null);
 const SHA256 = /^[0-9a-f]{64}$/;
+const STEP_UP_LOCATION = /^\/captain\/step-up\?next=[A-Za-z0-9%._~/-]+$/;
 const WIRE_ANSWER_STATES = [
+  "pending",
   "applied",
   "superseded",
   "already_resolved",
@@ -307,8 +331,6 @@ export const themeFromWire = (value: unknown): Theme | null => {
 };
 
 export const csrfFromWire = (value: unknown): string | null => textOrNull(bag(value)?.csrf);
-
-export const errorFromWire = (value: unknown): string => text(bag(value)?.error);
 
 const ledgerFromWire = (value: unknown): Ledger | null => {
   const from = bag(value);
@@ -499,7 +521,10 @@ const optionFromWire = (value: unknown, door: Door): CardOption | null => {
   };
 };
 
-const answerStateFromWire = (value: unknown): AnswerState => oneOf(value, WIRE_ANSWER_STATES, "open");
+const answerStateFromWire = (value: unknown): AnswerState => {
+  const state = oneOf(value, WIRE_ANSWER_STATES, "pending");
+  return state === "pending" ? "open" : state;
+};
 
 const resolutionFromWire = (value: unknown): Resolution | null => {
   const from = bag(value);
@@ -608,7 +633,7 @@ const askFromWire = (value: unknown): Ask | null => {
     project: text(from.project),
     stage,
     stageName: text(from.stageName, STAGES[stage - 1]),
-    lifecycle: oneOf(from.lifecycle, ["waiting", "active", "stalled", "done"] as const, "active"),
+    lifecycle: oneOf(from.lifecycle, LIFECYCLES, "active"),
     door: from.door === "one_way" ? "one_way" : "two_way",
     waitingOn: oneOf(from.waitingOn, ["captain", "commander", "worker", "none"] as const, "none"),
     stageEnteredAt: textOrNull(from.stageEnteredAt),
@@ -618,19 +643,54 @@ const askFromWire = (value: unknown): Ask | null => {
   };
 };
 
+const projectFromWire = (value: unknown): ProjectSummary | null => {
+  const from = bag(value);
+  if (from === null || typeof from.project !== "string") return null;
+  const counts = bag(from.counts) ?? {};
+  return {
+    project: from.project,
+    counts: {
+      waiting: count(counts.waiting),
+      active: count(counts.active),
+      stalled: count(counts.stalled),
+      done: count(counts.done),
+    },
+    lanes: list(from.lanes).filter((item): item is string => typeof item === "string"),
+  };
+};
+
+const queueEntryFromWire = (value: unknown): QueueEntry | null => {
+  const from = bag(value);
+  const cardId = text(from?.cardId);
+  if (from === null || cardId === "") return null;
+  return {
+    cardId,
+    kind: from.kind === "seat" ? "seat" : "fleet",
+    sort: sortFromWire(from.sort),
+    askId: textOrNull(from.askId),
+    ledgerId: textOrNull(from.ledgerId),
+    actionable: from.actionable === true,
+  };
+};
+
 export const fleetsFromWire = (fleets: unknown, seatCards: unknown, asOf: string): Fleets => {
   const from = bag(fleets) ?? {};
   const asks = kept(list(from.asks).map(askFromWire));
-  const projects = new Map(asks.flatMap((ask) => (ask.cardId === null ? [] : [[ask.cardId, ask.project] as const])));
+  const projectOf = new Map(asks.flatMap((ask) => (ask.cardId === null ? [] : [[ask.cardId, ask.project] as const])));
   return {
     machines: kept(list(from.machines).map(machineFromWire)),
     asks,
+    projects: kept(list(from.projects).map(projectFromWire)),
+    queue: kept(list(from.queue).map(queueEntryFromWire)),
     cards: [
-      ...kept(list(from.cards).map((item) => fleetCardFromWire(item, projects, asOf))),
+      ...kept(list(from.cards).map((item) => fleetCardFromWire(item, projectOf, asOf))),
       ...kept(list(bag(seatCards)?.cards).map((item) => seatCardFromWire(item, asOf))),
     ],
   };
 };
+
+export const stepUpFromWire = (location: string | null): string =>
+  location !== null && STEP_UP_LOCATION.test(location) ? location : STEP_UP_HREF;
 
 export const answerFromWire = (status: number, value: unknown): AnswerOutcome => {
   const from = bag(value) ?? {};
@@ -645,12 +705,14 @@ export const answerFromWire = (status: number, value: unknown): AnswerOutcome =>
     };
   }
   if (error === "read_only_decisions") return { outcome: "read_only" };
+  if (error === "key_conflict") return { outcome: "key_conflict" };
   if (status < 200 || status >= 300) return { outcome: "unknown" };
-  const state = answerStateFromWire(from.answerState);
+  const state = oneOf(from.answerState, WIRE_ANSWER_STATES, "unknown");
+  if (state === "pending") return { outcome: "pending" };
   if (state === "applied") return { outcome: "applied" };
   if (state === "already_resolved") return { outcome: "already_resolved", resolution: resolutionFromWire(from) };
   if (state === "superseded") return { outcome: "hold_superseded", currentRev: null };
-  if (state === "open" || state === "unknown") return { outcome: "unknown" };
+  if (state === "unknown") return { outcome: "unknown" };
   return { outcome: "refused", state };
 };
 

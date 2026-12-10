@@ -8,6 +8,8 @@ import {
   messageFromWire,
   metaFromWire,
   seatsFromWire,
+  STEP_UP_HREF,
+  stepUpFromWire,
   themeFromWire,
   threadFromWire,
 } from "./index.ts";
@@ -89,6 +91,12 @@ describe("reading home-api/2 replies", () => {
       {
         machines: [{ machineUid: "u1", label: "devbox-s1", machineState: "connected", ledgers: [{ ledgerId: "l1", ledgerState: "current", epoch: 3 }] }],
         asks: [{ id: "l1:3:a42", askId: "a42", ledgerId: "l1", epoch: 3, project: "workstation", stage: 9, cardId: "fleet:l1:3:c1", door: "one_way" }],
+        projects: [{ project: "workstation", counts: { active: 0, waiting: 1, stalled: 0, done: 0 }, lanes: ["l1:3:a42", 7] }, { counts: {} }],
+        queue: [
+          { cardId: "fleet:l1:3:c1", kind: "fleet", sort: [0, 1, -2, 5], askId: "l1:3:a42", ledgerId: "l1", actionable: false },
+          { cardId: "seat:dale:card-7", kind: "seat", sort: [1, 1, 0, 9], askId: null, ledgerId: null, actionable: true },
+          { kind: "fleet" },
+        ],
         cards: [
           {
             id: "fleet:l1:3:c1",
@@ -113,6 +121,11 @@ describe("reading home-api/2 replies", () => {
     );
     expect(fleets.machines[0]?.ledgers[0]).toMatchObject({ ledgerId: "l1", ledgerState: "current", fleet: "main" });
     expect(fleets.asks[0]).toMatchObject({ stage: 5, stageName: "closure", door: "one_way", ledgerState: "syncing" });
+    expect(fleets.projects).toEqual([{ project: "workstation", counts: { active: 0, waiting: 1, stalled: 0, done: 0 }, lanes: ["l1:3:a42"] }]);
+    expect(fleets.queue).toEqual([
+      { cardId: "fleet:l1:3:c1", kind: "fleet", sort: [0, 1, -2, 5], askId: "l1:3:a42", ledgerId: "l1", actionable: false },
+      { cardId: "seat:dale:card-7", kind: "seat", sort: [1, 1, 0, 9], askId: null, ledgerId: null, actionable: true },
+    ]);
     expect(fleets.cards[0]).toMatchObject({
       id: "fleet:l1:3:c1",
       project: "workstation",
@@ -142,6 +155,8 @@ describe("reading home-api/2 replies", () => {
   it("treats a fleet card with an unknown ledger state as not answerable", () => {
     const fleets = fleetsFromWire({ cards: [{ id: "fleet:l1:1:c1", origin: {}, ledgerState: "brand-new-state" }] }, null, "");
     expect(fleets.cards[0]?.ledgerState).toBe("syncing");
+    expect(fleets.projects).toEqual([]);
+    expect(fleets.queue).toEqual([]);
   });
 
   it("maps every answer reply to one outcome", () => {
@@ -157,8 +172,18 @@ describe("reading home-api/2 replies", () => {
     });
     expect(answerFromWire(403, { error: "read_only_decisions" })).toEqual({ outcome: "read_only" });
     expect(answerFromWire(500, { answerState: "applied" })).toEqual({ outcome: "unknown" });
-    expect(answerFromWire(200, { answerState: "pending" })).toEqual({ outcome: "unknown" });
+    expect(answerFromWire(409, { error: "key_conflict" })).toEqual({ outcome: "key_conflict" });
+    expect(answerFromWire(200, { answerState: "pending" })).toEqual({ outcome: "pending" });
+    expect(answerFromWire(200, { answerState: "unknown" })).toEqual({ outcome: "unknown" });
+    expect(answerFromWire(200, { answerState: "voided" })).toEqual({ outcome: "refused", state: "voided" });
     expect(answerFromWire(200, null)).toEqual({ outcome: "unknown" });
+  });
+
+  it("keeps a step-up link only when it is the same-origin step-up page", () => {
+    expect(stepUpFromWire("/captain/step-up?next=%2Fcaptain%2Fcards")).toBe("/captain/step-up?next=%2Fcaptain%2Fcards");
+    for (const location of [null, "", "/captain/login", "//example.test/captain/step-up?next=x", "https://example.test/captain/step-up?next=x", "/captain/step-up?next=x#y", "/captain/step-up?next=javascript:1"]) {
+      expect(stepUpFromWire(location)).toBe(STEP_UP_HREF);
+    }
   });
 
   it("turns server events into refresh notices and ignores names it does not know", () => {
