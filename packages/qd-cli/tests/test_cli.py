@@ -18,6 +18,7 @@ sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(_
 import support
 from qd_cli import VERSION, cli
 from qd_cli.contracts import default_contracts_dir
+from qd_cli.envelope import STATE_READ, receipt_envelope, reply_envelope
 from qd_cli.procinfo import process_start_time, system_table
 
 HOOK_BUDGET_S = 0.2
@@ -502,6 +503,44 @@ class ArmCommandTest(CliCase):
         self.assertNotIn("m-poison", offered)
         self.assertEqual(self.status()["spool"], {"invalid": 1, "pending": 0, "total": 1, "urgent": 0})
         self.assertEqual(self.ok("owed"), {"owed": ["m-good"]})
+
+    def test_a_reply_for_another_seat_in_the_outbox_never_clears_this_seats_debt(self) -> None:
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "x")
+        foreign = reply_envelope("not mine", "c1", ["m-1"], "bot-b", 1, 1)
+        (self.seat_dir / "outbox" / "1-1-foreign.json").write_text(json.dumps(foreign), encoding="utf-8")
+        journal = self.seat_dir / "journal"
+        before = journal.read_bytes() if journal.exists() else b""
+        spooled = sorted(os.listdir(self.seat_dir / "spool"))
+        self.assertEqual(self.ok("owed"), {"owed": ["m-1"]})
+        status = self.status()
+        self.assertEqual(status["owed"], ["m-1"])
+        self.assertEqual(status["outbox"], {"receipts": 0, "replies": 0, "total": 0})
+        self.assertEqual(journal.read_bytes() if journal.exists() else b"", before)
+        self.assertEqual(sorted(os.listdir(self.seat_dir / "spool")), spooled)
+        self.assertIn("m-1", json.dumps(self.hook("PreInvocation", invocationNum=0)))
+        self.assertNotIn("answer", (self.seat_dir / "journal").read_text(encoding="utf-8"))
+        self.assertEqual(self.ok("owed"), {"owed": ["m-1"]})
+        self.assertEqual(sorted(os.listdir(self.seat_dir / "spool")), spooled)
+
+    def test_envelopes_for_another_seat_in_the_outbox_are_never_sent_to_the_home_store(self) -> None:
+        (self.home / "from-seat").mkdir(parents=True)
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "x")
+        planted = {
+            "1-1-receipt.json": receipt_envelope(STATE_READ, "m-1", "bot-b", 1, 1),
+            "1-2-reply.json": reply_envelope("not mine", "c1", ["m-1"], "bot-b", 1, 1),
+        }
+        for name, envelope in planted.items():
+            (self.seat_dir / "outbox" / name).write_text(json.dumps(envelope), encoding="utf-8")
+        marked = self.ok("read", "m-1", "--home-dir", str(self.home))
+        self.assertEqual(marked, {"flushed": True, "missing": [], "read": ["m-1"]})
+        answer = self.ok("reply", "--client-id", "c1", "--to", "m-1", "--home-dir", str(self.home), "mine")
+        self.assertEqual(answer, {"answers": ["m-1"], "client_id": "c1", "flushed": True})
+        sent = [json.loads(path.read_text(encoding="utf-8")) for path in (self.home / "from-seat").glob("*.json")]
+        self.assertEqual(
+            sorted((item["id"], item["seat_id"]) for item in sent),
+            [("receipt-read-m-1", "bot-a"), ("reply-c1", "bot-a")],
+        )
+        self.assertEqual(sorted(os.listdir(self.seat_dir / "outbox")), sorted(planted))
 
 
 if __name__ == "__main__":

@@ -138,7 +138,7 @@ def atomic_publish(
     return final
 
 
-def read_published(directory: pathlib.Path) -> DirView:
+def read_published(directory: pathlib.Path, seat_id: str | None = None) -> DirView:
     try:
         names = sorted(
             (name for name in os.listdir(directory) if not name.startswith(".") and name.endswith(PUBLISH_SUFFIX)),
@@ -156,7 +156,7 @@ def read_published(directory: pathlib.Path) -> DirView:
             envelope = parse_envelope(path.read_bytes())
         except OSError:
             continue
-        if envelope is None:
+        if envelope is None or (seat_id is not None and envelope.seat_id != seat_id):
             invalid += 1
         elif envelope.id in seen:
             shadowed.append(Published(path=path, envelope=envelope))
@@ -331,7 +331,7 @@ class SeatDir:
         return read_published(self.spool)
 
     def list_outbox(self) -> DirView:
-        return read_published(self.outbox)
+        return read_published(self.outbox, self.seat_id)
 
     def spool_names(self) -> tuple[str, ...]:
         try:

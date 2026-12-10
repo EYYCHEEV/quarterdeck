@@ -145,6 +145,7 @@ def envelope_from(raw: dict[str, object]) -> Envelope | None:
             msg_id=text_of(raw, "msg_id"),
             state=text_of(raw, "state"),
             gen=int_of(raw, "gen"),
+            seat_id=text_of(raw, "seat_id"),
         )
     if kind == KIND_REPLY and not validate_reply(raw):
         answers = raw["answers"]

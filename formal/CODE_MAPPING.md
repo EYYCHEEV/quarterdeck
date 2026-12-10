@@ -401,3 +401,6 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
     `client_id_conflict` before any write. `qd_cli/delivery.py`: `record_reply_answers` writes
     the same binding when it recovers the answers of a reply found in `outbox/`. An empty body,
     or one that is not well-formed text, is refused before the mutex is taken.
+    `qd_cli/seat_dir.py`: `SeatDir.list_outbox` lists only the envelopes whose `seat_id` is this
+    seat's, so a reply or a receipt of another seat left in `outbox/` counts as invalid and is
+    never recovered or flushed.
