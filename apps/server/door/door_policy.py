@@ -220,6 +220,274 @@ EXPECTED_ROUTES = [
         "upstream": "qd-web",
         "reason": "A bot asks whether its realm already holds one media object",
     },
+    {
+        "matcher": "bot_media_plan",
+        "methods": ["POST"],
+        "path": "/bot/media/plan",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A bot asks where one media object goes",
+    },
+    {
+        "matcher": "bot_media_complete",
+        "methods": ["POST"],
+        "path": "/bot/media/*/complete",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A bot reports that one media object reached the object store",
+    },
+    {
+        "matcher": "captain_meta",
+        "methods": ["GET"],
+        "path": "/captain/api/meta",
+        "upstream": "qd-web",
+        "reason": "The app reads the home mode, machines and features",
+    },
+    {
+        "matcher": "captain_preferences",
+        "methods": ["GET", "PUT"],
+        "path": "/captain/api/preferences",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain reads or sets the theme preference",
+    },
+    {
+        "matcher": "captain_fleets",
+        "methods": ["GET"],
+        "path": "/captain/fleets",
+        "upstream": "qd-web",
+        "reason": "The app reads machines, asks, projects and the queue",
+    },
+    {
+        "matcher": "captain_cards",
+        "methods": ["GET"],
+        "path": "/captain/cards",
+        "upstream": "qd-web",
+        "reason": "The app reads the card list",
+    },
+    {
+        "matcher": "captain_card",
+        "methods": ["GET"],
+        "path": "/captain/cards/*",
+        "upstream": "qd-web",
+        "reason": "The app reads one card",
+    },
+    {
+        "matcher": "captain_card_answer",
+        "methods": ["POST"],
+        "path": "/captain/cards/*/answer",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain answers one seat card or fleet card",
+    },
+    {
+        "matcher": "captain_card_comment",
+        "methods": ["POST"],
+        "path": "/captain/cards/*/comments",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain comments on one card",
+    },
+    {
+        "matcher": "captain_ask_rank",
+        "methods": ["POST"],
+        "path": "/captain/asks/*/rank",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain changes the rank of one ask",
+    },
+    {
+        "matcher": "captain_ask_fetch_proof",
+        "methods": ["POST"],
+        "path": "/captain/asks/*/fetch-proof",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain asks a machine for one proof file",
+    },
+    {
+        "matcher": "captain_chat_redirect",
+        "methods": ["GET"],
+        "path": "/captain/chat",
+        "upstream": "qd-web",
+        "reason": "The older chat address redirects to the app",
+    },
+    {
+        "matcher": "captain_chats",
+        "methods": ["GET"],
+        "path": "/captain/api/chats",
+        "upstream": "qd-web",
+        "reason": "The app reads the chat rows",
+    },
+    {
+        "matcher": "captain_chat",
+        "methods": ["GET", "POST"],
+        "path": "/captain/api/chat",
+        "upstream": "qd-web",
+        "maxBody": "128KiB",
+        "reason": "The app reads one thread or sends one message of at most 128 KiB",
+    },
+    {
+        "matcher": "captain_chat_read",
+        "methods": ["POST"],
+        "path": "/captain/api/chat/read",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain marks one thread as read",
+    },
+    {
+        "matcher": "captain_chat_seat",
+        "methods": ["GET"],
+        "path": "/captain/api/chat/*",
+        "upstream": "qd-web",
+        "reason": "The app reads the thread of one seat",
+    },
+    {
+        "matcher": "captain_chat_send",
+        "methods": ["POST"],
+        "path": "/captain/api/chat/*/send",
+        "upstream": "qd-web",
+        "maxBody": "128KiB",
+        "reason": "The Captain sends one message of at most 128 KiB to one seat",
+    },
+    {
+        "matcher": "captain_chat_forward",
+        "methods": ["POST"],
+        "path": "/captain/api/chat/*/forward",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain forwards one message to one seat",
+    },
+    {
+        "matcher": "captain_events",
+        "methods": ["GET"],
+        "path": "/captain/events",
+        "upstream": "qd-web",
+        "reason": "The app holds the stream of home events",
+    },
+    {
+        "matcher": "captain_media_upload",
+        "methods": ["POST"],
+        "path": "/captain/media",
+        "upstream": "qd-web",
+        "maxBody": "20MiB",
+        "reason": "The Captain streams one media object of at most 20 MiB",
+    },
+    {
+        "matcher": "captain_media",
+        "methods": ["GET", "HEAD"],
+        "path": "/captain/media/*",
+        "upstream": "qd-web",
+        "reason": "The app reads one stored media object",
+    },
+    {
+        "matcher": "captain_credentials",
+        "methods": ["GET", "POST"],
+        "path": "/captain/api/credentials",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain lists bot credentials or mints one",
+    },
+    {
+        "matcher": "captain_credential_revoke",
+        "methods": ["POST"],
+        "path": "/captain/api/credentials/*/revoke",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain revokes one bot credential",
+    },
+    {
+        "matcher": "captain_machine_fence",
+        "methods": ["POST"],
+        "path": "/captain/api/machines/*/fence",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain fences one machine",
+    },
+    {
+        "matcher": "captain_ledger_epoch",
+        "methods": ["POST"],
+        "path": "/captain/api/ledgers/*/assign-epoch",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain assigns the next epoch of one ledger",
+    },
+    {
+        "matcher": "app_root",
+        "methods": ["GET", "HEAD"],
+        "path": "/",
+        "upstream": "qd-web",
+        "reason": "The app page",
+    },
+    {
+        "matcher": "app_queue",
+        "methods": ["GET", "HEAD"],
+        "path": "/queue",
+        "upstream": "qd-web",
+        "reason": "The app page for the queue",
+    },
+    {
+        "matcher": "app_queue_item",
+        "methods": ["GET", "HEAD"],
+        "path": "/queue/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one queue item",
+    },
+    {
+        "matcher": "app_lane",
+        "methods": ["GET", "HEAD"],
+        "path": "/lanes/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one lane",
+    },
+    {
+        "matcher": "app_projects",
+        "methods": ["GET", "HEAD"],
+        "path": "/projects",
+        "upstream": "qd-web",
+        "reason": "The app page for the projects",
+    },
+    {
+        "matcher": "app_project",
+        "methods": ["GET", "HEAD"],
+        "path": "/projects/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one project, its pages and its artifacts",
+    },
+    {
+        "matcher": "app_chat",
+        "methods": ["GET", "HEAD"],
+        "path": "/chat/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one chat",
+    },
+    {
+        "matcher": "app_settings",
+        "methods": ["GET", "HEAD"],
+        "path": "/settings",
+        "upstream": "qd-web",
+        "reason": "The app page for the settings",
+    },
+    {
+        "matcher": "app_settings_section",
+        "methods": ["GET", "HEAD"],
+        "path": "/settings/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one settings section",
+    },
+    {
+        "matcher": "app_assets",
+        "methods": ["GET", "HEAD"],
+        "path": "/assets/*",
+        "upstream": "qd-web",
+        "reason": "The hashed files of the app bundle",
+    },
+    {
+        "matcher": "app_favicon",
+        "methods": ["GET", "HEAD"],
+        "path": "/favicon.svg",
+        "upstream": "qd-web",
+        "reason": "The icon of the app",
+    },
 ]
 EXPECTED_CHAT_ROUTES = [
     {
@@ -860,6 +1128,11 @@ def build_caddyfile(
     proxy = policy["frontProxy"]
     upstreams = {name: endpoint_address(policy, name) for name in ("stalwart", "join", "approval")}
     upstreams["qd-web"] = QD_WEB_UPSTREAM
+    chat_paths = [
+        path
+        for route in (chat_block["routes"] if enable_chat and chat_block is not None else [])
+        for path in route["paths"]
+    ]
     lines = [
         "{",
         "    auto_https disable_redirects",
@@ -876,6 +1149,8 @@ def build_caddyfile(
         "    route {",
     ]
     for route in proxy["routes"]:
+        if route["path"] in chat_paths:
+            continue
         lines.extend(
             [
                 f"        @{route['matcher']} {{",
@@ -943,18 +1218,7 @@ def build_caddyfile(
                 ]
             )
 
-    known_paths = list(
-        dict.fromkeys(
-            [
-                *(route["path"] for route in proxy["routes"]),
-                *(
-                    path
-                    for route in (chat_block["routes"] if enable_chat and chat_block is not None else [])
-                    for path in route["paths"]
-                ),
-            ]
-        )
-    )
+    known_paths = list(dict.fromkeys([*(route["path"] for route in proxy["routes"]), *chat_paths]))
     lines.extend(
         [
             "        @known_public_path {",

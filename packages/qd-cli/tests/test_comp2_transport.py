@@ -29,6 +29,7 @@ from comp2_wire_support import (
     EPOCH,
     MAIL_KEY,
     OLDEST_FIRST,
+    ORIGIN,
     PEER_PATIENCE_S,
     PNG,
     RECEIPT_KEYS,
@@ -337,7 +338,7 @@ class SeatSocketHomeTest(WireCase):
         request = ReplyRequest(body="On it.", to=(msg_id,), client_id=client_id)
         self.assertFalse(rich_reply(self.seat, self.journal, self.absent, request, EPOCH).flushed)
 
-    def test_the_inbox_is_asked_for_by_seat_and_forwarding_marks_are_stripped(self) -> None:
+    def test_the_inbox_is_asked_for_by_seat_and_a_forward_keeps_where_it_came_from(self) -> None:
         self.desk.captain_says("m1", "Check the door file.", forwarded=True)
         extras = {
             "attachments": [{"mime": "image/png", "name": "door.png", "sha256": STORED_PNG, "size": 64}],
@@ -349,11 +350,38 @@ class SeatSocketHomeTest(WireCase):
         self.assertEqual(
             fetched,
             [
-                chat_envelope("m1", "captain", "Check the door file.", EPOCH),
+                {**chat_envelope("m1", "captain", "Check the door file.", EPOCH), "forwardedFrom": ORIGIN},
                 {**chat_envelope("m2", "captain", "And the window.", EPOCH), **extras},
             ],
         )
-        self.assertEqual([getattr(envelope_from(chat), "id", None) for chat in fetched], ["m1", "m2"])
+        parsed = [envelope_from(chat) for chat in fetched]
+        self.assertEqual([getattr(envelope, "id", None) for envelope in parsed], ["m1", "m2"])
+        self.assertEqual([getattr(envelope, "forwarded_from", "") for envelope in parsed], [ORIGIN, None])
+
+    def test_a_chat_whose_origin_is_not_whole_and_well_formed_is_no_seat_chat(self) -> None:
+        chat = chat_envelope("m1", "captain", "Check the door file.", EPOCH)
+        self.assertIsNotNone(envelope_from({**chat, "forwardedFrom": ORIGIN}))
+        for sender in ("captain", "bot"):
+            self.assertIsNotNone(envelope_from({**chat, "forwardedFrom": {**ORIGIN, "from": sender}}))
+        malformed: dict[str, object] = {
+            "not an object": "bot-b",
+            "nothing": None,
+            "a missing key": {key: value for key, value in ORIGIN.items() if key != "at"},
+            "a stray key": {**ORIGIN, "note": "x"},
+            "a seat with a path in it": {**ORIGIN, "seatId": "../bot-b"},
+            "an empty seat": {**ORIGIN, "seatId": ""},
+            "an empty message id": {**ORIGIN, "messageId": ""},
+            "a message id that is too long": {**ORIGIN, "messageId": "m" * 201},
+            "a sender that is neither side": {**ORIGIN, "from": "seat"},
+            "a time that is not text": {**ORIGIN, "at": 1_796_847_000},
+            "a time that is too long": {**ORIGIN, "at": "2" * 41},
+            "a short digest": {**ORIGIN, "textSha256": "0" * 63},
+            "a digest in capitals": {**ORIGIN, "textSha256": "A" * 64},
+            "half a surrogate pair": {**ORIGIN, "messageId": "cut \ud83d here"},
+        }
+        for label, origin in malformed.items():
+            with self.subTest(origin=label):
+                self.assertIsNone(envelope_from({**chat, "forwardedFrom": origin}))
 
     def test_a_receipt_goes_as_the_stage_1b_receipt_with_its_op(self) -> None:
         self.desk.captain_says("m1", "Check the door file.")
@@ -902,11 +930,7 @@ class JmapMailTest(WireCase):
             fetched,
             [
                 chat_envelope(early, "captain", "Check the door file.", RECEIVED_UNIX),
-                {
-                    **chat_envelope(late, "captain", "And the window.", RECEIVED_UNIX + 60),
-                    "attachments": extras["attachments"],
-                    "quote": extras["quote"],
-                },
+                {**chat_envelope(late, "captain", "And the window.", RECEIVED_UNIX + 60), **extras},
             ],
         )
         self.assertEqual([getattr(envelope_from(chat), "id", None) for chat in fetched], [early, late])
@@ -1221,6 +1245,7 @@ class CliLocalTest(CliCase):
             [(item["msg_id"], item["text"], item["read"], item["reply_queued"]) for item in listed["items"]],
             [("m1", "Check the door file.", False, False), ("m2", "And the window.", False, False)],
         )
+        self.assertEqual([item.get("forwardedFrom") for item in listed["items"]], [ORIGIN, None])
         self.assertEqual(self.ok("read", "m1"), {"flushed": True, "missing": [], "read": ["m1"]})
         self.assertEqual(self.desk.marks, [("m1", "delivered"), ("m2", "delivered"), ("m1", "read")])
         picture = self.file("shot.png", PNG)
@@ -1245,6 +1270,43 @@ class CliLocalTest(CliCase):
             (CARD_TITLE, [{"key": "A", "label": "Ship it now"}, {"key": "B", "label": "Wait for the review"}]),
         )
         self.assertEqual((self.queued_ids(), self.refused_ids(), self.outbox_ids()), ([], [], []))
+
+    def queue_while_the_home_is_away(self) -> None:
+        self.offered("m1")
+        self.seat.publish_outbox(receipt_envelope("read", "m1", SEAT, self.seat.read_gen(), EPOCH))
+        code, out, _ = self.qd("reply", "On it.", "--to", "m1", "--client-id", "c1")
+        self.assertEqual((code, json.loads(out)["flushed"]), (0, False))
+        code, out, _ = self.qd("seat", "flush")
+        self.assertEqual((code, json.loads(out)), (1, {"pending": 1, "reachable": False, "refused": [], "sent": []}))
+        self.assertEqual((self.queued_ids(), self.ok("owed")), (["reply-c1"], {"owed": ["m1"]}))
+        self.serve()
+        self.desk.captain_says("m1", "Can you check the door file?")
+
+    def test_seat_flush_sends_what_waits_in_the_queue_once_the_home_answers_and_leaves_the_outbox(self) -> None:
+        self.queue_while_the_home_is_away()
+        flushed = self.ok("seat", "flush")
+        self.assertEqual(flushed, {"pending": 0, "reachable": True, "refused": [], "sent": ["reply-c1"]})
+        self.assertEqual((sorted(self.desk.chats), self.desk.marks), (["c1"], []))
+        self.assertEqual((self.queued_ids(), self.outbox_ids()), ([], ["receipt-read-m1"]))
+        self.assertEqual((self.journaled(ANSWER), self.ok("owed")), ([["m1", "c1"]], {"owed": []}))
+
+    def test_seat_flush_sets_a_refused_reply_aside_and_its_message_stays_owed(self) -> None:
+        self.queue_while_the_home_is_away()
+        self.desk.client_errors["c1"] = "bad_request"
+        flushed = self.ok("seat", "flush")
+        self.assertEqual(flushed, {"pending": 0, "reachable": True, "refused": ["reply-c1"], "sent": []})
+        self.assertEqual((self.desk.chats, self.desk.marks, self.journaled(ANSWER)), ({}, [], []))
+        self.assertEqual(
+            (self.queued_ids(), self.refused_ids(), self.outbox_ids()), ([], ["reply-c1"], ["receipt-read-m1"])
+        )
+        self.assertEqual(self.ok("owed"), {"owed": ["m1"]})
+
+    def test_seat_flush_keeps_a_deferred_reply_queued_and_exits_1(self) -> None:
+        self.queue_while_the_home_is_away()
+        self.desk.client_errors["c1"] = "not_addressed"
+        code, out, _ = self.qd("seat", "flush")
+        self.assertEqual((code, json.loads(out)), (1, {"pending": 1, "reachable": True, "refused": [], "sent": []}))
+        self.assertEqual((self.queued_ids(), self.refused_ids(), self.ok("owed")), (["reply-c1"], [], {"owed": ["m1"]}))
 
     def test_the_wake_tier_decides_whether_inbox_pulls(self) -> None:
         self.serve()
@@ -1840,6 +1902,23 @@ class FlushTurnTest(CliCase):
         self.assertEqual(os.listdir(self.seat.queue), [FLUSH_LOCK])
         self.assertEqual(stat.S_IMODE((self.seat.queue / FLUSH_LOCK).stat().st_mode), 0o600)
 
+    def test_seat_flush_waits_out_a_delivery_pass_so_a_queued_reply_goes_out_once(self) -> None:
+        desk, home = self.local(park_sends=True)
+        request = ReplyRequest(body="On it.", to=("m1",), client_id="c1")
+        absent = SeatSocketHome(self.tmp / "absent.sock", SEAT)
+        self.assertFalse(rich_reply(self.seat, self.journal, absent, request, EPOCH).flushed)
+        with mock.patch.object(cli, "home_of", return_value=home):
+            passing = self.pool.submit(self.waiter_pass, home)
+            self.assertTrue(home.parked.wait(PEER_PATIENCE_S))
+            flushing = self.pool.submit(self.qd, "seat", "flush")
+            with self.assertRaises(concurrent.futures.TimeoutError):
+                flushing.result(timeout=TURN_WAIT_S)
+            home.release.set()
+            passing.result(timeout=PEER_PATIENCE_S)
+            code, out, _ = flushing.result(timeout=PEER_PATIENCE_S)
+        self.assertEqual((code, json.loads(out)), (0, {"pending": 0, "reachable": True, "refused": [], "sent": []}))
+        self.assertEqual((len(desk.of("reply")), sorted(desk.chats), self.queued_ids()), (1, ["c1"], []))
+
 
 class CliPlainTest(CliCase):
     def sent_home(self, root: pathlib.Path) -> list[Json]:
@@ -1854,6 +1933,7 @@ class CliPlainTest(CliCase):
             ("reply", "On it.", "--to", "m1", "--quote", "m1"),
             ("reply", "On it.", "--require-target"),
             ("ack", "qd.mail-1@example.test"),
+            ("seat", "flush"),
             tuple(card_argv()),
         )
         for home in ((), ("--home-dir", str(root))):

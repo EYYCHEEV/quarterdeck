@@ -13,7 +13,14 @@
         "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": "/opt/quarterdeck/qd-web",
         "QD_SIGNING_KEY_FILE": "/run/quarterdeck-qd-web-signing/ed25519.key",
-        "QD_SIGNING_KEY_ID": "qd-web-1"
+        "QD_SIGNING_KEY_ID": "qd-web-1",
+        "QD_MEDIA_BACKEND": "${QD_MEDIA_BACKEND}",
+        "QD_R2_ENDPOINT": "${QD_R2_ENDPOINT}",
+        "QD_R2_PUBLIC_ENDPOINT": "${QD_R2_PUBLIC_ENDPOINT}",
+        "QD_R2_BUCKET": "${QD_R2_BUCKET}",
+        "QD_R2_REGION": "${QD_R2_REGION}",
+        "QD_R2_ACCESS_KEY_ID": "${QD_R2_ACCESS_KEY_ID}",
+        "QD_R2_SECRET_ACCESS_KEY": "${QD_R2_SECRET_ACCESS_KEY}"
       },
       "read_only": true,
       "cap_drop": ["ALL"],

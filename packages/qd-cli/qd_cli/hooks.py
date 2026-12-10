@@ -191,6 +191,8 @@ def offer_row(envelope: Envelope, redelivery: int) -> str:
         row["truncated"] = True
     if redelivery:
         row["redelivery"] = redelivery
+    if envelope.forwarded_from is not None:
+        row["forwardedFrom"] = envelope.forwarded_from
     return canonical_json(row)
 
 

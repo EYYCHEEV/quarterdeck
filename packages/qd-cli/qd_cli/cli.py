@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Sequence
 from types import FrameType
+from typing import TYPE_CHECKING
 
 from qd_cli import VERSION
 from qd_cli.card_cmd import CATEGORIES, DOOR_TWO_WAY, DOORS, LETTERS, MAX_NUMBER, CardError, CardRequest, create_card
@@ -22,10 +23,13 @@ from qd_cli.reply import flush_reads, mark_read, owed, reply
 from qd_cli.reply_cmd import ReplyError, ReplyRequest, checked_client_id, mermaid_problems
 from qd_cli.reply_cmd import reply as rich_reply
 from qd_cli.seat_dir import Grace, SeatDir, SeatError, resolve_seat_path
-from qd_cli.sendq import FlushResult
+from qd_cli.sendq import FlushResult, flush_queue
 from qd_cli.status import seat_status
 from qd_cli.waiter import EXIT_OWNER_STALE, OWNER_STALE, SystemClock, Waiter, WaiterConfig
 from qd_cli.wire import MAX_ANSWERS, MAX_BODY_CHARS, WireConfigError
+
+if TYPE_CHECKING:
+    from qd_cli.uplink_install import Link
 
 EXIT_INCOMPLETE = 1
 EXIT_USAGE = 2
@@ -169,6 +173,13 @@ def cmd_grace(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_flush(args: argparse.Namespace) -> int:
+    seat, journal = open_ready_seat(args)
+    flushed = flush_queue(seat, journal, rich_home_of(args, seat, "qd seat flush"))
+    emit(flush_json(flushed))
+    return 0 if flushed.settled else EXIT_INCOMPLETE
+
+
 def body_of(args: argparse.Namespace) -> str:
     if args.body_file:
         try:
@@ -297,27 +308,42 @@ def uplink_state_dir(args: argparse.Namespace) -> pathlib.Path:
     return pathlib.Path(configured) if configured else user_home() / ".quarterdeck" / "uplink"
 
 
-def cmd_uplink_run(args: argparse.Namespace) -> int:
-    from qd_cli import uplink
-    from qd_cli.httpwire import read_secret
+def uplink_link(args: argparse.Namespace) -> "Link":
+    from qd_cli.uplink import FLEET_NAME
+    from qd_cli.uplink_install import Link
 
     server_url = args.server or os.environ.get(UPLINK_SERVER_ENV, "")
     machine_uid = args.machine_uid or os.environ.get(MACHINE_UID_ENV, "")
     token_file = args.token_file or os.environ.get(UPLINK_TOKEN_FILE_ENV, "")
     if not server_url or not token_file or not ID_PATTERN.fullmatch(machine_uid):
-        return fail("qd uplink run needs --server, --token-file and a safe --machine-uid")
-    if any(not uplink.FLEET_NAME.fullmatch(name) for name in args.fleet):
-        return fail("a fleet name must be a lowercase letter, then letters, digits, - or _")
+        raise WireConfigError(f"qd uplink {args.uplink_command} needs --server, --token-file and a safe --machine-uid")
+    if any(not FLEET_NAME.fullmatch(name) for name in args.fleet):
+        raise WireConfigError("a fleet name must be a lowercase letter, then letters, digits, - or _")
     state_dir = uplink_state_dir(args)
+    return Link(
+        server=server_url,
+        machine_uid=machine_uid,
+        token_file=pathlib.Path(token_file),
+        state_dir=state_dir,
+        keys_dir=pathlib.Path(args.keys_dir) if args.keys_dir else state_dir / "keys",
+        fleets=tuple(args.fleet),
+    )
+
+
+def cmd_uplink_run(args: argparse.Namespace) -> int:
+    from qd_cli import uplink
+    from qd_cli.httpwire import read_secret
+
+    link = uplink_link(args)
     sfleet_home = pathlib.Path(os.environ.get(SFLEET_HOME_ENV, "") or user_home() / ".sfleet")
     config = uplink.UplinkConfig(
-        machine_uid=machine_uid,
+        machine_uid=link.machine_uid,
         fleets_root=sfleet_home / "fleets",
-        fleets=tuple(args.fleet),
-        state_dir=state_dir,
+        fleets=link.fleets,
+        state_dir=link.state_dir,
     )
-    server = uplink.HttpUplinkServer(server_url, read_secret(pathlib.Path(token_file)))
-    keys = uplink.KeyRing(pathlib.Path(args.keys_dir) if args.keys_dir else state_dir / "keys")
+    server = uplink.HttpUplinkServer(link.server, read_secret(link.token_file))
+    keys = uplink.KeyRing(link.keys_dir)
     stop = threading.Event()
 
     def request_stop(_signum: int, _frame: FrameType | None) -> None:
@@ -326,6 +352,37 @@ def cmd_uplink_run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     uplink.Uplink(config, server, keys).run(stop)
+    return 0
+
+
+def cmd_uplink_install(args: argparse.Namespace) -> int:
+    from qd_cli import uplink_install
+    from qd_cli.httpwire import check_origin
+
+    link = uplink_link(args)
+    check_origin(link.server)
+    sfleet_home = os.environ.get(SFLEET_HOME_ENV, "")
+    service = uplink_install.service_for(
+        sys.platform,
+        user_home(),
+        pathlib.Path(args.output_dir) if args.output_dir else None,
+        uplink_install.run_command(sys.executable, link),
+        {SFLEET_HOME_ENV: uplink_install.absolute(pathlib.Path(sfleet_home))} if sfleet_home else {},
+    )
+    if not args.dry_run:
+        try:
+            uplink_install.write_private(service)
+        except OSError as error:
+            return fail(f"the service file cannot be written ({type(error).__name__})")
+    emit(
+        {
+            "enable": list(service.enable),
+            "manager": service.manager,
+            "path": str(service.path),
+            "text": service.text,
+            "written": not args.dry_run,
+        }
+    )
     return 0
 
 
@@ -387,6 +444,8 @@ def add_seat_commands(commands: "argparse._SubParsersAction[argparse.ArgumentPar
     grace.add_argument("--reason", default="restart")
     grace.add_argument("--clear", action="store_true")
     grace.set_defaults(handler=cmd_grace)
+    flush = seat.add_parser("flush", parents=[*shared, home_options()], help="send what waits in queue/")
+    flush.set_defaults(handler=cmd_flush)
 
 
 def add_reply_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -423,15 +482,22 @@ def add_uplink_commands(commands: "argparse._SubParsersAction[argparse.ArgumentP
     actions = uplink.add_subparsers(dest="uplink_command", required=True)
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--state-dir", help="uplink state directory; default ~/.quarterdeck/uplink")
-    run = actions.add_parser("run", parents=[shared], help="sync fleet projections and run signed commands")
-    run.add_argument("--server", help=f"hosted origin; default {UPLINK_SERVER_ENV}")
-    run.add_argument("--machine-uid", help=f"this machine's id; default {MACHINE_UID_ENV}")
-    run.add_argument("--token-file", help=f"private file with the machine token; default {UPLINK_TOKEN_FILE_ENV}")
-    run.add_argument("--keys-dir", help="directory of pinned 0444 <key_id>.pub files; default <state-dir>/keys")
-    run.add_argument("--fleet", action="append", default=[], help="registered fleet; default every fleet found")
+    link = argparse.ArgumentParser(add_help=False)
+    link.add_argument("--server", help=f"hosted origin; default {UPLINK_SERVER_ENV}")
+    link.add_argument("--machine-uid", help=f"this machine's id; default {MACHINE_UID_ENV}")
+    link.add_argument("--token-file", help=f"private file with the machine token; default {UPLINK_TOKEN_FILE_ENV}")
+    link.add_argument("--keys-dir", help="directory of pinned 0444 <key_id>.pub files; default <state-dir>/keys")
+    link.add_argument("--fleet", action="append", default=[], help="registered fleet; default every fleet found")
+    run = actions.add_parser("run", parents=[shared, link], help="sync fleet projections and run signed commands")
     run.set_defaults(handler=cmd_uplink_run)
     status = actions.add_parser("status", parents=[shared], help="print the running uplink's last status")
     status.set_defaults(handler=cmd_uplink_status)
+    install = actions.add_parser(
+        "install", parents=[shared, link], help="write the per-user service file that keeps qd uplink run going"
+    )
+    install.add_argument("--output-dir", help="write the service file here, not in the per-user service folder")
+    install.add_argument("--dry-run", action="store_true", help="print the service file and write nothing")
+    install.set_defaults(handler=cmd_uplink_install)
 
 
 def build_parser() -> argparse.ArgumentParser:

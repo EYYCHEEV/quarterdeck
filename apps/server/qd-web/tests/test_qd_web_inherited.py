@@ -35,6 +35,8 @@ import chat_api
 import live
 import package_plan
 import server
+import v2_http
+import v2_media
 import webapp
 
 APPROVAL_GATE_SHA256 = "83277882737d1f8a7133f5af32cde7cd5ec25cf3e67bf70512159a57aaf885cb"
@@ -1222,6 +1224,42 @@ class PackagePlanTests(unittest.TestCase):
         )
         self.assertEqual(definition["environment"]["QD_SIGNING_KEY_ID"], "qd-web-1")
 
+    def test_the_fragment_passes_every_media_setting_the_server_reads_as_a_deploy_time_reference(self) -> None:
+        environment = self.fragment()["service"]["definition"]["environment"]
+        names = (
+            v2_media.BACKEND,
+            v2_media.ENDPOINT,
+            v2_media.PUBLIC_ENDPOINT,
+            v2_media.BUCKET,
+            v2_media.REGION,
+            v2_media.ACCESS_KEY_ID,
+            v2_media.SECRET_ACCESS_KEY,
+        )
+        self.assertEqual(
+            {name: value for name, value in environment.items() if name.startswith(("QD_MEDIA_", "QD_R2_"))},
+            {name: "${" + name + "}" for name in names},
+        )
+        self.assertEqual(
+            {name for name in environment if name.startswith("QD_SIGNING_")},
+            {v2_http.SIGNING_KEY_FILE, v2_http.SIGNING_KEY_ID},
+        )
+        unset = dict.fromkeys(names, "")
+        self.assertIsNone(v2_media.presigner_from(unset))
+        self.assertIsNone(v2_media.remote_origin(unset))
+        filled = {
+            **unset,
+            v2_media.BACKEND: "s3",
+            v2_media.ENDPOINT: "https://store.example.test",
+            v2_media.PUBLIC_ENDPOINT: "https://media.example.test",
+            v2_media.BUCKET: "bucket-a",
+            v2_media.ACCESS_KEY_ID: "key-id-a",
+            v2_media.SECRET_ACCESS_KEY: "key-a",
+        }
+        self.assertEqual(v2_media.remote_origin(filled), "https://media.example.test")
+        for name in (v2_media.BUCKET, v2_media.ACCESS_KEY_ID, v2_media.SECRET_ACCESS_KEY):
+            with self.subTest(blank=name), self.assertRaises(v2_media.MediaConfigError):
+                v2_media.presigner_from({**filled, name: ""})
+
     def test_a_changed_limit_mount_or_signing_setting_is_refused(self) -> None:
         changes: dict[str, Callable[[dict[str, Any]], object]] = {
             "old memory": lambda definition: definition.update(mem_limit="384m", memswap_limit="384m"),
@@ -1233,6 +1271,17 @@ class PackagePlanTests(unittest.TestCase):
             ),
             "no key file": lambda definition: definition["environment"].pop("QD_SIGNING_KEY_FILE"),
             "other key id": lambda definition: definition["environment"].update(QD_SIGNING_KEY_ID="qd-web-2"),
+            "a backend fixed in the file": lambda definition: definition["environment"].update(QD_MEDIA_BACKEND="s3"),
+            "a store address in the file": lambda definition: definition["environment"].update(
+                QD_R2_ENDPOINT="https://store.example.test"
+            ),
+            "a store key in the file": lambda definition: definition["environment"].update(
+                QD_R2_SECRET_ACCESS_KEY="key-a"
+            ),
+            "a defaulted reference": lambda definition: definition["environment"].update(
+                QD_MEDIA_BACKEND="${QD_MEDIA_BACKEND:-s3}"
+            ),
+            "no bucket setting": lambda definition: definition["environment"].pop("QD_R2_BUCKET"),
         }
         for name, change in changes.items():
             with self.subTest(name=name):

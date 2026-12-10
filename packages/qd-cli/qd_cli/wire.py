@@ -16,7 +16,9 @@ MAX_QUOTE_CHARS = 4000
 MAX_BODY_CHARS = 200_000
 UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 LINE_BREAKS = frozenset("\n\t")
-CHAT_KEYS = frozenset({"attachments", "format", "id", "kind", "quote", "sender", "sent_at_unix", "text"})
+CHAT_KEYS = frozenset(
+    {"attachments", "format", "forwardedFrom", "id", "kind", "quote", "sender", "sent_at_unix", "text"}
+)
 STORED_KEYS = ("mime", "name", "sha256", "size")
 
 Json = dict[str, object]

@@ -5335,6 +5335,221 @@ describe("Plane A parity", () => {
     expect(written.equals(expected)).toBe(true);
   }, 15_000);
 
+  const forwardedOrigin = {
+    at: "2026-12-10T03:29:00+00:00",
+    from: "bot",
+    messageId: "qd.0123456789abcdef.bot-b@example.com",
+    seatId: "bot-b",
+    textSha256: "0".repeat(64),
+  };
+
+  test("a forwarded chat is spooled and offered with the origin it arrived with, and a chat whose origin is malformed is never spooled", async () => {
+    const { harness, home } = await homeStoreHarness();
+    const toSeat = join(home, "to-seat");
+    const { at: _at, ...short } = forwardedOrigin;
+    const malformed = [
+      "bot-b",
+      null,
+      short,
+      { ...forwardedOrigin, note: "one key too many" },
+      { ...forwardedOrigin, seatId: "../bot-b" },
+      { ...forwardedOrigin, messageId: "" },
+      { ...forwardedOrigin, messageId: "m".repeat(201) },
+      { ...forwardedOrigin, messageId: "cut \ud83d here" },
+      { ...forwardedOrigin, from: "seat" },
+      { ...forwardedOrigin, at: 1_796_847_000 },
+      { ...forwardedOrigin, at: "2".repeat(41) },
+      { ...forwardedOrigin, textSha256: "A".repeat(64) },
+    ];
+    for (const [index, forwardedFrom] of malformed.entries()) {
+      await publishSeat(toSeat, { ...captainChat(`chat-malformed-${index}`), forwardedFrom });
+    }
+    await publishSeat(toSeat, { ...captainChat("chat-forwarded"), forwardedFrom: forwardedOrigin });
+    await publishSeat(toSeat, { ...captainChat("chat-from-captain"), forwardedFrom: { ...forwardedOrigin, from: "captain" } });
+
+    await startDrain(harness);
+
+    expect(await seatEnvelopes(join(harness.seat, "spool"))).toEqual([
+      { ...captainChat("chat-forwarded"), forwardedFrom: forwardedOrigin },
+      { ...captainChat("chat-from-captain"), forwardedFrom: { ...forwardedOrigin, from: "captain" } },
+    ]);
+    await startInvocation(harness.pi);
+    expect(seatInbox(harness.pi)).toEqual([[
+      "[qd offer gen=1 inv=t1-1-i1 count=2]",
+      seatInboxNote,
+      JSON.stringify({ forwardedFrom: forwardedOrigin, id: "chat-forwarded", kind: "captain_chat", sender: "captain@example.com", text: privateBody }),
+      JSON.stringify({ forwardedFrom: { ...forwardedOrigin, from: "captain" }, id: "chat-from-captain", kind: "captain_chat", sender: "captain@example.com", text: privateBody }),
+      seatReplyNote,
+    ]]);
+  }, 15_000);
+
+  test("a rich home store names the qd command that drains queue/, QD_HOME_DIR and a plain seat name none", () => {
+    const seat = {
+      QUARTERDECK_CONFIG: "/opt/example/connect-config.json",
+      QD_SEAT_DIR: "/opt/example/seats/bot-a",
+      QD_SEAT: undefined,
+      QD_SEATS_DIR: undefined,
+      QD_HOME_DIR: undefined,
+      QD_HOME_SOCK: undefined,
+      QD_HOME_URL: undefined,
+      QUARTERDECK_SEAT_QD: undefined,
+    };
+    const named = (values: Record<string, string | undefined>) => {
+      let command: readonly string[] | undefined;
+      withEnvironment({ ...seat, ...values }, () => {
+        command = configFromEnvironment().seatQdCommand;
+      });
+      return command;
+    };
+    expect(named({})).toBeUndefined();
+    expect(named({ QD_HOME_SOCK: "" })).toBeUndefined();
+    expect(named({ QD_HOME_SOCK: "/opt/example/home/seat.sock" })).toEqual(["qd"]);
+    expect(named({ QD_HOME_URL: "https://example.com" })).toEqual(["qd"]);
+    expect(named({ QD_HOME_URL: "https://example.com", QUARTERDECK_SEAT_QD: "/opt/example/bin/qd" })).toEqual(["/opt/example/bin/qd"]);
+    expect(named({ QD_HOME_DIR: "/opt/example/home", QD_HOME_SOCK: "/opt/example/home/seat.sock" })).toBeUndefined();
+    expect(named({ QD_SEAT_DIR: undefined, QD_HOME_SOCK: "/opt/example/home/seat.sock" })).toBeUndefined();
+  });
+
+  const seatQd = ["python3", "-B", join(qdCliPath, "bin", "qd")];
+
+  function serveSeatSock(path: string, answer: (request: Record<string, unknown>) => Record<string, unknown>) {
+    const requests: Array<Record<string, unknown>> = [];
+    const server = Bun.listen<{ held: string }>({
+      unix: path,
+      socket: {
+        open(socket) {
+          socket.data = { held: "" };
+        },
+        data(socket, chunk) {
+          socket.data.held += chunk.toString("utf8");
+          const end = socket.data.held.indexOf("\n");
+          if (end < 0) return;
+          const request: Record<string, unknown> = JSON.parse(socket.data.held.slice(0, end));
+          requests.push(request);
+          socket.end(`${JSON.stringify(answer(request))}\n`);
+        },
+      },
+    });
+    return { requests, stop: () => server.stop(true) };
+  }
+
+  async function richSeatWithAQueuedReply() {
+    const harness = await seatHarness();
+    const clock = useClock(harness);
+    clock.now = seatEpochMs;
+    const sock = join(harness.root, "seat.sock");
+    const environment = { HOME: harness.root, PATH: process.env.PATH ?? "/usr/bin:/bin", QD_HOME_SOCK: sock };
+    harness.config.seatQdCommand = ["env", "-i", ...Object.entries(environment).map(([name, value]) => `${name}=${value}`), ...seatQd];
+    const queue = join(harness.seat, "queue");
+    const outbox = join(harness.seat, "outbox");
+    await publishSeat(join(harness.seat, "spool"), captainChat("chat-1"));
+    const receipt = await publishSeat(outbox, {
+      at_unix: 1_800_000_000,
+      format: "chat-receipt/1",
+      gen: 1,
+      id: "receipt-read-chat-9",
+      kind: "receipt",
+      msg_id: "chat-9",
+      seat_id: "bot-a",
+      state: "read",
+    });
+    const receiptBytes = await readFile(join(outbox, receipt), "utf8");
+    await startDrain(harness);
+    const reply = Bun.spawn([...seatQd, "reply", "On it.", "--to", "chat-1", "--client-id", "c1", "--seat-dir", harness.seat, "--seat", "bot-a"], {
+      env: environment,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    expect(JSON.parse(await new Response(reply.stdout).text())).toEqual({ answers: ["chat-1"], client_id: "c1", flushed: false });
+    expect(await reply.exited).toBe(0);
+    const queued = async () => (await seatFiles(queue)).filter((name) => !name.startsWith("."));
+    const outboxUntouched = async () => {
+      expect(await seatFiles(outbox)).toEqual([receipt]);
+      expect(await readFile(join(outbox, receipt), "utf8")).toBe(receiptBytes);
+    };
+    expect(await queued()).toHaveLength(1);
+    await clock.advance(1_000);
+    expect(await queued()).toHaveLength(1);
+    expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: ["chat-1"] });
+    return { harness, clock, sock, queued, outboxUntouched };
+  }
+
+  test.skipIf(!pythonRunsQdCli)("a reply parked in queue/ while the home store was away is sent by the bridge once the home store answers, and the outbox is left alone", async () => {
+    const { harness, clock, sock, queued, outboxUntouched } = await richSeatWithAQueuedReply();
+    const home = serveSeatSock(sock, () => ({ fresh: true, id: "bot-c1", ok: true }));
+    try {
+      await clock.advance(1_000);
+
+      expect(home.requests.map((request) => [request.op, request.seat_id, request.client_id, request.body, request.answers])).toEqual([
+        ["reply", "bot-a", "c1", "On it.", ["chat-1"]],
+      ]);
+      expect(await queued()).toEqual([]);
+      await outboxUntouched();
+      expect((await seatJournal(harness.seat)).filter((line) => line.startsWith("answer "))).toEqual(["answer 1 chat-1 c1"]);
+      expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: [] });
+
+      await clock.advance(120_000);
+      expect(home.requests).toHaveLength(1);
+      await outboxUntouched();
+    } finally {
+      home.stop();
+    }
+  }, 30_000);
+
+  test.skipIf(!pythonRunsQdCli)("a reply the home store refuses for good is set aside by the bridge once, and its chat stays owed", async () => {
+    const { harness, clock, sock, queued, outboxUntouched } = await richSeatWithAQueuedReply();
+    const home = serveSeatSock(sock, () => ({ error: "bad_request", ok: false }));
+    try {
+      await clock.advance(1_000);
+
+      expect(home.requests.map((request) => [request.op, request.client_id])).toEqual([["reply", "c1"]]);
+      expect(await queued()).toEqual([]);
+      expect((await seatEnvelopes(join(harness.seat, "refused"))).map((envelope) => envelope.id)).toEqual(["reply-c1"]);
+      await outboxUntouched();
+      expect((await seatJournal(harness.seat)).filter((line) => line.startsWith("answer "))).toEqual([]);
+      expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: ["chat-1"] });
+
+      await clock.advance(120_000);
+      expect(home.requests).toHaveLength(1);
+    } finally {
+      home.stop();
+    }
+  }, 30_000);
+
+  test("a seat with no rich home store runs no qd for a file left in queue/ and still wakes for its spool", async () => {
+    const harness = await seatHarness();
+    const clock = useClock(harness);
+    clock.now = seatEpochMs;
+    const ran = join(harness.root, "qd-ran");
+    const queue = join(harness.seat, "queue");
+    const left = await publishSeat(queue, { id: "reply-c1", kind: "reply", seat_id: "bot-a" });
+    await publishSeat(join(harness.seat, "spool"), captainChat("chat-1"));
+    withEnvironment(
+      {
+        QUARTERDECK_CONFIG: harness.config.botConfigPath,
+        QD_SEAT_DIR: harness.seat,
+        QD_SEAT: undefined,
+        QD_SEATS_DIR: undefined,
+        QD_HOME_DIR: undefined,
+        QD_HOME_SOCK: undefined,
+        QD_HOME_URL: undefined,
+        QUARTERDECK_SEAT_QD: join(harness.root, "qd-that-must-not-run"),
+      },
+      () => {
+        harness.config.seatQdCommand = configFromEnvironment().seatQdCommand;
+      },
+    );
+    await writeFile(join(harness.root, "qd-that-must-not-run"), `#!/bin/sh\ntouch '${ran}'\n`, { mode: 0o700 });
+
+    await startDrain(harness);
+    await clock.advance(5_000);
+
+    expect(await fileExists(ran)).toBe(false);
+    expect(await seatFiles(queue)).toEqual([left]);
+    expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
+  }, 15_000);
+
   test("a bodiless reply and a junk receipt of this seat reserve no id: the valid reply that shares the id is sent and removed alone, and the real read receipt is still published", async () => {
     const { harness, clock, outbox, fromSeat } = await homeStoreHarness();
     const spool = join(harness.seat, "spool");

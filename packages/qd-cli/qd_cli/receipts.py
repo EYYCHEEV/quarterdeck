@@ -36,9 +36,10 @@ class InboxEntry:
     urgent: bool
     read: bool
     reply_queued: bool
+    forwarded_from: dict[str, object] | None = None
 
     def as_json(self) -> dict[str, object]:
-        return {
+        entry: dict[str, object] = {
             "at_unix": self.at_unix,
             "kind": self.kind,
             "msg_id": self.msg_id,
@@ -48,6 +49,9 @@ class InboxEntry:
             "text": self.text,
             "urgent": self.urgent,
         }
+        if self.forwarded_from is not None:
+            entry["forwardedFrom"] = self.forwarded_from
+        return entry
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ def inbox_entry(envelope: Envelope, read_ids: set[str], waiting: set[str]) -> In
         urgent=envelope.urgent,
         read=envelope.id in read_ids,
         reply_queued=envelope.id in waiting,
+        forwarded_from=envelope.forwarded_from,
     )
 
 

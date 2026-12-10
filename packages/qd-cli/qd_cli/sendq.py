@@ -201,6 +201,14 @@ def flush(seat: SeatDir, journal: Journal, home: HomeStore) -> FlushResult:
         return flush_once(seat, journal, home)
 
 
+def flush_queue(seat: SeatDir, journal: Journal, home: RichHome) -> FlushResult:
+    with flush_turn(seat):
+        drained = drain(seat, journal, home)
+        with seat.mutex():
+            pending = tidy(seat)
+    return FlushResult(drained.sent, drained.refusals, pending, drained.reachable, drained.settled)
+
+
 def refusal_of(seat: SeatDir, flushed: FlushResult, item_id: str, published: pathlib.Path | None) -> str | None:
     refusal = flushed.refusal(item_id)
     if refusal is None and published is not None and (seat.refused / published.name).exists():

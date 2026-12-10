@@ -148,7 +148,7 @@ The Compose fragment is `compose-fragment.json` in `deploy/qd-web/`; `package_pl
 | `${QD_ROOT}/volumes/qd-auth` | `/run/quarterdeck-qd-auth` (auth socket) | ro |
 | `${QD_ROOT}/secrets/qd-web-signing` | `/run/quarterdeck-qd-web-signing` (`ed25519.key`, the signing key) | ro |
 
-The fragment sets `QD_SIGNING_KEY_FILE` to `/run/quarterdeck-qd-web-signing/ed25519.key` and `QD_SIGNING_KEY_ID` to `qd-web-1`. It sets none of the media variables (see Media), so a deployment stores files on disk until its maintainers add them. The container is held to 1 GiB of memory with no extra swap, 1.5 CPUs, 96 processes and 1024 open files.
+The fragment sets `QD_SIGNING_KEY_FILE` to `/run/quarterdeck-qd-web-signing/ed25519.key` and `QD_SIGNING_KEY_ID` to `qd-web-1`. It passes each media variable (see Media) as a deploy-time reference of its own name, such as `${QD_MEDIA_BACKEND}`, so a deployment that leaves them unset stores files on disk. The container is held to 1 GiB of memory with no extra swap, 1.5 CPUs, 96 processes and 1024 open files.
 
 ## Home store
 
@@ -187,7 +187,7 @@ The home store lives in the folder named by `stateDir` (mode 0700; files 0600).
 - `GET /captain/media/{sha256}` needs a session and a grant in any realm. It honours one `Range` (206, or 416 with `Content-Range: bytes */<size>`). Every answer carries `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and the fixed `Content-Security-Policy` of the contract, which sandboxes the file and allows no script. The type comes from the first bytes of the file, never from the uploader. `?download=1` asks for an attachment.
 - Where files are kept is chosen once at start by `QD_MEDIA_BACKEND`. Unset or `disk` keeps every file under `blobs/`. `s3` signs short-lived URLs for an S3-compatible store and needs `QD_R2_BUCKET`, `QD_R2_ACCESS_KEY_ID`, `QD_R2_SECRET_ACCESS_KEY` and an `http` or `https` origin in `QD_R2_PUBLIC_ENDPOINT` or `QD_R2_ENDPOINT`; `QD_R2_REGION` is optional. Any other value, or `s3` with one of them missing, stops the start. qd-web never connects to the store itself.
 - With `s3`, a bot posts `{sha256, size, mime}` to `/bot/media/plan` (a machine adds the same `?request_key=` or `?ledger_id=` as above) and gets `{mode, url, headers, expiresIn}`. `mode` is `presigned` with a URL to `PUT` the bytes to, or `direct` when the file must come through `POST /bot/media` (always so on disk, for HTML, and for a machine's file with no pending fetch). After the `PUT` the bot posts `{}` to `/bot/media/{sha256}/complete`. A `GET /captain/media/{sha256}` of a file kept in the store is a 307 to a signed URL; `HEAD` is answered from the record and never redirects.
-- The public door (`apps/server/door`) does not pass `/bot/media/plan` or `/bot/media/{sha256}/complete` yet, so `s3` works only for a bot that reaches qd-web directly.
+- The public door (`apps/server/door`) passes `/bot/media/plan` and `/bot/media/{sha256}/complete` to qd-web, so a bot behind the door can use `s3`.
 - `media_rules.py` and `picture_clean.py` are the same bytes in `apps/server/qd-local`; a test compares them.
 
 ## Files

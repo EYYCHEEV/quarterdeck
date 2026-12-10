@@ -18,7 +18,13 @@ STATE_DELIVERED = "delivered"
 STATE_READ = "read"
 RECEIPT_STATES = frozenset({STATE_DELIVERED, STATE_READ})
 CHAT_REQUIRED = frozenset({"format", "id", "kind", "sender", "sent_at_unix", "text"})
-CHAT_OPTIONAL = frozenset({"attachments", "quote"})
+CHAT_OPTIONAL = frozenset({"attachments", "forwardedFrom", "quote"})
+ORIGIN_KEYS = frozenset({"at", "from", "messageId", "seatId", "textSha256"})
+ORIGIN_SENDERS = frozenset({"bot", "captain"})
+ORIGIN_SEAT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+ORIGIN_DIGEST = re.compile(r"[0-9a-f]{64}")
+MAX_ORIGIN_ID_CHARS = 200
+MAX_ORIGIN_AT_CHARS = 40
 RECEIPT_KEYS = frozenset({"at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"})
 REPLY_KEYS = frozenset({"answers", "at_unix", "body", "client_id", "format", "gen", "id", "kind", "seat_id"})
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
@@ -38,6 +44,7 @@ class Envelope:
     answers: tuple[str, ...] = ()
     gen: int = 0
     seat_id: str = ""
+    forwarded_from: dict[str, object] | None = None
 
 
 def is_token(value: object) -> TypeGuard[str]:
@@ -58,6 +65,23 @@ def encodable(value: object) -> bool:
     return True
 
 
+def is_origin(value: object) -> TypeGuard[dict[str, object]]:
+    if not isinstance(value, dict) or set(value) != ORIGIN_KEYS:
+        return False
+    seat_id, message_id, at, digest = value["seatId"], value["messageId"], value["at"], value["textSha256"]
+    return (
+        isinstance(seat_id, str)
+        and ORIGIN_SEAT.fullmatch(seat_id) is not None
+        and isinstance(message_id, str)
+        and 1 <= len(message_id) <= MAX_ORIGIN_ID_CHARS
+        and value["from"] in ORIGIN_SENDERS
+        and isinstance(at, str)
+        and 1 <= len(at) <= MAX_ORIGIN_AT_CHARS
+        and isinstance(digest, str)
+        and ORIGIN_DIGEST.fullmatch(digest) is not None
+    )
+
+
 def validate_chat(value: object) -> list[str]:
     if not isinstance(value, dict):
         return ["captain chat envelope is not an object"]
@@ -76,6 +100,8 @@ def validate_chat(value: object) -> list[str]:
         problems.append("sent_at_unix must be an integer")
     if not isinstance(value.get("quote", {}), dict) or not isinstance(value.get("attachments", []), list):
         problems.append("quote must be an object and attachments a list")
+    if "forwardedFrom" in value and not is_origin(value["forwardedFrom"]):
+        problems.append("forwardedFrom is not the origin of a forwarded message")
     return problems
 
 
@@ -137,7 +163,16 @@ def envelope_from(raw: dict[str, object]) -> Envelope | None:
             identity, KIND_NOTICE, raw, urgent=raw["urgent"] is True, sender=sender, text=text_of(raw, "summary")
         )
     if kind == KIND_CHAT and not validate_chat(raw):
-        return Envelope(identity, KIND_CHAT, raw, urgent=True, sender=text_of(raw, "sender"), text=text_of(raw, "text"))
+        origin = raw.get("forwardedFrom")
+        return Envelope(
+            identity,
+            KIND_CHAT,
+            raw,
+            urgent=True,
+            sender=text_of(raw, "sender"),
+            text=text_of(raw, "text"),
+            forwarded_from=origin if is_origin(origin) else None,
+        )
     if kind == KIND_RECEIPT and not validate_receipt(raw):
         return Envelope(
             identity,

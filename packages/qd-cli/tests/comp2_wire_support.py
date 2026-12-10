@@ -51,6 +51,15 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+ORIGIN: Json = {
+    "at": "2026-12-10T03:29:00+00:00",
+    "from": "bot",
+    "messageId": f"qd.{'0' * 32}.bot-b@{DOMAIN}",
+    "seatId": "bot-b",
+    "textSha256": sha256_hex(b"Check the door file."),
+}
+
+
 def cleaned(data: bytes) -> bytes:
     return data.replace(METADATA, b"")
 
@@ -269,7 +278,7 @@ class FakeDesk:
             "text": text,
         }
         if forwarded:
-            message["forwardedFrom"] = {"seat_id": "bot-b", "sender": "bot"}
+            message["forwardedFrom"] = dict(ORIGIN)
         self.messages.append(message)
 
     def of(self, op: str) -> list[Json]:

@@ -10,7 +10,7 @@ import unittest
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
 import support
-from qd_cli.envelope import parse_envelope, reply_digest, reply_envelope
+from qd_cli.envelope import chat_envelope, parse_envelope, reply_digest, reply_envelope
 from qd_cli.hooks import ARM_REASON, ARM_REMINDER, HOOKS, MAX_OFFERS, run_hook
 from qd_cli.journal import MAX_FENCES
 from qd_cli.procinfo import Owner
@@ -298,6 +298,21 @@ class PreInvocationTest(HookCase):
         world.post()
         self.assertNotIn((1, "t1-1-i7"), {(offer.gen, offer.inv_id) for offer in world.journal.load().offers})
         self.assertIn("read 1 m-1", world.lines())
+
+    def test_a_forwarded_chat_is_offered_with_where_it_came_from(self) -> None:
+        world = self.world
+        world.session_start()
+        origin = {
+            "at": "2026-12-10T03:29:00+00:00",
+            "from": "bot",
+            "messageId": "m-0",
+            "seatId": "bot-b",
+            "textSha256": "0" * 64,
+        }
+        world.seat.publish_spool({**chat_envelope("m-1", "captain", "hello", support.EPOCH), "forwardedFrom": origin})
+        world.chat("m-2")
+        rows = offered_rows(world.pre())
+        self.assertEqual([(row["id"], row.get("forwardedFrom")) for row in rows], [("m-1", origin), ("m-2", None)])
 
     def test_a_flood_is_offered_in_bounded_batches_until_drained(self) -> None:
         world = self.world

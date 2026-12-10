@@ -105,6 +105,7 @@ REASON = re.compile(r"[a-z][a-z0-9_]{0,39}")
 REFUSED_OUTCOMES = frozenset({"claimed_twice", "mismatch"})
 HOLD_MATCH_KEYS = ("raw_card_id", "rev", "offer_hash")
 TICK_SECONDS = 1.0
+HEARTBEAT_SECONDS = 25.0
 BACKOFF_MIN_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 60.0
 STREAM_TIMEOUT_SECONDS = 60.0
@@ -172,6 +173,7 @@ class Fleet:
     document: dict[str, Any] | None = None
     position: tuple[int, int] | None = None
     pushed: tuple[int, int, str] | None = None
+    pushed_at: float = 0.0
     fences: list[Command] = field(default_factory=list)
     refused: str = ""
     error: str = ""
@@ -194,6 +196,7 @@ class UplinkConfig:
     fleets: tuple[str, ...] = ()
     state_dir: pathlib.Path | None = None
     tick_seconds: float = TICK_SECONDS
+    heartbeat_seconds: float = HEARTBEAT_SECONDS
 
 
 class CommandStream(Protocol):
@@ -567,6 +570,7 @@ class Uplink:
         sockets: SocketCall = sockline.call,
         clock: Callable[[], float] = time.time,
         nonce: Callable[[], str] = new_nonce,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.server = server
@@ -574,6 +578,7 @@ class Uplink:
         self.sockets = sockets
         self.clock = clock
         self.nonce = nonce
+        self.monotonic = monotonic
         self.session_nonce = ""
         self.fleets: dict[str, Fleet] = {}
         self.outcomes: dict[str, int] = {}
@@ -666,12 +671,15 @@ class Uplink:
                 fleet.fences.remove(command)
         return True
 
+    def heartbeat_due(self, fleet: Fleet) -> bool:
+        return self.monotonic() - fleet.pushed_at >= self.config.heartbeat_seconds
+
     def push_snapshot(self, fleet: Fleet) -> None:
         document = fleet.document
         if document is None or self.clock() < fleet.retry_at:
             return
         current = (int(document["epoch"]), int(document["seq"]), str(document["digest"]))
-        if fleet.pushed == current:
+        if fleet.pushed == current and not self.heartbeat_due(fleet):
             return
         try:
             ack = self.server.post_snapshot(self.session_nonce, document)
@@ -679,7 +687,7 @@ class Uplink:
             fleet.refused = f"the snapshot was refused: {refused}"
             fleet.defer(self.clock())
             return
-        fleet.pushed, fleet.refused = current, ""
+        fleet.pushed, fleet.pushed_at, fleet.refused = current, self.monotonic(), ""
         fleet.recover()
         self.adopt_fences(fleet, ack)
 

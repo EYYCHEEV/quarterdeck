@@ -52,6 +52,8 @@ const SEAT_OWED_MESSAGE_TYPE = "quarterdeck.seat-owed";
 const SEAT_RUNTIME = "stronk-omp";
 const SEAT_SPOOL = "spool";
 const SEAT_OUTBOX = "outbox";
+const SEAT_QUEUE = "queue";
+const SEAT_PUBLISH_SUFFIX = ".json";
 const SEAT_GEN_FILE = "gen";
 const SEAT_OWNER_FILE = "owner";
 const SEAT_ARM_FAILED_FILE = "arm_failed";
@@ -83,7 +85,12 @@ const SEAT_MUTEX_ATTEMPTS = 1_000;
 const SEAT_MUTEX_PAUSE_MS = 5;
 const SEAT_LOCK_EXCLUSIVE_NOW = 2 | 4;
 const SEAT_CHAT_REQUIRED = ["format", "id", "kind", "sender", "sent_at_unix", "text"];
-const SEAT_CHAT_OPTIONAL = ["attachments", "quote"];
+const SEAT_CHAT_OPTIONAL = ["attachments", "forwardedFrom", "quote"];
+const SEAT_ORIGIN_KEYS = ["at", "from", "messageId", "seatId", "textSha256"];
+const SEAT_ORIGIN_SEAT = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+const SEAT_ORIGIN_DIGEST = /^[0-9a-f]{64}$/;
+const SEAT_MAX_ORIGIN_ID_CHARS = 200;
+const SEAT_MAX_ORIGIN_AT_CHARS = 40;
 const SEAT_REPLY_KEYS = ["answers", "at_unix", "body", "client_id", "format", "gen", "id", "kind", "seat_id"];
 const SEAT_RECEIPT_KEYS = ["at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"];
 
@@ -97,6 +104,7 @@ export interface QuarterdeckConfig {
   seatDirectory?: string;
   seatId?: string;
   homeStoreDirectory?: string;
+  seatQdCommand?: readonly string[];
   waitTimeoutSeconds: 300;
 }
 
@@ -214,6 +222,7 @@ type SeatSettings = {
   owedIntervalMs: number;
   sendOutbox: SeatOutboxSender | undefined;
   homeStoreDirectory: string | undefined;
+  qdCommand: readonly string[] | undefined;
   beforeJournalAppend: SeatBridgeOptions["beforeJournalAppend"];
   beforeHomeFetch: SeatBridgeOptions["beforeHomeFetch"];
 };
@@ -294,6 +303,7 @@ export function createQuarterdeckExtension(options: QuarterdeckExtensionOptions 
 
     if (config.seatDirectory !== undefined) {
       installSeatBridge(pi, contain, seatSettings(config.seatDirectory, config.seatId, config.homeStoreDirectory, options.seat ?? {}, {
+        qdCommand: config.seatQdCommand,
         pythonExecutable,
         holderPath: lockHolderPath,
         retry,
@@ -1436,6 +1446,10 @@ class SeatBridge {
   private drained: Promise<void> = Promise.resolve();
   private drainRetryAt = Number.NEGATIVE_INFINITY;
   private drainBackoffMs: number;
+  private queueFlushing = false;
+  private queueFlushed: Promise<void> = Promise.resolve();
+  private queueRetryAt = Number.NEGATIVE_INFINITY;
+  private queueBackoffMs: number;
 
   private constructor(
     private readonly state: SeatSettings & { context: ExtensionContext; pi: ExtensionApi; journal: SeatJournal; owner: SeatOwner },
@@ -1445,6 +1459,7 @@ class SeatBridge {
     this.wakeBackoffMs = state.retry.initialMs;
     this.fetchBackoffMs = state.retry.initialMs;
     this.drainBackoffMs = state.retry.initialMs;
+    this.queueBackoffMs = state.retry.initialMs;
   }
 
   static async start(input: SeatSettings & { context: ExtensionContext; pi: ExtensionApi }) {
@@ -1499,6 +1514,7 @@ class SeatBridge {
     this.halt();
     await this.tail;
     await this.drained;
+    await this.queueFlushed;
     await this.release();
   }
 
@@ -1547,7 +1563,7 @@ class SeatBridge {
       this.timer = undefined;
       const ticked = this.enqueue(() => this.tick()).catch(() => undefined);
       void ticked.then(() => this.schedule(this.nextDelay())).catch(() => undefined);
-      return ticked.then(() => Promise.all([this.drained, this.fetched]));
+      return ticked.then(() => Promise.all([this.drained, this.fetched, this.queueFlushed]));
     }, delay);
   }
 
@@ -1567,6 +1583,7 @@ class SeatBridge {
     await this.remindOwed();
     this.drain();
     this.fetch();
+    this.flushQueue();
   }
 
   private async ownsSeat() {
@@ -1883,6 +1900,41 @@ class SeatBridge {
     const send = this.state.sendOutbox;
     if (!send || this.draining || this.outboxNames.length === 0 || Date.now() < this.drainRetryAt) return;
     this.drained = this.flush(send, this.outboxNames).catch(() => undefined);
+  }
+
+  private flushQueue() {
+    const command = this.state.qdCommand;
+    if (command === undefined || this.queueFlushing || Date.now() < this.queueRetryAt) return;
+    this.queueFlushing = true;
+    this.queueFlushed = this.queueSettled(command)
+      .catch(() => false)
+      .then((settled) => {
+        this.queueFlushing = false;
+        if (settled) {
+          this.queueBackoffMs = this.state.retry.initialMs;
+          return;
+        }
+        this.queueRetryAt = Date.now() + this.queueBackoffMs;
+        this.queueBackoffMs = nextBackoff(this.queueBackoffMs, this.state.retry);
+      });
+  }
+
+  private async queueSettled(command: readonly string[]) {
+    const { directory, seatId } = this.state;
+    let names: string[];
+    try {
+      names = await readdir(join(directory, SEAT_QUEUE));
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return true;
+      throw error;
+    }
+    if (!names.some((name) => !name.startsWith(".") && name.endsWith(SEAT_PUBLISH_SUFFIX))) return true;
+    const flush = Bun.spawn([...command, "seat", "flush", "--seat-dir", directory, "--seat", seatId], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    return (await flush.exited) === 0;
   }
 
   private async flush(send: SeatOutboxSender, names: readonly string[]) {
@@ -2308,11 +2360,15 @@ export function configFromEnvironment(): QuarterdeckConfig {
   };
 }
 
-function seatFromEnvironment(homeFolder: string): Pick<QuarterdeckConfig, "seatDirectory" | "seatId" | "homeStoreDirectory"> {
+function seatFromEnvironment(homeFolder: string): Pick<QuarterdeckConfig, "seatDirectory" | "seatId" | "homeStoreDirectory" | "seatQdCommand"> {
   const seatId = process.env.QD_SEAT || undefined;
   if (seatId !== undefined && !SEAT_TOKEN.test(seatId)) throw new Error("QD_SEAT is invalid");
   const homeStoreDirectory = process.env.QD_HOME_DIR || undefined;
-  const homeStore = homeStoreDirectory === undefined ? {} : { homeStoreDirectory };
+  const richHomeStore = homeStoreDirectory === undefined && Boolean(process.env.QD_HOME_SOCK || process.env.QD_HOME_URL);
+  const homeStore = {
+    ...(homeStoreDirectory === undefined ? {} : { homeStoreDirectory }),
+    ...(richHomeStore ? { seatQdCommand: [process.env.QUARTERDECK_SEAT_QD || "qd"] } : {}),
+  };
   const direct = process.env.QD_SEAT_DIR || undefined;
   if (direct !== undefined) return seatId === undefined ? { ...homeStore, seatDirectory: direct } : { ...homeStore, seatDirectory: direct, seatId };
   if (seatId === undefined) return {};
@@ -2324,7 +2380,7 @@ function seatSettings(
   seatId: string | undefined,
   homeStoreDirectory: string | undefined,
   options: SeatBridgeOptions,
-  shared: Pick<SeatSettings, "pythonExecutable" | "holderPath" | "retry">,
+  shared: Pick<SeatSettings, "pythonExecutable" | "holderPath" | "retry" | "qdCommand">,
 ): SeatSettings {
   const resolved = resolve(directory);
   const id = seatId ?? basename(resolved);
@@ -2524,7 +2580,22 @@ function validSeatChat(envelope: SeatRecord): envelope is SeatChat {
     && typeof text === "string" && text.isWellFormed()
     && Number.isSafeInteger(envelope.sent_at_unix)
     && (!Object.hasOwn(envelope, "quote") || isSeatRecord(envelope.quote))
-    && (!Object.hasOwn(envelope, "attachments") || Array.isArray(envelope.attachments));
+    && (!Object.hasOwn(envelope, "attachments") || Array.isArray(envelope.attachments))
+    && (!Object.hasOwn(envelope, "forwardedFrom") || seatOrigin(envelope.forwardedFrom) !== undefined);
+}
+
+function seatOrigin(value: unknown) {
+  if (!isSeatRecord(value) || Object.keys(value).length !== SEAT_ORIGIN_KEYS.length) return undefined;
+  for (const key of SEAT_ORIGIN_KEYS) {
+    if (!Object.hasOwn(value, key)) return undefined;
+  }
+  const { at, from, messageId, seatId, textSha256 } = value;
+  if (typeof seatId !== "string" || !SEAT_ORIGIN_SEAT.test(seatId)) return undefined;
+  if (typeof messageId !== "string" || messageId.length < 1 || messageId.length > SEAT_MAX_ORIGIN_ID_CHARS || !messageId.isWellFormed()) return undefined;
+  if (from !== "bot" && from !== "captain") return undefined;
+  if (typeof at !== "string" || at.length < 1 || at.length > SEAT_MAX_ORIGIN_AT_CHARS || !at.isWellFormed()) return undefined;
+  if (typeof textSha256 !== "string" || !SEAT_ORIGIN_DIGEST.test(textSha256)) return undefined;
+  return { at, from, messageId, seatId, textSha256 };
 }
 
 function seatReply(envelope: SeatRecord, seatId: string): SeatReply | undefined {
@@ -2634,7 +2705,9 @@ function seatRow(envelope: SeatRecord | undefined, item: SeatItem, redelivery: n
   const text = notice ? envelope.summary : envelope.text;
   if (typeof sender !== "string" || typeof text !== "string") return undefined;
   const shown = clipSeatText(text);
+  const origin = notice ? undefined : seatOrigin(envelope.forwardedFrom);
   return JSON.stringify({
+    ...(origin === undefined ? {} : { forwardedFrom: origin }),
     id: item.id,
     kind: item.kind,
     ...(redelivery > 0 ? { redelivery } : {}),
