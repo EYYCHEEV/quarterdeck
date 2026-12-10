@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-exec python3 -B tools/ci/check_static.py --no-comments --lint --format --types --dead-code --secrets --contracts
+staged=$(mktemp -d "${TMPDIR:-/tmp}/qd-staged.XXXXXX")
+trap 'rm -rf "$staged"' EXIT
+git checkout-index --all --prefix="$staged/"
+git ls-files --stage -z | (
+  unset $(git rev-parse --local-env-vars)
+  git init -q "$staged"
+  git -C "$staged" update-index -z --index-info
+)
+python3 -B "$staged/tools/ci/check_static.py" --no-comments --lint --format --types --dead-code --secrets --contracts

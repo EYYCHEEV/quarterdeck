@@ -5,7 +5,7 @@ import unittest
 import support
 from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, KIND_REPLY
 from qd_cli.hooks import transcript_invocations
-from qd_cli.journal import DONE, INV_FAILED, OFFER, READ, parse_line
+from qd_cli.journal import DONE, INV_FAILED, INV_OK, OFFER, READ, parse_line
 from qd_cli.reply import owed, reply
 from qd_cli.seat_dir import FaultHook
 from qd_cli.waiter import Arm, Step, Waiter, WaiterConfig
@@ -201,6 +201,7 @@ class Sim:
 
     def check_journal_order(self, present: set[tuple[int, str]]) -> None:
         offers: dict[tuple[int, str], str] = {}
+        completed: set[tuple[int, str]] = set()
         failed: set[tuple[int, str]] = set()
         done: set[str] = set()
         for line in self.world.lines():
@@ -211,12 +212,15 @@ class Sim:
             if verb == OFFER:
                 self.case.assertNotIn(args[2], done, f"a done notice was offered again: {line}")
                 offers[(gen, args[2])] = args[1]
+            elif verb == INV_OK:
+                completed.add((gen, args[0]))
             elif verb == INV_FAILED:
                 failed.add((gen, args[0]))
             elif verb in {READ, DONE} and args[0] not in self.manual:
                 inv_id = offers.get((gen, args[0]))
                 self.case.assertIsNotNone(inv_id, f"{line} without an offer in that gen")
                 self.case.assertIn((gen, inv_id), present, f"{line} without the handoff in the transcript")
+                self.case.assertIn((gen, inv_id), completed, f"{line} before its invocation completed normally")
                 self.case.assertNotIn((gen, inv_id), failed, f"{line} after its invocation failed")
                 if verb == DONE:
                     done.add(args[0])

@@ -199,7 +199,9 @@ class JournalTest(support.SeatCase):
         journal = self.world.journal
         journal.append("turn_open", 2, "t2-1")
         journal.append_many("offer", 2, [("t2-1", "t2-1-i0", "m-1"), ("t2-1", "t2-1-i0", "n-1")])
+        journal.append("inv_ok", 2, "t2-1-i0")
         journal.append("inv_failed", 2, "t2-1-i1", "USER_CANCELED")
+        journal.append("fence", 2, "n-1")
         journal.append("read", 2, "m-1")
         journal.append("done", 2, "n-1")
         journal.append("answer", 2, "m-1", "c-1")
@@ -210,7 +212,9 @@ class JournalTest(support.SeatCase):
                 "turn_open 2 t2-1",
                 "offer 2 t2-1 t2-1-i0 m-1",
                 "offer 2 t2-1 t2-1-i0 n-1",
+                "inv_ok 2 t2-1-i0",
                 "inv_failed 2 t2-1-i1 USER_CANCELED",
+                "fence 2 n-1",
                 "read 2 m-1",
                 "done 2 n-1",
                 "answer 2 m-1 c-1",
@@ -221,7 +225,9 @@ class JournalTest(support.SeatCase):
         self.assertEqual(state.open_turns, {})
         self.assertEqual(state.turn_counts, {2: 1})
         self.assertEqual(state.offered_in(2), {"m-1", "n-1"})
+        self.assertEqual(state.completed, {(2, "t2-1-i0")})
         self.assertEqual(state.failed, {(2, "t2-1-i1")})
+        self.assertEqual(state.fenced, {"n-1": {2}})
         self.assertEqual(state.read, {(2, "m-1")})
         self.assertEqual(state.done, {"n-1"})
         self.assertEqual(state.answered, {"m-1": {"c-1"}})
@@ -259,18 +265,36 @@ class JournalTest(support.SeatCase):
             self.world.journal.append("read", 1, "m-1", "extra")
         self.assertEqual(self.world.lines(), [])
 
-    def test_fence_and_redelivery_counts(self) -> None:
+    def test_a_message_is_capped_by_its_own_fences_until_a_bump_that_is_not_a_fence(self) -> None:
         journal = Journal(self.world.seat.journal_path)
-        for gen in (1, 2, 3):
+        for gen in range(1, 1 + MAX_FENCES):
             journal.append("offer", gen, f"t{gen}-1", f"t{gen}-1-i0", "m-1")
-        journal.append("offer", 4, "t4-1", "t4-1-i0", "m-1")
-        journal.append("offer", 4, "t4-1", "t4-1-i0", "m-2")
+            self.assertEqual(journal.load().capped_ids(gen), set())
+            journal.append("fence", gen, "m-1")
+        last = 1 + MAX_FENCES
+        self.assertEqual(journal.load().capped_ids(last), set())
+        journal.append("offer", last, f"t{last}-1", f"t{last}-1-i0", "m-1")
+        journal.append("offer", last, f"t{last}-1", f"t{last}-1-i0", "m-2")
         state = journal.load()
-        self.assertEqual(state.redelivery("m-1", 4), 3)
-        self.assertEqual(state.fences("m-1", 4), MAX_FENCES)
-        self.assertEqual(state.wake_unconfirmed(4), {"m-1"})
-        journal.append("read", 4, "m-1")
-        self.assertEqual(journal.load().wake_unconfirmed(4), set())
+        self.assertEqual(state.redelivery("m-1", last), MAX_FENCES)
+        self.assertEqual(state.fenced, {"m-1": set(range(1, last))})
+        self.assertEqual((state.capped_ids(last), state.wake_unconfirmed(last)), ({"m-1"}, {"m-1"}))
+        journal.append("fence", last, "m-2")
+        state = journal.load()
+        self.assertEqual((state.capped_ids(last + 1), state.wake_unconfirmed(last + 1)), ({"m-1"}, {"m-1"}))
+        self.assertEqual((state.capped_ids(last + 2), state.wake_unconfirmed(last + 2)), (set(), set()))
+        journal.append("read", last, "m-1")
+        state = journal.load()
+        self.assertEqual((state.capped_ids(last + 1), state.wake_unconfirmed(last + 1)), ({"m-1"}, set()))
+
+    def test_a_failed_offer_is_retried_only_while_its_message_can_still_be_fenced(self) -> None:
+        journal = Journal(self.world.seat.journal_path)
+        for gen in range(1, 2 + MAX_FENCES):
+            journal.append("offer", gen, f"t{gen}-1", f"t{gen}-1-i0", "m-1")
+            journal.append("inv_failed", gen, f"t{gen}-1-i0", "ERROR")
+            self.assertEqual(journal.load().retry_ids(gen), {"m-1"} if gen <= MAX_FENCES else set())
+            journal.append("fence", gen, "m-1")
+            self.assertEqual(journal.load().retry_ids(gen), {"m-1"})
 
 
 class ProcessIdentityTest(unittest.TestCase):

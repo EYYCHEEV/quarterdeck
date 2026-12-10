@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from qd_cli.contracts import ID_PATTERN, canonical_json
 from qd_cli.delivery import confirm_read, finish_offer, gc_spool, pending_items, record, recover_answers
 from qd_cli.envelope import KIND_NOTICE, Envelope
-from qd_cli.journal import INV_FAILED, MAX_FENCES, OFFER, TURN_CLOSE, TURN_OPEN, Journal, JournalState, Offer
+from qd_cli.journal import FENCE, INV_FAILED, INV_OK, OFFER, TURN_CLOSE, TURN_OPEN, Journal, JournalState, Offer
 from qd_cli.procinfo import ProcessTable, normalize_start, resolve_owner
 from qd_cli.seat_dir import DirView, SeatDir
 
@@ -19,6 +19,8 @@ MAX_OFFERS = 32
 MAX_TEXT_CHARS = 65536
 MAX_INJECT_CHARS = 262144
 TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024
+FINISHED_STEPS = frozenset({"DONE", "COMPLETED"})
+HOOK_MUTEX_WAIT_S = 0.06
 UNSAFE_REASON = re.compile(r"[^A-Za-z0-9._:@+=-]")
 MARKER_ROW = re.compile(r"\[qd offer gen=(\d+) inv=([A-Za-z0-9._:@+=-]+) count=\d+\]")
 
@@ -71,7 +73,9 @@ def transcript_invocations(path: str) -> set[tuple[int, str]]:
             step = json.loads(line)
         except ValueError:
             continue
-        content = step.get("content") if isinstance(step, dict) and step.get("type") == "SYSTEM_MESSAGE" else None
+        if not isinstance(step, dict) or step.get("type") != "SYSTEM_MESSAGE":
+            continue
+        content = step.get("content") if step.get("status") in FINISHED_STEPS else None
         if isinstance(content, str):
             for row in content.split("\n"):
                 matched = MARKER_ROW.fullmatch(row)
@@ -83,6 +87,19 @@ def transcript_invocations(path: str) -> set[tuple[int, str]]:
 def armed(seat: SeatDir, gen: int) -> bool:
     probe = seat.probe_lock()
     return probe.held and probe.meta is not None and probe.meta.gen == gen
+
+
+def complete_invocations(context: HookContext, state: JournalState, gen: int, offers: list[Offer]) -> None:
+    open_invocations = dict.fromkeys(
+        offer.inv_id
+        for offer in offers
+        if state.unsettled(offer)
+        and (gen, offer.inv_id) not in state.completed
+        and (gen, offer.inv_id) not in state.failed
+    )
+    context.journal.append_many(INV_OK, gen, [(inv_id,) for inv_id in open_invocations])
+    for inv_id in open_invocations:
+        state.apply(INV_OK, gen, [inv_id])
 
 
 def settle_offers(
@@ -100,8 +117,7 @@ def settle_offers(
     present = transcript_invocations(transcript)
     unconfirmed = []
     for offer in due:
-        invocation = (offer.gen, offer.inv_id)
-        if invocation not in present or invocation in state.failed:
+        if (offer.gen, offer.inv_id) not in present or not state.handed_off(offer):
             if not state.finished(offer):
                 unconfirmed.append(offer)
         elif offer.msg_id in spooled:
@@ -132,9 +148,14 @@ def sync_owner(context: HookContext) -> int:
 def reconcile_offers(context: HookContext, state: JournalState, gen: int, view: DirView, transcript: str) -> int:
     current = [offer for offer in state.offers if offer.gen == gen]
     unconfirmed = settle_offers(context, state, current, spooled_by_id(view), transcript)
-    if any(state.fences(offer.msg_id, gen) < MAX_FENCES for offer in unconfirmed):
-        return context.seat.bump_gen()
-    return gen
+    fenceable = [offer for offer in unconfirmed if state.fenceable(offer)]
+    if not fenceable:
+        return gen
+    charged = dict.fromkeys(offer.msg_id for offer in fenceable if gen not in state.fenced.get(offer.msg_id, ()))
+    context.journal.append_many(FENCE, gen, [(msg_id,) for msg_id in charged])
+    for msg_id in charged:
+        state.apply(FENCE, gen, [msg_id])
+    return context.seat.bump_gen()
 
 
 def open_turn(context: HookContext, state: JournalState, gen: int) -> tuple[str, bool]:
@@ -184,7 +205,7 @@ def offer_pending(context: HookContext, state: JournalState, gen: int, inv_id: s
 
 def session_start(context: HookContext, _payload: Payload) -> HookReply:
     seat = context.seat
-    with seat.mutex():
+    with seat.mutex(HOOK_MUTEX_WAIT_S):
         seat.bump_gen()
         owner = resolve_owner(context.table, context.env, context.runtime)
         if owner is not None:
@@ -195,7 +216,7 @@ def session_start(context: HookContext, _payload: Payload) -> HookReply:
 
 def pre_invocation(context: HookContext, payload: Payload) -> HookReply:
     seat = context.seat
-    with seat.mutex():
+    with seat.mutex(HOOK_MUTEX_WAIT_S):
         state = context.journal.load()
         recover_answers(seat, context.journal, state)
         gen = sync_owner(context)
@@ -212,7 +233,7 @@ def pre_invocation(context: HookContext, payload: Payload) -> HookReply:
 
 def post_invocation(context: HookContext, payload: Payload) -> HookReply:
     seat = context.seat
-    with seat.mutex():
+    with seat.mutex(HOOK_MUTEX_WAIT_S):
         state = context.journal.load()
         gen = seat.read_gen()
         turn_id = state.open_turns.get(gen)
@@ -220,6 +241,7 @@ def post_invocation(context: HookContext, payload: Payload) -> HookReply:
             return {}
         inv_id = f"{turn_id}-i{invocation_of(payload)}"
         offers = [offer for offer in state.offers if offer.gen == gen and offer.inv_id == inv_id]
+        complete_invocations(context, state, gen, offers)
         settle_offers(context, state, offers, spooled_by_id(seat.list_spool()), text_of(payload, "transcriptPath"))
         gc_spool(seat, state)
     return {}
@@ -230,33 +252,30 @@ def reason_token(reason: str) -> str:
     return token if ID_PATTERN.fullmatch(token) else "UNKNOWN"
 
 
-def continuing(payload: Payload) -> bool:
-    execution = payload.get("executionNum")
-    return payload.get("continuationActive") is True or (type(execution) is int and execution > 0)
-
-
 def stop(context: HookContext, payload: Payload) -> HookReply:
     seat = context.seat
     reason = text_of(payload, "terminationReason")
-    with seat.mutex():
+    with seat.mutex(HOOK_MUTEX_WAIT_S):
         state = context.journal.load()
         gen = seat.read_gen()
         turn_id = state.open_turns.get(gen)
         offers = [offer for offer in state.offers if offer.gen == gen and offer.turn_id == turn_id]
         if reason != NORMAL_STOP:
+            unfinished = dict.fromkeys(
+                offer.inv_id for offer in offers if state.unsettled(offer) and (gen, offer.inv_id) not in state.failed
+            )
+            context.journal.append_many(INV_FAILED, gen, [(inv_id, reason_token(reason)) for inv_id in unfinished])
             if turn_id is not None:
-                unsettled = [offer for offer in offers if not state.finished(offer) or state.read_due(offer)]
-                failed = dict.fromkeys(offer.inv_id for offer in unsettled) or {turn_id: None}
-                context.journal.append_many(INV_FAILED, gen, [(inv_id, reason_token(reason)) for inv_id in failed])
                 record(context.journal, state, TURN_CLOSE, gen, turn_id)
             return {}
+        complete_invocations(context, state, gen, offers)
         settle_offers(context, state, offers, spooled_by_id(seat.list_spool()), text_of(payload, "transcriptPath"))
         if turn_id is not None:
             record(context.journal, state, TURN_CLOSE, gen, turn_id)
         gc_spool(seat, state)
-        if armed(seat, gen):
+        if armed(seat, gen) or payload.get("fullyIdle") is False:
             return {}
-        if continuing(payload):
+        if payload.get("continuationActive") is True:
             seat.write_arm_failed(context.now_unix, gen)
             return {}
     return {"decision": "continue", "reason": ARM_REASON}

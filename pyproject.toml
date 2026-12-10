@@ -44,4 +44,4 @@ mypy_path = "packages/qd-cli"
 explicit_package_bases = true
 
 [tool.vulture]
-min_confidence = 80
+min_confidence = 60

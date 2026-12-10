@@ -6,7 +6,7 @@
 
 - `--no-comments`, `--lint`, `--format`, `--types`, `--dead-code`, `--secrets`, `--contracts`, `--omp`, `--tlc`, and `--all`.
 - `qd contracts verify [--dir DIR]`: checksums and golden vectors of the eight files in `apps/server/api/contracts-v1`.
-- `.githooks/pre-commit`, turned on by `tools/ci/install-hooks.sh`.
+- `.githooks/pre-commit`, turned on by `tools/ci/install-hooks.sh`. It checks an export of the staged index, not the working tree.
 
 ## How to get to it (user POV)
 
@@ -24,7 +24,8 @@ Proof of a clean tree: `check_static: 7 passed, 0 failed` and `contracts: 0 prob
 
 ## Gotchas
 
-- `--no-comments` reads only files git tracks. A new file is not checked until `git add`.
+- `--no-comments` reads only files git tracks. A new file is not checked until `git add`. In TypeScript and JavaScript it also finds a comment after code on the same line.
 - `uvx` downloads `ruff`, `mypy` and `vulture` on first use and needs the network once.
-- `--secrets` scans the whole folder, tracked or not. A stray credential file in the checkout fails it; move the file out, do not add an allow marker.
+- `--dead-code` runs vulture at confidence 60, so an unused function, class, constant or attribute fails, not only an unused import.
+- `--secrets` scans the whole folder, tracked or not. A stray credential file in the checkout fails it; move the file out. A `gitleaks:allow` marker hides nothing, and a `.gitleaksignore` file fails the check.
 - The two shared samples `seat-notice-1.json` and `seat-dir-1.json` must stay byte for byte equal to the copies in the `sfleet` repository. Changing one is a contract bump in both repositories.

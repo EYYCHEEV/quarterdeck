@@ -188,12 +188,16 @@ def notice_envelope(
     }
 
 
+def receipt_id(state: str, msg_id: str) -> str:
+    return f"receipt-{state}-{msg_id}"
+
+
 def receipt_envelope(state: str, msg_id: str, seat_id: str, gen: int, at_unix: int) -> dict[str, object]:
     return {
         "at_unix": at_unix,
         "format": RECEIPT_FORMAT,
         "gen": gen,
-        "id": f"receipt-{state}-{msg_id}",
+        "id": receipt_id(state, msg_id),
         "kind": KIND_RECEIPT,
         "msg_id": msg_id,
         "seat_id": seat_id,

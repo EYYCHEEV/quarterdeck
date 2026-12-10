@@ -1,19 +1,25 @@
+import fcntl
 import json
+import os
 import pathlib
 import sys
+import time
 import unittest
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
 import support
 from qd_cli.envelope import reply_envelope
-from qd_cli.hooks import ARM_REASON, ARM_REMINDER, MAX_OFFERS
+from qd_cli.hooks import ARM_REASON, ARM_REMINDER, HOOKS, MAX_OFFERS, run_hook
 from qd_cli.journal import MAX_FENCES
 from qd_cli.procinfo import Owner
-from qd_cli.reply import mark_read, owed, reply
-from qd_cli.seat_dir import Grace, SeatError
+from qd_cli.reply import flush_reads, mark_read, owed, reply
+from qd_cli.seat_dir import Grace, SeatBusyError, SeatError
 from qd_cli.status import seat_status
 from qd_cli.waiter import Arm, Step
+
+HOOK_BUDGET_S = 0.2
+UNFINISHED_STEPS = ("RUNNING", "PENDING", "GENERATING", "ERROR", "CANCELED", None)
 
 ABNORMAL = (
     "USER_CANCELED",
@@ -69,7 +75,9 @@ class SessionStartTest(HookCase):
         first = world.pre()
         self.assertEqual([row["id"] for row in offered_rows(first)], ["m-1"])
         self.assertEqual(world.seat.read_gen(), 1)
+        world.post()
         self.assertEqual(offered_rows(world.pre(inv=1)), [])
+        self.assertEqual(world.seat.read_gen(), 1)
 
 
 class PreInvocationTest(HookCase):
@@ -98,12 +106,21 @@ class PreInvocationTest(HookCase):
         world.pre(inv=1)
         self.assertEqual(world.seat.read_gen(), 2)
 
-    def test_finishes_a_normally_completed_handoff_after_a_post_invocation_crash(self) -> None:
+    def test_finishes_a_recorded_normal_completion_after_a_post_invocation_crash(self) -> None:
         world = self.world
         world.session_start()
         world.chat("m-1")
         world.notice("n-1")
         world.pre()
+
+        def fault(name: str) -> None:
+            if name == "publish:created":
+                raise support.SimulatedCrash(name)
+
+        world.reopen(fault)
+        with self.assertRaises(support.SimulatedCrash):
+            world.post()
+        self.assertEqual(world.lines()[-1], "inv_ok 1 t1-1-i0")
         seen = self.trace()
         reply_json = world.pre(inv=1)
         self.assertEqual(world.seat.read_gen(), 1)
@@ -112,6 +129,22 @@ class PreInvocationTest(HookCase):
         self.assertIn("done 1 n-1", world.lines())
         self.assert_outbox_before_journal(seen, "read")
         self.assertEqual([(item["state"], item["msg_id"]) for item in world.outbox()], [("read", "m-1")])
+
+    def test_a_transcript_marker_without_a_recorded_normal_completion_is_fenced_and_never_read(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.notice("n-1")
+        world.pre()
+        redelivered = world.pre(inv=1)
+        self.assertEqual(world.seat.read_gen(), 2)
+        self.assertEqual(
+            [(row["id"], row["redelivery"]) for row in offered_rows(redelivered)], [("m-1", 1), ("n-1", 1)]
+        )
+        self.assertFalse([line for line in world.lines() if line.startswith(("read ", "done ", "inv_ok "))])
+        self.assertEqual(world.outbox(), [])
+        world.post(inv=1)
+        self.assertEqual(world.lines()[-3:], ["inv_ok 2 t2-1-i1", "read 2 m-1", "done 2 n-1"])
 
     def test_a_failed_invocation_is_fenced_and_redelivered_without_a_read(self) -> None:
         for reason in ("USER_CANCELED", "ERROR"):
@@ -154,10 +187,53 @@ class PreInvocationTest(HookCase):
         self.assertEqual(world.seat.read_gen(), 1 + MAX_FENCES)
         offers = [line for line in world.lines() if line.startswith("offer ")]
         self.assertEqual(len(offers), 1 + MAX_FENCES)
+        self.assertEqual(
+            [line for line in world.lines() if line.startswith("fence ")],
+            [f"fence {gen} m-1" for gen in range(1, 1 + MAX_FENCES)],
+        )
         self.assertEqual(world.journal.load().wake_unconfirmed(world.seat.read_gen()), {"m-1"})
         self.assertEqual(seat_status(world.seat, world.journal, world.table, 0.0)["wake_unconfirmed"], ["m-1"])
         self.assertEqual(owed(world.seat, world.journal), ["m-1"])
         self.assertEqual(world.spool_ids(), ["m-1"])
+
+    def test_a_capped_message_is_never_offered_again_because_another_message_bumps_gen(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        for _ in range(MAX_FENCES + 1):
+            world.pre(deliver=False)
+            world.stop()
+        capped_gen = world.seat.read_gen()
+        world.chat("m-2")
+        offered = []
+        for _ in range(3):
+            offered += [row["id"] for row in offered_rows(world.pre(deliver=False))]
+            world.stop()
+        self.assertEqual(world.seat.read_gen(), capped_gen + 2)
+        self.assertEqual(offered, ["m-2", "m-2", "m-2"])
+        self.assertEqual(sum(1 for line in world.lines() if line.endswith(" m-1") and "offer" in line), 1 + MAX_FENCES)
+        status = seat_status(world.seat, world.journal, world.table, 0.0)
+        self.assertEqual(status["wake_unconfirmed"], ["m-1"])
+        self.assertEqual(status["spool"], {"invalid": 0, "pending": 0, "total": 2, "urgent": 0})
+        waiter = world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertEqual(support.printed(waiter), "")
+
+    def test_a_restarted_runtime_gets_one_more_offer_of_a_capped_message(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        for _ in range(MAX_FENCES + 2):
+            world.pre(deliver=False)
+            world.stop()
+        world.restart_runtime()
+        world.session_start()
+        rows = offered_rows(world.pre())
+        self.assertEqual([(row["id"], row["redelivery"]) for row in rows], [("m-1", 1 + MAX_FENCES)])
+        world.post()
+        self.assertIn(f"read {world.seat.read_gen()} m-1", world.lines())
+        self.assertEqual(seat_status(world.seat, world.journal, world.table, 0.0)["wake_unconfirmed"], [])
 
     def test_a_transcript_match_from_an_older_generation_never_counts(self) -> None:
         world = self.world
@@ -327,6 +403,36 @@ class PostInvocationTest(HookCase):
         world.post()
         self.assertNotIn("read 1 m-1", world.lines())
 
+    def test_a_running_or_incomplete_transcript_entry_never_confirms_a_read(self) -> None:
+        for status in UNFINISHED_STEPS:
+            with self.subTest(status=status):
+                world = support.World(self.tmp / str(status))
+                world.session_start()
+                world.chat("m-1")
+                world.notice("n-1")
+                world.deliver(world.pre(deliver=False), status=status)
+                world.post()
+                world.stop()
+                self.assertFalse([line for line in world.lines() if line.startswith(("read ", "done "))])
+                self.assertEqual(world.outbox(), [])
+                self.assertEqual(world.spool_ids(), ["m-1", "n-1"])
+                redelivered = world.pre()
+                self.assertEqual(world.seat.read_gen(), 2)
+                self.assertEqual(
+                    [(row["id"], row["redelivery"]) for row in offered_rows(redelivered)], [("m-1", 1), ("n-1", 1)]
+                )
+
+    def test_a_finished_entry_confirms_only_once_its_invocation_is_recorded_complete(self) -> None:
+        for status in ("DONE", "COMPLETED"):
+            with self.subTest(status=status):
+                world = support.World(self.tmp / status)
+                world.session_start()
+                world.chat("m-1")
+                world.deliver(world.pre(deliver=False), status=status)
+                self.assertNotIn("read 1 m-1", world.lines())
+                world.post()
+                self.assertEqual(world.lines()[-2:], ["inv_ok 1 t1-1-i0", "read 1 m-1"])
+
 
 class StopTest(HookCase):
     def test_every_abnormal_reason_records_inv_failed_and_returns_empty(self) -> None:
@@ -374,14 +480,63 @@ class StopTest(HookCase):
         self.assertEqual(world.stop(continuation=True), {})
         self.assertTrue(world.seat.arm_failed())
 
-    def test_a_forced_continuation_is_recognised_by_its_execution_number_when_the_flag_stays_false(self) -> None:
+    def test_an_execution_number_alone_is_never_taken_for_a_continuation(self) -> None:
         world = self.world
         world.session_start()
+        for execution in (1, 7):
+            world.pre()
+            self.assertEqual(world.stop(execution=execution), {"decision": "continue", "reason": ARM_REASON})
+            self.assertFalse(world.seat.arm_failed())
+        world.pre()
+        self.assertEqual(world.stop(execution=7, continuation=True), {})
+        self.assertTrue(world.seat.arm_failed())
+
+    def test_a_stop_that_is_not_fully_idle_confirms_the_turn_and_asks_for_nothing(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        self.assertEqual(world.stop(fully_idle=False), {})
+        self.assertEqual(world.lines()[-3:], ["inv_ok 1 t1-1-i0", "read 1 m-1", "turn_close 1 t1-1"])
+        world.pre()
+        self.assertEqual(world.stop(fully_idle=False, continuation=True), {})
+        self.assertFalse(world.seat.arm_failed())
         world.pre()
         self.assertEqual(world.stop(), {"decision": "continue", "reason": ARM_REASON})
+
+    def test_an_abnormal_stop_with_no_unfinished_invocation_records_no_inv_failed(self) -> None:
+        world = self.world
+        world.session_start()
+        self.assertEqual(world.stop(reason="ERROR"), {})
+        self.assertEqual(world.lines(), [])
+        world.chat("m-1")
         world.pre()
-        self.assertEqual(world.stop(execution=1), {})
-        self.assertTrue(world.seat.arm_failed())
+        world.post()
+        world.pre(inv=1)
+        self.assertEqual(world.stop(reason="ERROR"), {})
+        self.assertEqual(world.lines()[-2:], ["read 1 m-1", "turn_close 1 t1-1"])
+        self.assertFalse([line for line in world.lines() if line.startswith("inv_failed ")])
+
+    def test_a_contended_seat_mutex_makes_every_hook_give_up_inside_its_budget(self) -> None:
+        world = self.world
+        world.session_start()
+        holder = os.open(world.seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        waits = []
+        try:
+            for event in HOOKS:
+                started = time.monotonic()
+                with self.assertRaises(SeatBusyError):
+                    run_hook(event, world.context(), world.payload())
+                waits.append(time.monotonic() - started)
+        finally:
+            os.close(holder)
+        self.assertGreaterEqual(min(waits), 0.05, waits)
+        self.assertLess(min(waits), HOOK_BUDGET_S, waits)
+        self.assertLess(max(waits), 1.0, waits)
+        self.assertEqual(world.lines(), [])
+        self.assertEqual(world.seat.read_gen(), 1)
+        self.assertEqual(injected(world.pre()), [ARM_REMINDER])
 
     def test_no_continuation_while_a_current_gen_waiter_holds_the_lock(self) -> None:
         world = self.world
@@ -505,6 +660,23 @@ class ReplyTest(HookCase):
         self.assertEqual(self.world.spool_ids(), ["m-1"])
         self.assertEqual(owed(self.world.seat, self.world.journal), ["m-1"])
 
+    def test_read_receipts_are_flushed_inline_when_the_home_store_is_reachable(self) -> None:
+        world = self.world
+        world.home.captain_sends("m-1")
+        world.home.advance("m-1", "delivered")
+        world.chat("m-1")
+        world.home.down = True
+        self.assertEqual(mark_read(world.seat, world.journal, ["m-1"], 1), [])
+        self.assertFalse(flush_reads(world.seat, world.journal, world.home, ["m-1"]))
+        self.assertEqual([item["id"] for item in world.outbox()], ["receipt-read-m-1"])
+        self.assertEqual(world.home.receipts["m-1"], "delivered")
+        world.home.down = False
+        self.assertEqual(mark_read(world.seat, world.journal, ["m-1"], 1), [])
+        self.assertTrue(flush_reads(world.seat, world.journal, world.home, ["m-1"]))
+        self.assertEqual(world.outbox(), [])
+        self.assertEqual(world.home.history["m-1"], ["sent", "delivered", "read"])
+        self.assertEqual(world.lines(), ["read 0 m-1"])
+
     def test_a_chat_answered_inside_its_offering_invocation_still_gets_its_read_receipt(self) -> None:
         self.start_turn("m-1")
         self.world.home.down = True
@@ -513,7 +685,7 @@ class ReplyTest(HookCase):
         seen = self.trace()
         self.world.post(inv=0)
         self.assert_outbox_before_journal(seen, "read")
-        self.assertEqual(self.world.lines()[-3:], ["answer 1 m-1 c-1", "read 1 m-1", "done 1 n-1"])
+        self.assertEqual(self.world.lines()[-4:], ["answer 1 m-1 c-1", "inv_ok 1 t1-1-i0", "read 1 m-1", "done 1 n-1"])
         self.assertEqual(sorted(str(item["id"]) for item in self.world.outbox()), ["receipt-read-m-1", "reply-c-1"])
         self.world.post(inv=0)
         self.world.stop()
@@ -543,6 +715,19 @@ class ReplyTest(HookCase):
             self.send(to=["m-1", "n-1"])
         self.assertEqual(self.world.lines(), before)
         self.assertEqual(self.world.outbox(), [])
+        self.assertEqual(self.world.home.replies, {})
+        self.assertEqual(owed(self.world.seat, self.world.journal), ["m-1"])
+
+    def test_a_reply_that_names_a_collected_fleet_notice_is_still_refused(self) -> None:
+        self.start_turn("m-1")
+        self.world.post()
+        self.assertEqual(self.world.spool_ids(), ["m-1"])
+        self.assertIn("done 1 n-1", self.world.lines())
+        before = self.world.lines()
+        with self.assertRaisesRegex(SeatError, "n-1 is a fleet notice"):
+            self.send(to=["m-1", "n-1"])
+        self.assertEqual(self.world.lines(), before)
+        self.assertEqual([item["kind"] for item in self.world.outbox()], ["receipt"])
         self.assertEqual(self.world.home.replies, {})
         self.assertEqual(owed(self.world.seat, self.world.journal), ["m-1"])
 

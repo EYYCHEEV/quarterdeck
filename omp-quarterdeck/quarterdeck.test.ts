@@ -202,7 +202,7 @@ async function makeHarness(responses: StandinResponse[], options: HarnessOptions
   }
 
   const bot = options.bot ?? "bot-a";
-  const root = await mkdtemp(join(await realpath(import.meta.dir), "quarterdeck-wake-"));
+  const root = await mkdtemp(join(await realpath(tmpdir()), "quarterdeck-wake-"));
   roots.push(root);
   const qdExecutable = join(root, "qd.py");
   const scenarioPath = join(root, "bot-config.json");
@@ -366,7 +366,9 @@ async function lockProbeExit(lockPath: string) {
 
 afterEach(async () => {
   await Promise.allSettled(sessions.splice(0).map((session) => session.shutdown()));
+  const scratchInsideRepository = (await readdir(import.meta.dir)).filter((name) => name.startsWith("quarterdeck-wake-"));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  expect(scratchInsideRepository).toEqual([]);
 });
 
 const clockRestores: Array<() => void> = [];
@@ -4568,6 +4570,157 @@ describe("Plane A parity", () => {
     await clock.advance(30_000);
     expect(attempts).toHaveLength(3);
   }, 20_000);
+
+  const savedReply = {
+    answers: ["chat-1"],
+    at_unix: 1_800_000_000,
+    body: "the reply body",
+    client_id: "client-1",
+    format: "chat-reply/1",
+    gen: 1,
+    id: "reply-client-1",
+    kind: "reply",
+    seat_id: "bot-a",
+  };
+  const savedReplyCanonical = '{"answers":["chat-1"],"at_unix":1800000000,"body":"the reply body","client_id":"client-1","format":"chat-reply/1","gen":1,"id":"reply-client-1","kind":"reply","seat_id":"bot-a"}\n';
+  const pythonHomeStoreSend = [
+    "import json, os, pathlib, sys",
+    "from qd_cli.home import home_from",
+    "store = home_from(os.environ, None)",
+    "for path in sorted(pathlib.Path(sys.argv[1]).iterdir()):",
+    "    store.send(json.loads(path.read_bytes()))",
+  ].join("\n");
+
+  function homeStoreName(id: string) {
+    return `${new Bun.CryptoHasher("sha256").update(id).digest("hex")}.json`;
+  }
+
+  async function homeStoreHarness() {
+    const harness = await seatHarness();
+    const clock = useClock(harness);
+    clock.now = seatEpochMs;
+    const home = join(harness.root, "home-store");
+    withEnvironment(
+      { QUARTERDECK_CONFIG: harness.config.botConfigPath, QD_SEAT_DIR: harness.seat, QD_SEAT: undefined, QD_SEATS_DIR: undefined, QD_HOME_DIR: home },
+      () => {
+        harness.config.homeStoreDirectory = configFromEnvironment().homeStoreDirectory;
+      },
+    );
+    return { harness, clock, home, outbox: join(harness.seat, "outbox"), fromSeat: join(home, "from-seat") };
+  }
+
+  async function startDrain(harness: SeatHarness, seat: SeatBridgeOptions = {}) {
+    installSeat(harness, seat);
+    await harness.pi.emit("session_start");
+    await harness.pi.context.advance(0);
+  }
+
+  test("QD_HOME_DIR names the home store beside the seat, and an unset or empty value names none", () => {
+    const seat = { QUARTERDECK_CONFIG: "/opt/example/connect-config.json", QD_SEAT_DIR: "/opt/example/seats/bot-a", QD_SEAT: undefined, QD_SEATS_DIR: undefined };
+    withEnvironment({ ...seat, QD_HOME_DIR: "/opt/example/home" }, () => {
+      expect(configFromEnvironment().homeStoreDirectory).toBe("/opt/example/home");
+    });
+    withEnvironment({ ...seat, QD_SEAT_DIR: undefined, QD_SEAT: "bot-a", QD_HOME_DIR: "/opt/example/home" }, () => {
+      expect(configFromEnvironment().homeStoreDirectory).toBe("/opt/example/home");
+    });
+    for (const none of [undefined, ""]) {
+      withEnvironment({ ...seat, QD_HOME_DIR: none }, () => {
+        expect("homeStoreDirectory" in configFromEnvironment()).toBe(false);
+      });
+    }
+  });
+
+  test("with a home store and no sender option, a saved reply leaves the outbox and lands in from-seat as canonical JSON named by the sha256 of its id", async () => {
+    const { harness, outbox, fromSeat } = await homeStoreHarness();
+    await mkdir(fromSeat, { recursive: true, mode: 0o700 });
+    await mkdir(outbox, { recursive: true, mode: 0o700 });
+    const looselyWritten = JSON.stringify(Object.fromEntries(Object.entries(savedReply).reverse()), null, 2);
+    await writeFile(join(outbox, "1800000000000000001-1-0000aaaa.json"), looselyWritten, { mode: 0o600 });
+
+    await startDrain(harness);
+
+    const sent = homeStoreName("reply-client-1");
+    expect(await seatFiles(outbox)).toEqual([]);
+    expect(await seatFiles(fromSeat)).toEqual([sent]);
+    expect(await readFile(join(fromSeat, sent), "utf8")).toBe(savedReplyCanonical);
+    expect((await lstat(join(fromSeat, sent))).mode & 0o777).toBe(0o600);
+    expect(await seatJournal(harness.seat)).toEqual(["answer 1 chat-1 client-1"]);
+  }, 15_000);
+
+  test("a missing and then an unwritable from-seat folder keeps the outbox file, and the drain retries with backoff until the home store takes it", async () => {
+    const { harness, clock, home, outbox, fromSeat } = await homeStoreHarness();
+    const replyFile = await publishSeat(outbox, savedReply);
+
+    await startDrain(harness);
+    expect(await seatFiles(outbox)).toEqual([replyFile]);
+    expect(await fileExists(fromSeat)).toBe(false);
+
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(fromSeat, { mode: 0o500 });
+    await clock.advance(999);
+    expect(await seatFiles(outbox)).toEqual([replyFile]);
+    await clock.advance(1);
+    expect(await seatFiles(outbox)).toEqual([replyFile]);
+    expect(await seatFiles(fromSeat)).toEqual([]);
+
+    await chmod(fromSeat, 0o700);
+    await clock.advance(1_999);
+    expect(await seatFiles(outbox)).toEqual([replyFile]);
+    expect(await seatFiles(fromSeat)).toEqual([]);
+    await clock.advance(1);
+
+    expect(await seatFiles(outbox)).toEqual([]);
+    expect(await seatFiles(fromSeat)).toEqual([homeStoreName("reply-client-1")]);
+    expect(await readFile(join(fromSeat, homeStoreName("reply-client-1")), "utf8")).toBe(savedReplyCanonical);
+  }, 20_000);
+
+  test("an explicit sender option takes the outbox instead of the configured home store", async () => {
+    const { harness, outbox, fromSeat } = await homeStoreHarness();
+    await mkdir(fromSeat, { recursive: true, mode: 0o700 });
+    await publishSeat(outbox, savedReply);
+    const taken: unknown[] = [];
+
+    await startDrain(harness, { sendOutbox: async (envelope) => void taken.push(envelope.id) });
+
+    expect(taken).toEqual(["reply-client-1"]);
+    expect(await seatFiles(fromSeat)).toEqual([]);
+    expect(await seatFiles(outbox)).toEqual([]);
+  }, 15_000);
+
+  test.skipIf(!pythonRunsQdCli)("the default drain writes the file names and bytes that the Python DirHomeStore selected by QD_HOME_DIR writes", async () => {
+    const { harness, outbox, fromSeat } = await homeStoreHarness();
+    const pythonFromSeat = join(harness.root, "python-home-store", "from-seat");
+    await mkdir(fromSeat, { recursive: true, mode: 0o700 });
+    await mkdir(pythonFromSeat, { recursive: true, mode: 0o700 });
+    await publishSeat(outbox, { ...savedReply, body: 'Zeile "eins"\n\ttab \\ \u0001 \u007f \u2028 äöü 第三行 🚢 </script>' });
+    await publishSeat(outbox, {
+      "\u{1F6A2}": { later: [true, false, null, -7, 0], earlier: "ü" },
+      "\uff5e": [],
+      id: "notiz-äöü-🚢",
+      kind: "note",
+    });
+    const python = Bun.spawn(["python3", "-B", "-c", pythonHomeStoreSend, outbox], {
+      env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONPATH: qdCliPath, QD_HOME_DIR: join(harness.root, "python-home-store") },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    expect(await python.exited).toBe(0);
+    const pythonSent = await seatFiles(pythonFromSeat);
+    expect(pythonSent).toEqual([homeStoreName("notiz-äöü-🚢"), homeStoreName("reply-client-1")].sort());
+
+    await startDrain(harness);
+
+    expect(await seatFiles(outbox)).toEqual([]);
+    expect(await seatFiles(fromSeat)).toEqual(pythonSent);
+    for (const name of pythonSent) {
+      const written = await readFile(join(fromSeat, name));
+      const expected = await readFile(join(pythonFromSeat, name));
+      expect(written.toString("utf8")).toBe(expected.toString("utf8"));
+      expect(written.equals(expected)).toBe(true);
+      expect((await lstat(join(fromSeat, name))).mode & 0o777).toBe((await lstat(join(pythonFromSeat, name))).mode & 0o777);
+    }
+  }, 15_000);
 
   test("routine notices coalesce for 3 s while an urgent arrival wakes on the next tick", async () => {
     const { harness, clock } = await startSeatBridge();

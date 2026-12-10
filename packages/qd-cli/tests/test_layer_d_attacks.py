@@ -413,7 +413,7 @@ class AttackCellsTest(LayerDCase):
             world.stop()
             state = world.journal.load()
             self.assertEqual(state.done, set(notices))
-            self.assertEqual(state.read_ids(), set(chats))
+            self.assertEqual({msg_id for _, msg_id in state.read}, set(chats))
             self.assertEqual(sorted(world.spool_ids()), chats)
             self.assertEqual(world.seat.list_spool().shadowed, ())
             hole = rng.choice(chats)

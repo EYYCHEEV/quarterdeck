@@ -9,13 +9,26 @@ from qd_cli.seat_dir import FILE_MODE, FaultHook, no_fault, write_all
 TURN_OPEN = "turn_open"
 TURN_CLOSE = "turn_close"
 OFFER = "offer"
+INV_OK = "inv_ok"
 INV_FAILED = "inv_failed"
+FENCE = "fence"
 READ = "read"
 DONE = "done"
 ANSWER = "answer"
-ARITY = {TURN_OPEN: 2, TURN_CLOSE: 2, OFFER: 4, INV_FAILED: 3, READ: 2, DONE: 2, ANSWER: 3}
+ARITY = {
+    TURN_OPEN: 2,
+    TURN_CLOSE: 2,
+    OFFER: 4,
+    INV_OK: 2,
+    INV_FAILED: 3,
+    FENCE: 2,
+    READ: 2,
+    DONE: 2,
+    ANSWER: 3,
+}
 MAX_FENCES = 3
 TORN_SEAL = " ~\n"
+NO_GENS: frozenset[int] = frozenset()
 
 
 class JournalError(Exception):
@@ -35,7 +48,9 @@ class JournalState:
     open_turns: dict[int, str] = field(default_factory=dict)
     turn_counts: dict[int, int] = field(default_factory=dict)
     offers: list[Offer] = field(default_factory=list)
+    completed: set[tuple[int, str]] = field(default_factory=set)
     failed: set[tuple[int, str]] = field(default_factory=set)
+    fenced: dict[str, set[int]] = field(default_factory=dict)
     read: set[tuple[int, str]] = field(default_factory=set)
     done: set[str] = field(default_factory=set)
     answered: dict[str, set[str]] = field(default_factory=dict)
@@ -49,8 +64,12 @@ class JournalState:
                 del self.open_turns[gen]
         elif verb == OFFER:
             self.offers.append(Offer(gen=gen, turn_id=args[0], inv_id=args[1], msg_id=args[2]))
+        elif verb == INV_OK:
+            self.completed.add((gen, args[0]))
         elif verb == INV_FAILED:
             self.failed.add((gen, args[0]))
+        elif verb == FENCE:
+            self.fenced.setdefault(args[0], set()).add(gen)
         elif verb == READ:
             self.read.add((gen, args[0]))
         elif verb == DONE:
@@ -64,14 +83,15 @@ class JournalState:
     def read_in(self, gen: int) -> set[str]:
         return {msg_id for read_gen, msg_id in self.read if read_gen == gen}
 
-    def read_ids(self) -> set[str]:
-        return {msg_id for _, msg_id in self.read}
-
-    def known_ids(self) -> set[str]:
-        return self.read_ids() | self.done | set(self.answered) | {offer.msg_id for offer in self.offers}
-
     def finished(self, offer: Offer) -> bool:
         return (offer.gen, offer.msg_id) in self.read or offer.msg_id in self.done or offer.msg_id in self.answered
+
+    def handed_off(self, offer: Offer) -> bool:
+        invocation = (offer.gen, offer.inv_id)
+        return invocation in self.completed and invocation not in self.failed
+
+    def unsettled(self, offer: Offer) -> bool:
+        return not self.finished(offer) or self.read_due(offer)
 
     def read_due(self, offer: Offer) -> bool:
         return (
@@ -81,6 +101,13 @@ class JournalState:
             and (offer.gen, offer.inv_id) not in self.failed
         )
 
+    def final_offer(self, offer: Offer) -> bool:
+        gens = self.fenced.get(offer.msg_id, NO_GENS)
+        return len(gens) >= MAX_FENCES and offer.gen > max(gens)
+
+    def fenceable(self, offer: Offer) -> bool:
+        return not self.final_offer(offer)
+
     def retry_ids(self, gen: int) -> set[str]:
         return {
             offer.msg_id
@@ -88,28 +115,25 @@ class JournalState:
             if offer.gen == gen
             and (gen, offer.inv_id) in self.failed
             and not self.finished(offer)
-            and self.fences(offer.msg_id, gen) < MAX_FENCES
-        }
-
-    def unconfirmed_gens(self, msg_id: str) -> set[int]:
-        return {
-            offer.gen
-            for offer in self.offers
-            if offer.msg_id == msg_id and (offer.gen, msg_id) not in self.read and msg_id not in self.done
+            and self.fenceable(offer)
         }
 
     def redelivery(self, msg_id: str, gen: int) -> int:
         return len({offer.gen for offer in self.offers if offer.msg_id == msg_id and offer.gen < gen})
 
-    def fences(self, msg_id: str, gen: int) -> int:
-        return len({older for older in self.unconfirmed_gens(msg_id) if older < gen})
+    def last_offers(self, gen: int) -> list[Offer]:
+        fence_gens = {fenced for gens in self.fenced.values() for fenced in gens}
+        last: dict[str, Offer] = {}
+        for offer in self.offers:
+            if self.final_offer(offer) and offer.gen >= last.get(offer.msg_id, offer).gen:
+                last[offer.msg_id] = offer
+        return [offer for offer in last.values() if all(older in fence_gens for older in range(offer.gen, gen))]
+
+    def capped_ids(self, gen: int) -> set[str]:
+        return {offer.msg_id for offer in self.last_offers(gen)}
 
     def wake_unconfirmed(self, gen: int) -> set[str]:
-        return {
-            offer.msg_id
-            for offer in self.offers
-            if offer.gen == gen and not self.finished(offer) and self.fences(offer.msg_id, gen) >= MAX_FENCES
-        }
+        return {offer.msg_id for offer in self.last_offers(gen) if not self.finished(offer)}
 
 
 def parse_line(line: str) -> tuple[str, int, list[str]] | None:

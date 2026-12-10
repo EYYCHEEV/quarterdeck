@@ -430,8 +430,8 @@ def validate_seat_notice(value: object) -> list[str]:
     return _shape_problems("seat-notice/1", value, SEAT_NOTICE_SHAPE)
 
 
-def validate_seat_dir_contract(value: object) -> list[str]:
-    return _shape_problems("seat-dir/1", value, SEAT_DIR_SHAPE)
+def contract_problems(name: str, value: object) -> list[str]:
+    return _shape_problems(name, value, SHAPES[name])
 
 
 def queue_order(vectors: list[Document]) -> list[list[str]]:
@@ -582,7 +582,7 @@ def verify_golden(directory: pathlib.Path) -> list[str]:
             problems.append(f"{name}: {loaded}")
             continue
         documents[name] = loaded
-        found = _shape_problems(name, loaded, SHAPES[name])
+        found = contract_problems(name, loaded)
         if name == "fleet-1.json" and _mentions(loaded, HOLD_TOKEN_MARK):
             found.append(f"{name}: contains a hold token")
         if not found and name in DEEP_CHECKS:

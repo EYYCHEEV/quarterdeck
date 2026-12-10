@@ -12,8 +12,8 @@ One directory per seat, `~/.quarterdeck/seats/<seat_id>/` by default, mode `0700
 |---|---|
 | `spool/` | Incoming messages, one JSON file each, published by rename |
 | `outbox/` | Receipts and replies waiting for the home store |
-| `journal` | Append-only record: `turn_open`, `offer`, `inv_failed`, `read`, `done`, `answer`, `turn_close` |
-| `gen` | The generation number; it goes up on every runtime start, resume and fence |
+| `journal` | Append-only record: `turn_open`, `offer`, `inv_ok`, `inv_failed`, `fence`, `read`, `done`, `answer`, `turn_close` |
+| `gen` | The generation number; it goes up on every runtime start, resume, owner rebind and fence |
 | `owner` | The runtime process that owns the seat: pid, start time, runtime name |
 | `waiter.lock` | Held with `flock` by the one waiter; holds its pid, start time and `gen` |
 | `beat` | Touched by the waiter every 5 s |
@@ -37,17 +37,21 @@ Every command takes `--seat <id>` and `--seat-dir <path>`. Without them it reads
 | Command | What it does |
 |---|---|
 | `qd seat init` | Creates the seat directory |
-| `qd seat arm` | The waiter. Prints `qd: N new (U urgent)` and exits when something waits. Prints `ALREADY_ARMED` when a waiter for this `gen` holds the lock. Exits `75` when it cannot take the lock in 1.5 s |
+| `qd seat arm` | The waiter. Prints `qd: N new (U urgent)` and exits when something waits. Prints `ALREADY_ARMED` when a waiter for this `gen` holds the lock. Exits `75` when it cannot take the lock in 1.5 s. At startup, when the process in `owner` is gone, it takes the live runtime it runs under as the new owner and bumps `gen`; with no live runtime it prints `OWNER_STALE` on standard error and exits `2` |
 | `qd seat hook <Event>` | Runs one hook: `SessionStart`, `PreInvocation`, `PostInvocation` or `Stop`. Reads the payload on standard input and prints the reply as JSON |
 | `qd seat status` | Prints seat health as JSON: `up`, `down`, `unconfirmed` or `restarting` |
 | `qd seat enqueue` | Publishes one message into `spool/`; the local bridge for `sfleet` and for tests |
 | `qd seat grace` | Starts a planned restart window and bumps `gen`; `--clear` ends it |
 | `qd reply [--to id1,id2] <text>` | Saves a reply. `answers[]` holds the ids in `--to`, or the one unanswered Captain message offered in this turn |
-| `qd read <ids>` | Marks messages read by hand, for runtimes without hooks |
+| `qd read <ids>` | Marks messages read by hand, for runtimes without hooks, and sends the `read` receipts to the home store at once when one is set (`"flushed"` in the output) |
 | `qd owed` | Lists Captain messages that still have no reply |
 | `qd contracts verify` | Checks the contract files against `SHA256SUMS` and their golden vectors |
 
 The waiter's standard output is only ever one of the two lines above. Message text reaches the agent through the `PreInvocation` hook, one JSON line per message, marked as data.
+
+A message is marked `read` or `done` only on proof that its invocation ended normally: the offer marker in a transcript row whose `status` is `DONE` or `COMPLETED`, plus the `inv_ok` line that `PostInvocation` or a normal `Stop` writes. Anything less is fenced (`fence <gen> <msg_id>`, then `gen` goes up) and offered again. After three fences a message gets one final offer, and is then left alone until the runtime restarts.
+
+A hook waits at most 60 ms for another `qd` process that holds the seat. Past that it prints `{}`, writes `qd: hook <Event> failed: SeatBusyError` on standard error and leaves the work to the next hook. The waiter talks to the home store on its own thread, so a home store that hangs delays neither the local wake nor `beat`.
 
 ## Hooks for agy
 
@@ -65,6 +69,8 @@ uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/tes
 python3 -B packages/qd-cli/tests/live_herdr_smoke.py --check
 ```
 
-The first runs the unit tests and the fault suite (300 seeded trials per attack). The second runs the property tests; without `hypothesis` they are skipped, and `QD_REQUIRE_HYPOTHESIS=1` turns that skip into a failure. The third is the offline self-test of the live harness. Its live mode, `--runtime agy` or `--runtime stronk-omp`, starts real agents in a scratch Herdr session and costs model calls.
+The first runs the unit tests and the fault suite (300 seeded trials per attack). The second runs the property tests, 120 examples each unless `QD_HYPOTHESIS_MAX_EXAMPLES` gives another whole number of 1 or more; without `hypothesis` they are skipped, and `QD_REQUIRE_HYPOTHESIS=1` turns that skip into a failure. The third is the offline self-test of the live harness. Its live mode, `--runtime agy` or `--runtime stronk-omp`, starts real agents in a scratch Herdr session and costs model calls.
+
+`bin/qd` never writes bytecode, so running it leaves no `__pycache__` in the checkout.
 
 The TLA+ model of this protocol is in `formal/`, with a table from each model action to the function here that implements it.

@@ -1,18 +1,22 @@
 import enum
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol, TextIO
 
-from qd_cli.delivery import record_reply_answers, wake_items
+from qd_cli.delivery import flush_outbox, wake_items
 from qd_cli.envelope import KIND_CHAT, STATE_DELIVERED, envelope_from, receipt_envelope
-from qd_cli.home import HomeStore, HomeStoreError
+from qd_cli.home import HomeCall, HomeStore, HomeStoreError
 from qd_cli.journal import Journal
-from qd_cli.procinfo import ProcessTable, is_alive, process_start_time
+from qd_cli.procinfo import ProcessTable, is_alive, process_start_time, resolve_owner
 from qd_cli.seat_dir import LockMeta, SeatDir
 
 EXIT_BUSY = 75
+EXIT_OWNER_STALE = 2
 ALREADY_ARMED = "ALREADY_ARMED"
+OWNER_STALE = "OWNER_STALE"
+DEFAULT_RUNTIME = "agy"
 
 
 class Clock(Protocol):
@@ -43,6 +47,7 @@ class WaiterConfig:
     takeover_poll_s: float = 0.05
     backoff_min_s: float = 1.0
     backoff_max_s: float = 60.0
+    home_wait_s: float = 0.25
 
 
 class Arm(enum.Enum):
@@ -90,6 +95,7 @@ class Waiter:
         clock: Clock,
         config: WaiterConfig,
         out: TextIO,
+        env: Mapping[str, str],
     ) -> None:
         self.seat = seat
         self.journal = journal
@@ -98,6 +104,7 @@ class Waiter:
         self.clock = clock
         self.config = config
         self.out = out
+        self.env = env
         self.gen = 0
         self.lock_fd = -1
         self.next_beat = 0.0
@@ -107,6 +114,19 @@ class Waiter:
         self.acked: set[str] = set()
         self.scan_key: tuple[tuple[str, ...], int] | None = None
         self.scan_counts = (0, 0)
+        self.pumping: HomeCall[bool] | None = None
+
+    def claim_owner(self) -> bool:
+        with self.seat.mutex():
+            owner = self.seat.read_owner()
+            if owner is not None and is_alive(self.table, owner.pid, owner.start_time):
+                return True
+            live = resolve_owner(self.table, self.env, DEFAULT_RUNTIME if owner is None else owner.runtime)
+            if live is None:
+                return False
+            self.seat.bump_gen()
+            self.seat.write_owner(live)
+            return True
 
     def acquire(self) -> Arm:
         deadline = self.clock.monotonic() + self.config.takeover_s
@@ -166,22 +186,10 @@ class Waiter:
     def drain_outbox(self, now: float) -> None:
         if not self.send_backoff.due(now):
             return
-        view = self.seat.list_outbox()
-        if not view.items:
-            return
-        state = self.journal.load()
-        for item in view.items:
-            try:
-                self.home.send(item.envelope.raw)
-            except HomeStoreError:
-                self.send_backoff.fail(now)
-                return
-            record_reply_answers(self.journal, state, item.envelope)
-            self.seat.remove_published(item.path)
-            for copy in view.shadowed:
-                if copy.envelope.id == item.envelope.id:
-                    self.seat.remove_published(copy.path)
-        self.send_backoff.succeed()
+        if flush_outbox(self.seat, self.journal, self.home.send):
+            self.send_backoff.succeed()
+        else:
+            self.send_backoff.fail(now)
 
     def queue_delivered(self, msg_id: str, queued: set[str]) -> None:
         self.acked.add(msg_id)
@@ -217,6 +225,21 @@ class Waiter:
                 self.queue_delivered(envelope.id, queued)
         return published
 
+    def home_cycle(self, now: float) -> bool:
+        published = self.fetch_home(now)
+        self.drain_outbox(now)
+        return published
+
+    def pump_home(self, now: float) -> bool:
+        if self.pumping is None:
+            if not self.fetch_backoff.due(now) and not self.send_backoff.due(now):
+                return False
+            self.pumping = HomeCall(lambda: self.home_cycle(now), self.config.home_wait_s)
+        if not self.pumping.ready():
+            return False
+        call, self.pumping = self.pumping, None
+        return call.result()
+
     def step(self) -> Step:
         now = self.clock.monotonic()
         if not self.owner_matches():
@@ -226,13 +249,13 @@ class Waiter:
             self.next_beat = now + self.config.beat_s
         if self.check_wake(now):
             return Step.WAKE
-        fetched = self.fetch_home(now)
-        self.drain_outbox(now)
-        if fetched and self.check_wake(now):
+        if self.pump_home(now) and self.check_wake(now):
             return Step.WAKE
         return Step.WAIT
 
     def run(self) -> int:
+        if not self.claim_owner():
+            return EXIT_OWNER_STALE
         arm = self.acquire()
         if arm is Arm.ALREADY_ARMED:
             self.out.write(ALREADY_ARMED + "\n")

@@ -111,7 +111,7 @@ With a seat set, a main-agent session does the following:
 - It copies the `answer` lines of a saved reply in `outbox/` into `journal` when they are missing, and removes answered Captain chats and done notices from `spool/`.
 - It never types into the terminal and never changes the text in the composer.
 
-The extension sends `outbox/` files itself only when the program that loads it passes a sender (the `seat.sendOutbox` option of `createQuarterdeckExtension`). Without one, the files stay in `outbox/` for `qd` to send.
+The extension sends `outbox/` files itself when `QD_HOME_DIR` names the home store folder, the same variable the `qd` command reads. It writes each file to `from-seat/` in that folder under the same name and with the same bytes as `qd`, then removes it from `outbox/`. If `from-seat/` is missing or cannot be written, the file stays in `outbox/` and the extension tries again with 1 s to 60 s backoff. A program that loads the extension with its own sender (the `seat.sendOutbox` option of `createQuarterdeckExtension`) replaces this. With neither, the files stay in `outbox/` for `qd` to send.
 
 ## Expected behavior
 

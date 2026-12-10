@@ -1,6 +1,8 @@
 import pathlib
 import re
 import sys
+import threading
+import time
 import unittest
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
@@ -9,7 +11,7 @@ import support
 from qd_cli.envelope import reply_envelope
 from qd_cli.procinfo import Owner
 from qd_cli.seat_dir import LockMeta
-from qd_cli.waiter import ALREADY_ARMED, EXIT_BUSY, Arm, Step, Waiter, WaiterConfig
+from qd_cli.waiter import ALREADY_ARMED, EXIT_BUSY, EXIT_OWNER_STALE, Arm, Step, Waiter, WaiterConfig
 
 COUNT_ONLY = re.compile(r"qd: \d+ new \(\d+ urgent\)\n")
 
@@ -125,6 +127,116 @@ class OwnerPollTest(WaiterCase):
         self.assertTrue(self.world.seat.lock_path.exists())
 
 
+class ArmStartupOwnerTest(WaiterCase):
+    def test_a_dead_owner_with_no_live_runtime_refuses_to_arm(self) -> None:
+        world = self.world
+        world.table.kill(world.runtime_pid)
+        world.notice("n-1", urgent=True)
+        waiter = world.waiter()
+        self.assertEqual(waiter.run(), EXIT_OWNER_STALE)
+        self.assertEqual(support.printed(waiter), "")
+        self.assertFalse(world.seat.probe_lock().held)
+        self.assertIsNone(world.seat.read_lock_meta())
+        self.assertEqual(world.seat.read_gen(), 1)
+        self.assertEqual(world.seat.read_owner(), Owner(5000, "boot-1", "agy"))
+
+    def test_a_dead_owner_is_rebound_to_the_live_runtime_under_a_new_gen(self) -> None:
+        world = self.world
+        world.restart_runtime()
+        world.notice("n-1", urgent=True)
+        waiter = world.waiter()
+        self.assertEqual(waiter.run(), 0)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
+        self.assertEqual(world.seat.read_owner(), Owner(world.runtime_pid, world.runtime_start, "agy"))
+        self.assertEqual(world.seat.read_gen(), 2)
+        self.assertEqual(world.seat.read_lock_meta(), LockMeta(gen=2, pid=support.os.getpid(), start_time="self"))
+
+    def test_a_seat_with_no_recorded_owner_is_bound_to_the_live_runtime(self) -> None:
+        world = self.world
+        (world.seat.path / "owner").unlink()
+        waiter = world.waiter()
+        world.clock.on_sleep = lambda: world.table.kill(world.runtime_pid)
+        self.assertEqual(waiter.run(), 0)
+        self.assertEqual(world.seat.read_owner(), Owner(world.runtime_pid, world.runtime_start, "agy"))
+        self.assertEqual(world.seat.read_gen(), 2)
+
+    def test_a_live_owner_is_kept_and_an_owner_that_dies_after_arming_ends_the_waiter_silently(self) -> None:
+        world = self.world
+        waiter = world.waiter()
+        world.clock.on_sleep = lambda: world.table.kill(world.runtime_pid)
+        self.assertEqual(waiter.run(), 0)
+        self.assertEqual(support.printed(waiter), "")
+        self.assertEqual(world.seat.read_gen(), 1)
+        self.assertEqual(world.clock.sleeps, [waiter.config.poll_s])
+
+
+class StalledHomeTest(WaiterCase):
+    def collect(self, waiter: Waiter) -> bool:
+        published = False
+        deadline = time.monotonic() + 10.0
+        while waiter.pumping is not None and time.monotonic() < deadline:
+            published = waiter.pump_home(self.world.clock.now)
+            time.sleep(0.001)
+        self.assertIsNone(waiter.pumping)
+        return published
+
+    def test_a_stalled_home_store_never_delays_the_local_scan_or_the_beat(self) -> None:
+        world = self.world
+        release = threading.Event()
+        self.addCleanup(release.set)
+        entered = threading.Event()
+
+        def stalled() -> list[dict[str, object]]:
+            entered.set()
+            release.wait(30.0)
+            return []
+
+        world.home.fetch = stalled
+        touched: list[float] = []
+        real = world.seat.touch_beat
+
+        def touch() -> None:
+            touched.append(world.clock.now)
+            real()
+
+        world.seat.touch_beat = touch
+        waiter = world.waiter(home_wait_s=0.01)
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        started = time.monotonic()
+        self.assertEqual(set(self.run_steps(waiter, 11.0)), {Step.WAIT})
+        self.assertTrue(entered.is_set())
+        self.assertEqual(touched, [1000.0, 1005.0, 1010.0])
+        world.notice("n-1", urgent=True)
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
+        release.set()
+        self.assertFalse(self.collect(waiter))
+
+    def test_a_home_store_that_answers_late_is_collected_by_a_later_tick(self) -> None:
+        world = self.world
+        world.home.captain_sends("m-1")
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real = world.home.fetch
+
+        def slow() -> list[dict[str, object]]:
+            release.wait(30.0)
+            return real()
+
+        world.home.fetch = slow
+        waiter = world.waiter(home_wait_s=0.01)
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertEqual(world.spool_ids(), [])
+        release.set()
+        self.assertTrue(self.collect(waiter))
+        self.assertEqual(world.spool_ids(), ["m-1"])
+        self.assertEqual(world.home.history["m-1"], ["sent", "delivered"])
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
+
+
 class BacklogTest(WaiterCase):
     def test_local_notice_wakes_at_once_while_the_home_store_is_down(self) -> None:
         self.world.home.down = True
@@ -156,7 +268,7 @@ class BacklogTest(WaiterCase):
         waiter = self.armed()
         self.assertEqual(waiter.backlog(), (1, 1))
         world.seat.bump_gen()
-        fresh = Waiter(world.seat, world.journal, world.home, world.table, world.clock, WaiterConfig(), waiter.out)
+        fresh = world.waiter()
         fresh.gen = 2
         self.assertEqual(fresh.backlog(), (3, 3))
 

@@ -3,5 +3,6 @@ import pathlib
 import runpy
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 runpy.run_module("qd_cli", run_name="__main__")

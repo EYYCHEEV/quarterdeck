@@ -4,24 +4,28 @@ import pathlib
 import stat
 import tempfile
 import unittest
+from collections.abc import Mapping
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 import support
-from qd_cli.contracts import (
-    canonical_json,
-    default_contracts_dir,
-    validate_seat_dir_contract,
-    validate_seat_notice,
-)
+from qd_cli.contracts import canonical_json, contract_problems, default_contracts_dir, validate_seat_notice
 from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, chat_envelope, notice_envelope, parse_envelope
 from qd_cli.journal import ARITY, JournalState, parse_journal, parse_line
 from qd_cli.reply import owed, reply
 from qd_cli.seat_dir import Grace
 
+MAX_EXAMPLES_ENV = "QD_HYPOTHESIS_MAX_EXAMPLES"
+DEFAULT_MAX_EXAMPLES = 120
+
+
+def max_examples(env: Mapping[str, str]) -> int:
+    return int(env.get(MAX_EXAMPLES_ENV) or DEFAULT_MAX_EXAMPLES)
+
+
 PROPERTY = settings(
-    max_examples=120,
+    max_examples=max_examples(os.environ),
     deadline=None,
     derandomize=True,
     database=None,
@@ -133,7 +137,7 @@ class SeatDirProperties(unittest.TestCase):
         return value
 
     def test_the_golden_sample_is_valid(self) -> None:
-        self.assertEqual(validate_seat_dir_contract(self.golden()), [])
+        self.assertEqual(contract_problems("seat-dir-1.json", self.golden()), [])
 
     @PROPERTY
     @given(st.data())
@@ -157,7 +161,7 @@ class SeatDirProperties(unittest.TestCase):
         else:
             contract[action] = data.draw(st.sampled_from(["0755", "0644", "0777", "700", 448]))
         contract["entries"] = entries
-        self.assertNotEqual(validate_seat_dir_contract(contract), [])
+        self.assertNotEqual(contract_problems("seat-dir-1.json", contract), [])
 
     @PROPERTY
     @given(
@@ -313,8 +317,18 @@ class JournalProperties(unittest.TestCase):
         self.assertEqual(state.read, plain.read)
         self.assertEqual(state.done, plain.done)
         self.assertEqual(state.answered, plain.answered)
+        self.assertEqual(state.completed, plain.completed)
         self.assertEqual(state.failed, plain.failed)
+        self.assertEqual(state.fenced, plain.fenced)
         self.assertEqual(sorted(state.offers, key=repr), sorted(plain.offers, key=repr))
+
+
+class ExampleBudgetProperties(unittest.TestCase):
+    def test_the_example_budget_is_120_unless_the_environment_names_another(self) -> None:
+        self.assertEqual(max_examples({}), 120)
+        self.assertEqual(max_examples({MAX_EXAMPLES_ENV: ""}), 120)
+        self.assertEqual(max_examples({MAX_EXAMPLES_ENV: "7"}), 7)
+        self.assertEqual(PROPERTY.max_examples, max_examples(os.environ))
 
 
 class AnswersProperties(unittest.TestCase):

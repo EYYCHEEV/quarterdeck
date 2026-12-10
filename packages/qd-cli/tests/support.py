@@ -1,9 +1,11 @@
+import dataclasses
 import io
 import json
 import os
 import pathlib
 import shutil
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable, Mapping
 
@@ -24,10 +26,22 @@ LEDGER = "00000000-0000-4000-8000-000000000001"
 TRANSCRIPT_WRAP = (
     "<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n{text}\n</SYSTEM_MESSAGE>"
 )
+PATIENT_HOME_S = 60.0
 
 
 class SimulatedCrash(BaseException):
     pass
+
+
+REPORT_THREAD_CRASH = threading.excepthook
+
+
+def report_real_thread_crashes(crash: threading.ExceptHookArgs) -> None:
+    if not issubclass(crash.exc_type, SimulatedCrash):
+        REPORT_THREAD_CRASH(crash)
+
+
+threading.excepthook = report_real_thread_crashes
 
 
 class FakeClock:
@@ -146,11 +160,13 @@ class World:
         self.seat = SeatDir(self.seat.path, self.seat.seat_id, fault)
         self.journal = Journal(self.seat.journal_path, fault)
 
-    def context(self) -> HookContext:
-        env = {OWNER_PID_ENV: str(self.runtime_pid), OWNER_START_ENV: self.runtime_start}
-        return HookContext(self.seat, self.journal, self.table, env, "agy", int(self.clock.time()))
+    def owner_env(self) -> dict[str, str]:
+        return {OWNER_PID_ENV: str(self.runtime_pid), OWNER_START_ENV: self.runtime_start}
 
-    def deliver(self, reply: Mapping[str, object]) -> None:
+    def context(self) -> HookContext:
+        return HookContext(self.seat, self.journal, self.table, self.owner_env(), "agy", int(self.clock.time()))
+
+    def deliver(self, reply: Mapping[str, object], status: str | None = "DONE") -> None:
         steps = reply.get("injectSteps", [])
         with self.transcript.open("a", encoding="utf-8") as handle:
             for step in steps if isinstance(steps, list) else []:
@@ -160,9 +176,10 @@ class World:
                     "step_index": self.steps,
                     "source": "SYSTEM_SDK",
                     "type": "SYSTEM_MESSAGE",
-                    "status": "DONE",
                     "content": TRANSCRIPT_WRAP.format(text=text),
                 }
+                if status is not None:
+                    row["status"] = status
                 handle.write(json.dumps(row) + "\n")
 
     def payload(self, **extra: object) -> dict[str, object]:
@@ -180,9 +197,15 @@ class World:
     def post(self, inv: int = 0) -> dict[str, object]:
         return run_hook("PostInvocation", self.context(), self.payload(invocationNum=inv))
 
-    def stop(self, reason: str = "NO_TOOL_CALL", continuation: bool = False, execution: int = 0) -> dict[str, object]:
+    def stop(
+        self,
+        reason: str = "NO_TOOL_CALL",
+        continuation: bool = False,
+        execution: int = 0,
+        fully_idle: bool = True,
+    ) -> dict[str, object]:
         payload = self.payload(
-            terminationReason=reason, continuationActive=continuation, executionNum=execution, fullyIdle=True
+            terminationReason=reason, continuationActive=continuation, executionNum=execution, fullyIdle=fully_idle
         )
         return run_hook("Stop", self.context(), payload)
 
@@ -198,9 +221,10 @@ class World:
     def notice(self, msg_id: str, urgent: bool = False, summary: str = "Decision needed") -> None:
         self.seat.publish_spool(notice_envelope(msg_id, summary, urgent, EPOCH, "main", "a42", "hold_opened", LEDGER))
 
-    def waiter(self, config: WaiterConfig | None = None) -> Waiter:
+    def waiter(self, config: WaiterConfig | None = None, home_wait_s: float = PATIENT_HOME_S) -> Waiter:
+        patient = dataclasses.replace(config or WaiterConfig(), home_wait_s=home_wait_s)
         made = Waiter(
-            self.seat, self.journal, self.home, self.table, self.clock, config or WaiterConfig(), io.StringIO()
+            self.seat, self.journal, self.home, self.table, self.clock, patient, io.StringIO(), self.owner_env()
         )
         self.waiters.append(made)
         return made

@@ -19,13 +19,16 @@ SEATS_DIR_ENV = "QD_SEATS_DIR"
 SEAT_DIR_ENV = "QD_SEAT_DIR"
 SEAT_ENV = "QD_SEAT"
 LOCK_NAME = "waiter.lock"
-ENTRY_FILES = ("arm_failed", "beat", "gen", "grace", "journal", "owner")
-ENTRY_DIRS = ("outbox", "spool")
+MUTEX_POLL_S = 0.005
 PUBLISH_SUFFIX = ".json"
 TMP_PREFIX = ".tmp-"
 
 
 class SeatError(Exception):
+    pass
+
+
+class SeatBusyError(SeatError):
     pass
 
 
@@ -163,6 +166,22 @@ def read_published(directory: pathlib.Path) -> DirView:
     return DirView(items=tuple(items), shadowed=tuple(shadowed), invalid=invalid)
 
 
+def lock_exclusive(descriptor: int, wait_s: float | None) -> None:
+    if wait_s is None:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise SeatBusyError("the seat directory is busy") from None
+            time.sleep(MUTEX_POLL_S)
+        else:
+            return
+
+
 class SeatDir:
     def __init__(
         self,
@@ -195,10 +214,15 @@ class SeatDir:
         return self.spool.is_dir() and self.outbox.is_dir()
 
     @contextlib.contextmanager
-    def mutex(self) -> Iterator[None]:
+    def mutex(self, wait_s: float | None = None) -> Iterator[None]:
         if self._mutex_depth == 0:
-            self._mutex_fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            fcntl.flock(self._mutex_fd, fcntl.LOCK_EX)
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                lock_exclusive(descriptor, wait_s)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            self._mutex_fd = descriptor
         self._mutex_depth += 1
         try:
             yield

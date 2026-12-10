@@ -1,6 +1,11 @@
+from collections.abc import Callable, Container, Mapping
+
 from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, STATE_READ, Envelope, receipt_envelope
+from qd_cli.home import HomeStoreError
 from qd_cli.journal import ANSWER, DONE, READ, Journal, JournalState
 from qd_cli.seat_dir import DirView, Published, SeatDir
+
+Send = Callable[[Mapping[str, object]], None]
 
 
 def record(journal: Journal, state: JournalState, verb: str, gen: int, *args: str) -> None:
@@ -15,7 +20,7 @@ def resolved(envelope: Envelope, state: JournalState) -> bool:
 
 
 def pending_items(view: DirView, state: JournalState, gen: int) -> list[Published]:
-    handled = state.offered_in(gen) | state.read_in(gen)
+    handled = state.offered_in(gen) | state.read_in(gen) | state.capped_ids(gen)
     return [item for item in view.items if not resolved(item.envelope, state) and item.envelope.id not in handled]
 
 
@@ -42,6 +47,25 @@ def recover_answers(seat: SeatDir, journal: Journal, state: JournalState) -> Non
     for item in seat.list_outbox().items:
         if item.envelope.answers:
             record_reply_answers(journal, state, item.envelope)
+
+
+def flush_outbox(seat: SeatDir, journal: Journal, send: Send, only: Container[str] | None = None) -> bool:
+    view = seat.list_outbox()
+    queued = [item for item in view.items if only is None or item.envelope.id in only]
+    if not queued:
+        return True
+    state = journal.load()
+    for item in queued:
+        try:
+            send(item.envelope.raw)
+        except HomeStoreError:
+            return False
+        record_reply_answers(journal, state, item.envelope)
+        seat.remove_published(item.path)
+        for copy in view.shadowed:
+            if copy.envelope.id == item.envelope.id:
+                seat.remove_published(copy.path)
+    return True
 
 
 def confirm_read(seat: SeatDir, journal: Journal, state: JournalState, gen: int, msg_id: str, at_unix: int) -> None:

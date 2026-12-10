@@ -9,7 +9,7 @@
 - Local backlog first: a notice in `spool/` wakes the agent even when the home store is down.
 - An offer whose invocation was cancelled or failed wakes the agent again, at most three times per message.
 - Routine notices wait 3 s to batch; a chat message or an urgent notice wakes at once.
-- Outbox drain and home store fetch with 1 s to 60 s backoff, without exiting.
+- Outbox drain and home store fetch with 1 s to 60 s backoff, without exiting, on a thread of their own: a home store that hangs delays neither the local wake nor `beat`.
 - `beat` touched every 5 s; `qd seat status` reports `up`, `down`, `unconfirmed` or `restarting`.
 
 ## How to get to it (user POV)
@@ -31,7 +31,7 @@ Proof: the first status shows `"waiter":"up"` and `"lock":{"current_gen":true,..
 
 ## Gotchas
 
-- With no `owner` file, or a dead owner process, the waiter exits `0` and prints nothing. Run `SessionStart` or `PreInvocation` first.
+- At startup, with no `owner` file or a dead owner process, the waiter takes the live runtime it runs under as owner and bumps `gen`. With no live runtime it prints `OWNER_STALE` on standard error and exits `2`. An armed waiter whose owner dies later exits `0` and prints nothing. Run `SessionStart` or `PreInvocation` first.
 - Pending items already offered in the current `gen` do not wake the waiter again, unless that invocation ended in `inv_failed`; then the waiter wakes for it until the message has been fenced three times. Use a new message id for each wake you want to see.
 - `--coalesce-s` and `--poll-s` exist for tests; the defaults are 3 s and 1 s.
 - A waiter that cannot take the lock within 1.5 s exits `75` and prints nothing on standard output.

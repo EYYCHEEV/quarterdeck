@@ -3,6 +3,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -21,6 +22,8 @@ TLC_METADIR = "/tmp/qd-tlc"
 TLC_CLEAN = "Model checking completed. No error has been found."
 TLC_VIOLATED = "Invariant OwedClearedOnlyWithDurableReply is violated."
 TOOL_MISSING = 127
+IGNORE_FILE = ".gitleaksignore"
+NO_IGNORE_FILE = "no-gitleaksignore"
 
 
 @dataclass(frozen=True)
@@ -76,12 +79,16 @@ def types(root: pathlib.Path) -> Outcome:
 
 
 def dead_code(root: pathlib.Path) -> Outcome:
-    return run(root, (*VULTURE, *TYPE_TARGETS, "--min-confidence", "80"))
+    return run(root, (*VULTURE, *TYPE_TARGETS, "--min-confidence", "60"))
 
 
 def secrets(root: pathlib.Path) -> Outcome:
+    if (root / IGNORE_FILE).exists() or (root / IGNORE_FILE).is_symlink():
+        return Outcome(1, f"{IGNORE_FILE}: gitleaks always reads this file, so this repository keeps none; remove it")
     command = ("gitleaks", "detect", "--source", ".", "--no-git", "--config", "tools/ci/gitleaks.toml")
-    return run(root, (*command, "--redact", "--exit-code", "1", "--no-banner", "--verbose"))
+    with tempfile.TemporaryDirectory(prefix="qd-gitleaks-") as empty:
+        strict = ("--ignore-gitleaks-allow", "--gitleaks-ignore-path", str(pathlib.Path(empty) / NO_IGNORE_FILE))
+        return run(root, (*command, *strict, "--redact", "--exit-code", "1", "--no-banner", "--verbose"))
 
 
 def contracts(root: pathlib.Path) -> Outcome:

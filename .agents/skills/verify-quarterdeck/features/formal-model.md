@@ -4,8 +4,9 @@
 
 ## Sub-features
 
-- Safety: `SingleWaiterPerGen`, `NoLostMessage`, `NoDuplicateConfirmedInGen`, `NoFalseReadOnFailedInv`, `MonotonicReceipts`, `OwedClearedOnlyWithDurableReply`, `MonotonicGen`.
+- Safety: `SingleWaiterPerGen`, `NoLostMessage`, `NoDuplicateConfirmedInGen`, `NoFalseReadOnFailedInv`, `MonotonicReceipts`, `OwedClearedOnlyWithDurableReply`, `MonotonicGen`, and the action property `NoOfferPastCap`.
 - Liveness: `EventuallyDelivered`, `EventuallyResolvedOrFenced`, under the fairness listed in `formal/CODE_MAPPING.md`.
+- `formal/SpoolWaiterReceiptsCap.cfg`: the same model with one more fault, the run in which an offer past the fence cap is reachable. About 55 s; not part of `check_static.py`.
 - A table from every variable and action to its Python function.
 
 ## How to get to it (user POV)

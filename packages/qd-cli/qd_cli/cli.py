@@ -16,10 +16,10 @@ from qd_cli.home import home_from
 from qd_cli.hooks import HOOKS, HookContext, run_hook
 from qd_cli.journal import Journal, JournalError
 from qd_cli.procinfo import system_table
-from qd_cli.reply import mark_read, owed, reply
+from qd_cli.reply import flush_reads, mark_read, owed, reply
 from qd_cli.seat_dir import Grace, SeatDir, SeatError, resolve_seat_path
 from qd_cli.status import seat_status
-from qd_cli.waiter import SystemClock, Waiter, WaiterConfig
+from qd_cli.waiter import EXIT_OWNER_STALE, OWNER_STALE, SystemClock, Waiter, WaiterConfig
 
 EXIT_USAGE = 2
 DEFAULT_LEDGER = "00000000-0000-4000-8000-000000000000"
@@ -94,7 +94,10 @@ def cmd_arm(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, stop_waiting)
     config = WaiterConfig(poll_s=args.poll_s, coalesce_s=args.coalesce_s)
     home = home_from(os.environ, args.home_dir)
-    return Waiter(seat, journal, home, system_table(), SystemClock(), config, sys.stdout).run()
+    code = Waiter(seat, journal, home, system_table(), SystemClock(), config, sys.stdout, os.environ).run()
+    if code == EXIT_OWNER_STALE:
+        sys.stderr.write(f"{OWNER_STALE}\n")
+    return code
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -147,7 +150,8 @@ def cmd_read(args: argparse.Namespace) -> int:
     seat, journal = open_ready_seat(args)
     wanted = [msg_id for raw in args.ids for msg_id in tokens(raw)]
     missing = mark_read(seat, journal, wanted, int(time.time()))
-    emit({"missing": missing, "read": [msg_id for msg_id in wanted if msg_id not in missing]})
+    flushed = flush_reads(seat, journal, home_from(os.environ, args.home_dir), wanted)
+    emit({"flushed": flushed, "missing": missing, "read": [msg_id for msg_id in wanted if msg_id not in missing]})
     return 1 if missing else 0
 
 
@@ -223,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     answer.add_argument("--client-id")
     answer.add_argument("body", nargs="+", help="the reply text, or - to read it from standard input")
     answer.set_defaults(handler=cmd_reply)
-    read = commands.add_parser("read", parents=shared)
+    read = commands.add_parser("read", parents=[*shared, home_options()])
     read.add_argument("ids", nargs="+")
     read.set_defaults(handler=cmd_read)
     commands.add_parser("owed", parents=shared).set_defaults(handler=cmd_owed)

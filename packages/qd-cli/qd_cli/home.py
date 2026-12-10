@@ -2,8 +2,9 @@ import hashlib
 import json
 import os
 import pathlib
-from collections.abc import Mapping
-from typing import Protocol
+import threading
+from collections.abc import Callable, Mapping
+from typing import Generic, Protocol, TypeVar
 
 from qd_cli.contracts import canonical_json
 from qd_cli.seat_dir import FILE_MODE, PUBLISH_SUFFIX, fsync_dir, publish_order, write_all
@@ -11,6 +12,9 @@ from qd_cli.seat_dir import FILE_MODE, PUBLISH_SUFFIX, fsync_dir, publish_order,
 TO_SEAT = "to-seat"
 FROM_SEAT = "from-seat"
 HOME_DIR_ENV = "QD_HOME_DIR"
+INLINE_FLUSH_S = 2.0
+
+Result = TypeVar("Result")
 
 
 class HomeStoreError(Exception):
@@ -21,6 +25,41 @@ class HomeStore(Protocol):
     def fetch(self) -> list[dict[str, object]]: ...
 
     def send(self, item: Mapping[str, object]) -> None: ...
+
+
+class HomeCall(Generic[Result]):
+    def __init__(self, job: Callable[[], Result], patience_s: float) -> None:
+        self._patience_s = patience_s
+        self._finished = threading.Event()
+        self._results: list[Result] = []
+        self._errors: list[BaseException] = []
+        threading.Thread(target=self._run, args=(job,), daemon=True).start()
+
+    def _run(self, job: Callable[[], Result]) -> None:
+        try:
+            self._results.append(job())
+        except BaseException as error:
+            self._errors.append(error)
+            if not isinstance(error, HomeStoreError):
+                raise
+        finally:
+            self._finished.set()
+
+    def ready(self) -> bool:
+        patience, self._patience_s = self._patience_s, 0.0
+        return self._finished.wait(patience)
+
+    def result(self) -> Result:
+        if self._errors:
+            raise self._errors[0]
+        return self._results[0]
+
+
+def send_within(home: HomeStore, item: Mapping[str, object], patience_s: float) -> None:
+    call = HomeCall(lambda: home.send(item), patience_s)
+    if not call.ready():
+        raise HomeStoreError("the home store did not answer in time")
+    call.result()
 
 
 class OfflineHomeStore:

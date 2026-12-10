@@ -7,7 +7,7 @@
 - `qd reply --to id1,id2 <text>` records exactly those ids in `answers[]`.
 - Without `--to`, `answers[]` is filled in only when exactly one unanswered Captain message was offered in the open turn; with none or several it stays empty and a hint goes to standard error.
 - The reply file is committed to `outbox/` before `answer <gen> <msg_id> <client_id>` is journaled; a crash in between is repaired from the outbox.
-- `qd read <ids>` writes a `read` receipt then the `read` line for chat, and `done` for a notice.
+- `qd read <ids>` writes a `read` receipt then the `read` line for chat, and `done` for a notice. With a home store set it sends those receipts at once and prints `"flushed":true`.
 - `qd owed` lists Captain messages in the spool with no `answer` line.
 
 ## How to get to it (user POV)
@@ -31,7 +31,7 @@ Proof: the first `qd owed` prints `{"owed":["m-1"]}`; the reply prints `{"answer
 ## Gotchas
 
 - With no home store configured (`QD_HOME_DIR` or `--home-dir`), `"flushed"` is `false` and the reply waits in `outbox/` for a waiter with a home store. That is the offline path, not a failure.
-- `--to` takes chat ids as given, even ones not in the spool. A wrong id clears nothing locally. An id that names a fleet notice is refused with exit `2` and nothing is written.
-- `qd read` exits `1` and lists ids it could not find under `missing`.
+- `--to` takes chat ids as given, even ones not in the spool. A wrong id clears nothing locally. An id that names a fleet notice is refused with exit `2` and nothing is written, also after the notice was marked `done` and left `spool/`.
+- `qd read` exits `1` and lists ids it could not find under `missing`. Without a home store `"flushed"` is `false` and the receipts wait in `outbox/`.
 - A fleet notice never appears in `answers[]`.
 - A chat answered inside the invocation that offered it leaves `spool/` at once; its `read` receipt and `read` line still follow at `PostInvocation` or `Stop`, after the `answer` line.

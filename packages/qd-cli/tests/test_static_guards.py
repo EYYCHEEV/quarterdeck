@@ -116,6 +116,10 @@ class StaticGuardTest(unittest.TestCase):
         self.plant(PLANTED, "def planted() -> int:\n    return 1\n    raise RuntimeError\n")
         self.assert_caught("dead-code", "planted.py:3", "unreachable code")
 
+    def test_a_planted_unused_private_function_is_caught(self) -> None:
+        self.plant(PLANTED, "def _planted_unused() -> None:\n    pass\n")
+        self.assert_caught("dead-code", "planted.py:1", "unused function '_planted_unused'")
+
     def test_a_planted_secret_token_is_caught_and_redacted(self) -> None:
         token = planted_token()
         self.plant("packages/qd-cli/qd_cli/planted_settings.py", f'ACCESS = "{token}"\n')
@@ -124,6 +128,23 @@ class StaticGuardTest(unittest.TestCase):
         self.assertIn("check_static: secrets: FAIL", done.stdout)
         self.assertIn("planted_settings.py", done.stdout)
         self.assertNotIn(token, done.stdout)
+
+    def test_an_inline_allow_marker_does_not_hide_a_planted_secret(self) -> None:
+        token = planted_token()
+        self.plant("packages/qd-cli/qd_cli/planted_settings.py", f'ACCESS = "{token}"  {HASH} gitleaks:allow\n')
+        done = self.check("--secrets")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("check_static: secrets: FAIL", done.stdout)
+        self.assertIn("planted_settings.py", done.stdout)
+        self.assertNotIn(token, done.stdout)
+
+    def test_an_ignore_file_does_not_hide_a_planted_secret(self) -> None:
+        name = "packages/qd-cli/qd_cli/planted_settings.py"
+        self.plant(name, f'ACCESS = "{planted_token()}"\n')
+        self.plant(".gitleaksignore", f"{name}:github-pat:1\n")
+        self.assert_caught("secrets", ".gitleaksignore")
+        (self.copy / ".gitleaksignore").unlink()
+        self.assert_caught("secrets", "planted_settings.py")
 
     def test_a_tampered_contract_is_caught(self) -> None:
         path = self.copy / CONTRACTS / "seat-notice-1.json"

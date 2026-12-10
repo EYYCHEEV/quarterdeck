@@ -294,7 +294,7 @@ class Validators(unittest.TestCase):
 
     def test_seat_dir_contract_accepts_only_the_agreed_layout(self):
         layout = json.loads(SEAT_DIR_BYTES)
-        self.assertEqual(contracts.validate_seat_dir_contract(layout), [])
+        self.assertEqual(contracts.contract_problems("seat-dir-1.json", layout), [])
         for name, value in (
             ("format", "seat-dir/2"),
             ("mode_dir", "0755"),
@@ -307,9 +307,10 @@ class Validators(unittest.TestCase):
         ):
             with self.subTest(name=name, value=value):
                 self.assertEqual(
-                    contracts.validate_seat_dir_contract({**layout, name: value}), [f"seat-dir/1: bad value for {name}"]
+                    contracts.contract_problems("seat-dir-1.json", {**layout, name: value}),
+                    [f"seat-dir-1.json: bad value for {name}"],
                 )
-        self.assertEqual(contracts.validate_seat_dir_contract([]), ["seat-dir/1: not an object"])
+        self.assertEqual(contracts.contract_problems("seat-dir-1.json", []), ["seat-dir-1.json: not an object"])
 
 
 class TamperedCopies(unittest.TestCase):

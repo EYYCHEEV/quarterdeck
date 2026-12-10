@@ -75,12 +75,12 @@ HandoffOk(g, i) == /\ <<g, i>> \in transcript
 Unfinished == {m \in spool : OfferedInGen(m) /\ ~ConfirmedInGen(m) /\ ~Completed(m)}
 Confirmable == {m \in Unfinished : \E i \in OfferInvs(m) : HandoffOk(gen, i)}
 Fenceable == (Unfinished \ Confirmable) \ unconfirmed
-Inject == {m \in spool : ~Completed(m) /\ ~OfferedInGen(m)}
+Inject == {m \in spool : ~Completed(m) /\ ~OfferedInGen(m) /\ m \notin unconfirmed}
 Backlog == {m \in spool :
               /\ ~Completed(m)
+              /\ m \notin unconfirmed
               /\ \/ ~OfferedInGen(m)
-                 \/ /\ m \notin unconfirmed
-                    /\ \E i \in OfferInvs(m) : MarkedFailed(gen, i)}
+                 \/ \E i \in OfferInvs(m) : MarkedFailed(gen, i)}
 
 Seen(m) == m \in handedOff \/ \E f \in journal.offer : f[3] = m /\ <<f[1], f[2]>> \in transcript
 QueuedAnswers == UNION outbox.reply
@@ -162,8 +162,9 @@ SessionStart ==
   /\ owner' = owner + 1
   /\ phase' = "idle"
   /\ wake' = TRUE
+  /\ unconfirmed' = {}
   /\ UNCHANGED <<homeVars, spoolVars, outbox, grace, waiterVars,
-                 confirming, replyPend, handedOff, used, fenceVars>>
+                 confirming, replyPend, handedOff, used, fences>>
 
 WaiterArm(w) ==
   /\ phase = "idle"
@@ -281,13 +282,9 @@ FenceOffers ==
   /\ confirming = NoMsg
   /\ Confirmable = {}
   /\ Fenceable # {}
-  /\ IF \E m \in Fenceable : fences[m] < MaxFence
-       THEN BumpGen
-       ELSE UNCHANGED <<gen, genMax, inv, journal, transcript, outcome>>
-  /\ fences' = [m \in Msgs |-> IF m \in Fenceable /\ fences[m] < MaxFence
-                                 THEN fences[m] + 1
-                                 ELSE fences[m]]
-  /\ unconfirmed' = unconfirmed \cup {m \in Fenceable : fences[m] >= MaxFence}
+  /\ BumpGen
+  /\ fences' = [m \in Msgs |-> IF m \in Fenceable THEN fences[m] + 1 ELSE fences[m]]
+  /\ UNCHANGED unconfirmed
   /\ UNCHANGED <<homeVars, spoolVars, outbox, owner, grace, waiterVars,
                  phase, wake, confirming, replyPend, handedOff, used>>
 
@@ -325,8 +322,9 @@ PreInvocationOffer ==
           /\ journal' = [journal EXCEPT !.offer = @ \cup offers]
           /\ used' = [used EXCEPT !.crash = @ + 1]
           /\ UNCHANGED <<transcript, outcome, phase, wake>>
+  /\ unconfirmed' = unconfirmed \cup {m \in Inject : fences[m] >= MaxFence}
   /\ UNCHANGED <<homeVars, spoolVars, outbox, gen, genMax, owner, grace, waiterVars,
-                 confirming, replyPend, handedOff, fenceVars>>
+                 confirming, replyPend, handedOff, fences>>
 
 InvocationComplete ==
   /\ phase = "running"
@@ -421,8 +419,9 @@ GraceRestart ==
   /\ waiterGen' = [w \in Waiters |-> NotArmed]
   /\ lock' = [lock EXCEPT !.holder = NoWaiter]
   /\ used' = [used EXCEPT !.restart = @ + 1]
+  /\ unconfirmed' = {}
   /\ UNCHANGED <<homeVars, spoolVars, outbox, owner, confirming, replyPend,
-                 handedOff, fenceVars>>
+                 handedOff, fences>>
 
 SpoolGC ==
   /\ \E m \in spool : Completed(m)
@@ -582,6 +581,10 @@ MonotonicGen ==
 
 GraceHeldUntilLock ==
   grace => \A w \in Waiters : ~Armed(w)
+
+NoOfferPastCap ==
+  [][\A m \in unconfirmed :
+       m \in unconfirmed' => \A f \in journal'.offer \ journal.offer : f[3] # m]_vars
 
 HandoffResolved(m) ==
   \/ Completed(m)

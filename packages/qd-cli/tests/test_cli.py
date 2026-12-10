@@ -1,3 +1,6 @@
+import contextlib
+import fcntl
+import io
 import json
 import os
 import pathlib
@@ -8,10 +11,12 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
 import support
+from qd_cli import VERSION, cli
 from qd_cli.contracts import default_contracts_dir
 from qd_cli.procinfo import process_start_time, system_table
 
@@ -144,6 +149,20 @@ class SeatCommandsTest(CliCase):
         self.assertEqual(tampered.returncode, 1)
         self.assertIn("seat-notice-1.json", tampered.stdout)
 
+    def test_the_launcher_never_writes_bytecode_into_the_checkout(self) -> None:
+        copy = self.tmp / "package"
+        for name in ("bin", "qd_cli"):
+            shutil.copytree(support.PACKAGE_ROOT / name, copy / name, ignore=shutil.ignore_patterns("__pycache__"))
+        done = subprocess.run(
+            [str(copy / "bin" / "qd"), "--version"],
+            capture_output=True,
+            text=True,
+            env={"PATH": self.env["PATH"]},
+            check=False,
+        )
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, f"qd {VERSION}\n", ""))
+        self.assertEqual(sorted(copy.rglob("__pycache__")), [])
+
 
 class HookCommandTest(CliCase):
     def transcript(self, reply: dict[str, object]) -> str:
@@ -153,7 +172,8 @@ class HookCommandTest(CliCase):
         with path.open("a", encoding="utf-8") as handle:
             for step in steps:
                 content = support.TRANSCRIPT_WRAP.format(text=step["systemMessage"]["systemMessage"])
-                handle.write(json.dumps({"type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": content}) + "\n")
+                row = {"type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "status": "DONE", "content": content}
+                handle.write(json.dumps(row) + "\n")
         return str(path)
 
     def test_a_whole_agy_turn_through_the_real_command(self) -> None:
@@ -173,7 +193,7 @@ class HookCommandTest(CliCase):
         journal = (self.seat_dir / "journal").read_text(encoding="utf-8").splitlines()
         self.assertEqual(
             [line.split(" ")[0] for line in journal],
-            ["turn_open", "offer", "offer", "read", "done", "answer", "turn_close"],
+            ["turn_open", "offer", "offer", "inv_ok", "read", "done", "answer", "turn_close"],
         )
         status = self.status()
         self.assertEqual(status["owed"], [])
@@ -193,6 +213,22 @@ class HookCommandTest(CliCase):
         broken = self.qd("seat", "hook", "Stop", "--seat-dir", str(blocked / "seat"), stdin="{}")
         self.assertEqual((broken.returncode, broken.stdout), (0, "{}\n"))
         self.assertEqual(self.qd("seat", "hook", "Unknown", stdin="{}").returncode, 2)
+
+    def test_a_contended_seat_answers_empty_inside_the_hook_budget(self) -> None:
+        self.hook("SessionStart")
+        holder = os.open(self.seat_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        timings = []
+        for event in HOOK_EVENTS:
+            started = time.monotonic()
+            done = self.qd("seat", "hook", event, stdin='{"invocationNum": 0, "terminationReason": "NO_TOOL_CALL"}')
+            timings.append(time.monotonic() - started)
+            self.assertEqual((done.returncode, done.stdout), (0, "{}\n"))
+            self.assertEqual(done.stderr, f"qd: hook {event} failed: SeatBusyError\n")
+        self.assertLess(min(timings), HOOK_BUDGET_S, timings)
+        self.assertLess(max(timings), 5 * HOOK_BUDGET_S, timings)
+        self.assertEqual(self.status()["gen"], 1)
 
     def test_the_owner_is_found_by_the_ancestor_walk_past_the_shell(self) -> None:
         env = {name: value for name, value in self.env.items() if not name.startswith("QD_OWNER")}
@@ -298,6 +334,38 @@ class ArmCommandTest(CliCase):
         self.wait_for(lambda: self.lock()["pid"] == fresh.pid and self.lock()["current_gen"], "the takeover")
         self.assertEqual(self.lock()["gen"], 2)
 
+    def test_arm_rebinds_a_dead_recorded_owner_to_the_live_runtime_and_stays_armed(self) -> None:
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait(timeout=10)
+        dead = {"pid": gone.pid, "runtime": "agy", "start_time": "0"}
+        (self.seat_dir / "owner").write_text(json.dumps(dead) + "\n", encoding="utf-8")
+        self.assertFalse(self.status()["owner"]["alive"])
+        waiter = self.spawn_arm()
+        self.wait_for(lambda: self.lock()["current_gen"], "the waiter to hold the lock")
+        status = self.status()
+        self.assertEqual((status["owner"]["pid"], status["owner"]["alive"]), (os.getpid(), True))
+        self.assertEqual((status["gen"], status["lock"]["gen"], status["waiter"]), (2, 2, "up"))
+        time.sleep(0.3)
+        self.assertIsNone(waiter.poll())
+        waiter.send_signal(signal.SIGTERM)
+        self.assertEqual(waiter.communicate(timeout=10), ("", ""))
+        self.assertEqual(waiter.returncode, 0)
+
+    def test_arm_with_no_live_runtime_owner_prints_owner_stale_and_exits_two(self) -> None:
+        for name in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, name, signal.getsignal(name))
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.env, clear=True),
+            mock.patch.object(cli, "system_table", return_value=support.FakeTable()),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = cli.main(["seat", "arm", "--poll-s", "0.05"])
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (2, "", "OWNER_STALE\n"))
+        status = self.status()
+        self.assertEqual((status["gen"], status["lock"]["held"], status["waiter"]), (1, False, "down"))
+
     def test_the_directory_home_store_round_trip(self) -> None:
         for folder in ("to-seat", "from-seat"):
             (self.home / folder).mkdir(parents=True)
@@ -333,9 +401,19 @@ class ArmCommandTest(CliCase):
         self.ok("seat", "enqueue", "--kind", "fleet_notice", "--id", "n-1", "--text", "x")
         done = self.qd("read", "m-1,n-1", "m-9")
         self.assertEqual(done.returncode, 1)
-        self.assertEqual(json.loads(done.stdout), {"missing": ["m-9"], "read": ["m-1", "n-1"]})
+        self.assertEqual(json.loads(done.stdout), {"flushed": False, "missing": ["m-9"], "read": ["m-1", "n-1"]})
         self.assertEqual(self.ok("owed"), {"owed": ["m-1"]})
         self.assertEqual(self.status()["spool"]["total"], 1)
+        self.assertEqual(self.status()["outbox"], {"receipts": 1, "replies": 0, "total": 1})
+
+    def test_read_command_flushes_its_receipt_inline_when_the_home_store_is_reachable(self) -> None:
+        (self.home / "from-seat").mkdir(parents=True)
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "x")
+        done = self.ok("read", "m-1", "--home-dir", str(self.home))
+        self.assertEqual(done, {"flushed": True, "missing": [], "read": ["m-1"]})
+        sent = [json.loads(path.read_text(encoding="utf-8")) for path in (self.home / "from-seat").glob("*.json")]
+        self.assertEqual([(item["kind"], item["state"], item["msg_id"]) for item in sent], [("receipt", "read", "m-1")])
+        self.assertEqual(self.status()["outbox"], {"receipts": 0, "replies": 0, "total": 0})
 
 
 if __name__ == "__main__":
