@@ -1,0 +1,23 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "reference:html_proof_scripts",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "seat_bot-a",
+      "content": "<html><b",
+      "name": "proof.png",
+      "op": "media_put",
+      "realm": "realm-seat_bot-a"
+    },
+    {
+      "actor": "captain",
+      "op": "media_get",
+      "realm": "realm-seat_bot-a",
+      "sha256": "$blob:proof.png"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "html_inert:script-src",
+  "source_case": "malformed-png-extension-html"
+}

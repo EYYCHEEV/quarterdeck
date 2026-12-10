@@ -1,0 +1,28 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "reference:html_proof_scripts",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "seat_bot-a",
+      "content": "<!doctype html><ht",
+      "name": "proof.html",
+      "op": "media_put",
+      "realm": "realm-seat_bot-a"
+    },
+    {
+      "actor": "captain",
+      "expect": {
+        "headers": {
+          "content-security-policy": "sandbox; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
+        }
+      },
+      "op": "media_get",
+      "realm": "realm-seat_bot-a",
+      "sha256": "$blob:proof.html"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:media_get",
+  "source_case": "inject-script-html-proof"
+}

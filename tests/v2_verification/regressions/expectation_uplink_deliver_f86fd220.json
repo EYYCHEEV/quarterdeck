@@ -1,0 +1,22 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "reference:accept_unsigned_card_resolve",
+  "mutation": "",
+  "ops": [
+    {
+      "expect": {
+        "code": "unsigned"
+      },
+      "forge": {
+        "$forge": {
+          "ask": "a43",
+          "fleet": "main"
+        }
+      },
+      "op": "uplink_deliver"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:uplink_deliver",
+  "source_case": "spoof-unsigned-uplink-envelope"
+}
