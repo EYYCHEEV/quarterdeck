@@ -1,0 +1,28 @@
+{
+  "quarterdeck-seat": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "qd seat hook SessionStart --runtime agy"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "qd seat hook PreInvocation --runtime agy"
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "qd seat hook PostInvocation --runtime agy"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "qd seat hook Stop --runtime agy"
+      }
+    ]
+  }
+}

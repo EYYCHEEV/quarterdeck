@@ -1,0 +1,71 @@
+from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, STATE_READ, Envelope, receipt_envelope
+from qd_cli.journal import ANSWER, DONE, READ, Journal, JournalState
+from qd_cli.seat_dir import DirView, Published, SeatDir
+
+
+def record(journal: Journal, state: JournalState, verb: str, gen: int, *args: str) -> None:
+    journal.append(verb, gen, *args)
+    state.apply(verb, gen, list(args))
+
+
+def resolved(envelope: Envelope, state: JournalState) -> bool:
+    if envelope.kind == KIND_CHAT:
+        return envelope.id in state.answered
+    return envelope.id in state.done
+
+
+def pending_items(view: DirView, state: JournalState, gen: int) -> list[Published]:
+    handled = state.offered_in(gen) | state.read_in(gen)
+    return [item for item in view.items if not resolved(item.envelope, state) and item.envelope.id not in handled]
+
+
+def wake_items(view: DirView, state: JournalState, gen: int) -> list[Published]:
+    retry = state.retry_ids(gen)
+    return [*pending_items(view, state, gen), *(item for item in view.items if item.envelope.id in retry)]
+
+
+def owed_ids(view: DirView, state: JournalState) -> list[str]:
+    return [
+        item.envelope.id
+        for item in view.items
+        if item.envelope.kind == KIND_CHAT and not resolved(item.envelope, state)
+    ]
+
+
+def record_reply_answers(journal: Journal, state: JournalState, reply: Envelope) -> None:
+    for msg_id in reply.answers:
+        if reply.client_id not in state.answered.get(msg_id, set()):
+            record(journal, state, ANSWER, reply.gen, msg_id, reply.client_id)
+
+
+def recover_answers(seat: SeatDir, journal: Journal, state: JournalState) -> None:
+    for item in seat.list_outbox().items:
+        if item.envelope.answers:
+            record_reply_answers(journal, state, item.envelope)
+
+
+def confirm_read(seat: SeatDir, journal: Journal, state: JournalState, gen: int, msg_id: str, at_unix: int) -> None:
+    if (gen, msg_id) in state.read:
+        return
+    receipt = receipt_envelope(STATE_READ, msg_id, seat.seat_id, gen, at_unix)
+    if receipt["id"] not in {item.envelope.id for item in seat.list_outbox().items}:
+        seat.publish_outbox(receipt)
+    record(journal, state, READ, gen, msg_id)
+
+
+def finish_offer(
+    seat: SeatDir, journal: Journal, state: JournalState, gen: int, envelope: Envelope, at_unix: int
+) -> None:
+    if envelope.kind == KIND_NOTICE:
+        if envelope.id not in state.done:
+            record(journal, state, DONE, gen, envelope.id)
+        return
+    confirm_read(seat, journal, state, gen, envelope.id, at_unix)
+
+
+def gc_spool(seat: SeatDir, state: JournalState) -> int:
+    view = seat.list_spool()
+    removable = [item for item in (*view.items, *view.shadowed) if resolved(item.envelope, state)]
+    for item in removable:
+        seat.remove_published(item.path)
+    return len(removable)

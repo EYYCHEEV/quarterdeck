@@ -1,0 +1,342 @@
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
+
+import support
+from qd_cli.contracts import default_contracts_dir
+from qd_cli.procinfo import process_start_time, system_table
+
+HOOK_BUDGET_S = 0.2
+NETWORK_MODULES = ("socket", "ssl", "http.client", "urllib.request", "asyncio")
+HOOK_EVENTS = ("SessionStart", "PreInvocation", "PostInvocation", "Stop")
+
+
+class CliCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="qd-cli-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.seat_dir = self.tmp / "seats" / "bot-a"
+        self.home = self.tmp / "home"
+        start = process_start_time(system_table(), os.getpid())
+        assert start is not None
+        self.env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.tmp),
+            "QD_SEAT": "bot-a",
+            "QD_SEAT_DIR": str(self.seat_dir),
+            "QD_OWNER_PID": str(os.getpid()),
+            "QD_OWNER_START": start,
+        }
+        self.children: list[subprocess.Popen[str]] = []
+        self.addCleanup(self.reap)
+
+    def reap(self) -> None:
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+            child.communicate()
+
+    def qd(self, *args: str, stdin: str = "", env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        command = [sys.executable, "-B", str(support.QD), *args]
+        return subprocess.run(command, input=stdin, capture_output=True, text=True, env=env or self.env, check=False)
+
+    def ok(self, *args: str, stdin: str = "") -> dict[str, object]:
+        done = self.qd(*args, stdin=stdin)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        value = json.loads(done.stdout)
+        assert isinstance(value, dict)
+        return value
+
+    def spawn_arm(self, *args: str) -> subprocess.Popen[str]:
+        command = [sys.executable, "-B", str(support.QD), "seat", "arm", "--poll-s", "0.05", *args]
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+        self.children.append(child)
+        return child
+
+    def wait_for(self, predicate: object, what: str) -> None:
+        assert callable(predicate)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail(f"timed out waiting for {what}")
+
+    def status(self) -> dict[str, object]:
+        return self.ok("seat", "status")
+
+    def lock(self) -> dict[str, object]:
+        lock = self.status()["lock"]
+        assert isinstance(lock, dict)
+        return lock
+
+    def hook(self, event: str, **payload: object) -> dict[str, object]:
+        return self.ok("seat", "hook", event, stdin=json.dumps(payload))
+
+
+class SeatCommandsTest(CliCase):
+    def test_init_status_and_enqueue(self) -> None:
+        made = self.ok("seat", "init")
+        self.assertEqual(made, {"gen": 0, "seat_dir": str(self.seat_dir), "seat_id": "bot-a"})
+        self.assertEqual(
+            self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "hi")["id"], "m-1"
+        )
+        self.ok("seat", "enqueue", "--kind", "fleet_notice", "--id", "n-1", "--text", "Decision needed", "--urgent")
+        status = self.status()
+        self.assertEqual(status["spool"], {"invalid": 0, "pending": 2, "total": 2, "urgent": 2})
+        self.assertEqual(status["waiter"], "down")
+        self.assertEqual(status["owed"], ["m-1"])
+        raw = self.qd("seat", "status").stdout
+        self.assertEqual(raw, json.dumps(status, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def test_usage_errors_exit_two_without_touching_a_seat(self) -> None:
+        bare = {"PATH": self.env["PATH"], "HOME": str(self.tmp)}
+        self.assertEqual(self.qd("seat", "status", env=bare).returncode, 2)
+        self.assertEqual(self.qd("seat", "status").returncode, 2)
+        self.assertEqual(self.qd("seat", "init", "--seat", "../escape", env=bare).returncode, 2)
+        bad = self.qd("seat", "enqueue", "--kind", "captain_chat", "--id", "bad id", "--text", "x")
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(os.listdir(self.seat_dir / "spool"), [])
+
+    def test_seats_root_and_module_entrypoint(self) -> None:
+        env = {
+            "PATH": self.env["PATH"],
+            "QD_SEATS_DIR": str(self.tmp / "root"),
+            "PYTHONPATH": str(support.PACKAGE_ROOT),
+        }
+        done = subprocess.run(
+            [sys.executable, "-B", "-m", "qd_cli", "seat", "init", "--seat", "bot-b"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["seat_dir"], str(self.tmp / "root" / "bot-b"))
+        self.assertTrue((self.tmp / "root" / "bot-b" / "spool").is_dir())
+
+    def test_grace_bumps_gen_and_reports_restarting(self) -> None:
+        self.ok("seat", "init")
+        made = self.ok("seat", "grace", "--seconds", "45")
+        self.assertEqual(made["gen"], 1)
+        self.assertEqual(self.status()["waiter"], "restarting")
+        self.assertEqual(self.ok("seat", "grace", "--clear"), {"gen": 1, "grace": None})
+        self.assertEqual(self.status()["waiter"], "down")
+
+    def test_contracts_verify(self) -> None:
+        clean = self.qd("contracts", "verify")
+        self.assertEqual(clean.returncode, 0, clean.stdout)
+        self.assertEqual(clean.stdout, "contracts: 0 problem(s) in 8 contract files\n")
+        copy = self.tmp / "contracts"
+        shutil.copytree(default_contracts_dir(), copy)
+        with (copy / "seat-notice-1.json").open("a", encoding="utf-8") as handle:
+            handle.write(" ")
+        tampered = self.qd("contracts", "verify", "--dir", str(copy))
+        self.assertEqual(tampered.returncode, 1)
+        self.assertIn("seat-notice-1.json", tampered.stdout)
+
+
+class HookCommandTest(CliCase):
+    def transcript(self, reply: dict[str, object]) -> str:
+        path = self.tmp / "transcript.jsonl"
+        steps = reply.get("injectSteps", [])
+        assert isinstance(steps, list)
+        with path.open("a", encoding="utf-8") as handle:
+            for step in steps:
+                content = support.TRANSCRIPT_WRAP.format(text=step["systemMessage"]["systemMessage"])
+                handle.write(json.dumps({"type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": content}) + "\n")
+        return str(path)
+
+    def test_a_whole_agy_turn_through_the_real_command(self) -> None:
+        self.assertEqual(self.hook("SessionStart"), {})
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "status?")
+        self.ok("seat", "enqueue", "--kind", "fleet_notice", "--id", "n-1", "--text", "Decision needed")
+        pre = self.hook("PreInvocation", invocationNum=0, transcriptPath=str(self.tmp / "transcript.jsonl"))
+        path = self.transcript(pre)
+        steps = pre["injectSteps"]
+        assert isinstance(steps, list)
+        self.assertEqual(len(steps), 2)
+        self.assertIn('"id":"m-1"', steps[0]["systemMessage"]["systemMessage"])
+        self.assertEqual(self.hook("PostInvocation", invocationNum=0, transcriptPath=path), {})
+        self.assertEqual(self.ok("reply", "on", "it")["answers"], ["m-1"])
+        stop = self.hook("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False, transcriptPath=path)
+        self.assertEqual(stop, {"decision": "continue", "reason": "Start background qd seat arm once before idling."})
+        journal = (self.seat_dir / "journal").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            [line.split(" ")[0] for line in journal],
+            ["turn_open", "offer", "offer", "read", "done", "answer", "turn_close"],
+        )
+        status = self.status()
+        self.assertEqual(status["owed"], [])
+        self.assertEqual(status["outbox"], {"receipts": 1, "replies": 1, "total": 2})
+        self.assertEqual(status["owner"]["pid"], os.getpid())
+        again = self.hook("Stop", terminationReason="NO_TOOL_CALL", continuationActive=True, transcriptPath=path)
+        self.assertEqual(again, {})
+        self.assertTrue(self.status()["arm_failed"])
+
+    def test_a_hook_always_answers_one_json_object_and_exits_zero(self) -> None:
+        for stdin in ("", "not json", "[1, 2]", '{"invocationNum": "x"}'):
+            done = self.qd("seat", "hook", "PreInvocation", stdin=stdin)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIsInstance(json.loads(done.stdout), dict)
+        blocked = self.tmp / "file-in-the-way"
+        blocked.write_text("", encoding="utf-8")
+        broken = self.qd("seat", "hook", "Stop", "--seat-dir", str(blocked / "seat"), stdin="{}")
+        self.assertEqual((broken.returncode, broken.stdout), (0, "{}\n"))
+        self.assertEqual(self.qd("seat", "hook", "Unknown", stdin="{}").returncode, 2)
+
+    def test_the_owner_is_found_by_the_ancestor_walk_past_the_shell(self) -> None:
+        env = {name: value for name, value in self.env.items() if not name.startswith("QD_OWNER")}
+        script = f"{sys.executable} -B {support.QD} seat hook SessionStart < /dev/null; true"
+        done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(done.stdout, "{}\n", done.stderr)
+        owner = self.status()["owner"]
+        assert isinstance(owner, dict)
+        self.assertEqual(owner["pid"], os.getpid())
+        self.assertTrue(owner["alive"])
+
+    def test_hooks_stay_under_200_ms_and_load_no_network_module(self) -> None:
+        self.hook("SessionStart")
+        for number in range(8):
+            self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", f"m-{number}", "--text", "x" * 2000)
+        timings = []
+        for inv in range(5):
+            started = time.monotonic()
+            self.hook("PreInvocation", invocationNum=inv, transcriptPath=str(self.tmp / "none.jsonl"))
+            timings.append(time.monotonic() - started)
+        self.assertLess(min(timings), HOOK_BUDGET_S, timings)
+        probe = "\n".join(
+            (
+                "import io, json, sys",
+                "from qd_cli.cli import main",
+                "for event in sys.argv[1:]:",
+                "    sys.stdin = io.StringIO('{}')",
+                "    main(['seat', 'hook', event])",
+                f"loaded = [name for name in {NETWORK_MODULES!r} if name in sys.modules]",
+                "sys.stderr.write(json.dumps(loaded))",
+            )
+        )
+        env = {**self.env, "PYTHONPATH": str(support.PACKAGE_ROOT)}
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", probe, *HOOK_EVENTS], capture_output=True, text=True, env=env, check=False
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stderr), [])
+
+    def test_the_agy_hook_pack_wires_exactly_the_four_events(self) -> None:
+        pack = json.loads((support.PACKAGE_ROOT / "agent-hooks" / "agy" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(pack), ["quarterdeck-seat"])
+        self.assertEqual(
+            pack["quarterdeck-seat"],
+            {event: [{"type": "command", "command": f"qd seat hook {event} --runtime agy"}] for event in HOOK_EVENTS},
+        )
+
+
+class ArmCommandTest(CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hook("SessionStart")
+
+    def test_one_holder_already_armed_wake_kill_and_rearm(self) -> None:
+        first = self.spawn_arm()
+        self.wait_for(lambda: self.lock()["current_gen"], "the first waiter to hold the lock")
+        second = self.spawn_arm()
+        self.assertEqual(second.communicate(timeout=10), ("ALREADY_ARMED\n", ""))
+        self.assertEqual(second.returncode, 0)
+        self.assertEqual(self.lock()["pid"], first.pid)
+        self.assertEqual(self.status()["waiter"], "up")
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "secret body")
+        self.assertEqual(first.communicate(timeout=10), ("qd: 1 new (1 urgent)\n", ""))
+        self.assertEqual(first.returncode, 0)
+        self.assertEqual(self.status()["waiter"], "down")
+        self.hook("PreInvocation", invocationNum=0)
+        third = self.spawn_arm()
+        self.wait_for(lambda: self.lock()["pid"] == third.pid, "the third waiter to hold the lock")
+        third.send_signal(signal.SIGKILL)
+        third.wait(timeout=10)
+        self.wait_for(lambda: not self.lock()["held"], "the kernel to drop the dead holder's lock")
+        self.assertEqual(self.status()["waiter"], "down")
+        self.assertTrue((self.seat_dir / "waiter.lock").exists())
+        fourth = self.spawn_arm()
+        self.wait_for(lambda: self.lock()["pid"] == fourth.pid, "the fourth waiter to hold the lock")
+        fourth.send_signal(signal.SIGTERM)
+        self.assertEqual(fourth.wait(timeout=10), 0)
+
+    def test_two_waiters_raced_ten_milliseconds_apart_leave_one_holder(self) -> None:
+        for trial in range(5):
+            with self.subTest(trial=trial):
+                racers = [self.spawn_arm()]
+                time.sleep(0.01)
+                racers.append(self.spawn_arm())
+                self.wait_for(
+                    lambda racers=racers: any(child.poll() is not None for child in racers), "the loser to exit"
+                )
+                losers = [child for child in racers if child.poll() is not None]
+                self.assertEqual(len(losers), 1)
+                self.assertEqual(losers[0].communicate(timeout=10), ("ALREADY_ARMED\n", ""))
+                holder = next(child for child in racers if child.poll() is None)
+                self.assertEqual(self.lock()["pid"], holder.pid)
+                holder.send_signal(signal.SIGTERM)
+                self.assertEqual(holder.wait(timeout=10), 0)
+
+    def test_a_stale_gen_holder_leaves_and_the_next_waiter_takes_over(self) -> None:
+        old = self.spawn_arm()
+        self.wait_for(lambda: self.lock()["current_gen"], "the waiter to hold the lock")
+        self.ok("seat", "grace", "--seconds", "45")
+        fresh = self.spawn_arm()
+        self.assertEqual(old.communicate(timeout=10), ("", ""))
+        self.assertEqual(old.returncode, 0)
+        self.wait_for(lambda: self.lock()["pid"] == fresh.pid and self.lock()["current_gen"], "the takeover")
+        self.assertEqual(self.lock()["gen"], 2)
+
+    def test_the_directory_home_store_round_trip(self) -> None:
+        for folder in ("to-seat", "from-seat"):
+            (self.home / folder).mkdir(parents=True)
+        waiter = self.spawn_arm("--home-dir", str(self.home))
+        self.wait_for(lambda: self.lock()["current_gen"], "the waiter to hold the lock")
+        message = {
+            "format": "seat-chat/1",
+            "id": "m-1",
+            "kind": "captain_chat",
+            "sender": "captain",
+            "sent_at_unix": 1,
+            "text": "from the web",
+        }
+        (self.home / "to-seat" / ".tmp-1").write_text(json.dumps(message), encoding="utf-8")
+        (self.home / "to-seat" / ".tmp-1").rename(self.home / "to-seat" / "1-1-a.json")
+        self.assertEqual(waiter.communicate(timeout=10), ("qd: 1 new (1 urgent)\n", ""))
+        sent = [json.loads(path.read_text(encoding="utf-8")) for path in (self.home / "from-seat").glob("*.json")]
+        self.assertEqual(
+            [(item["kind"], item["state"], item["msg_id"]) for item in sent], [("receipt", "delivered", "m-1")]
+        )
+        answer = self.ok("reply", "--to", "m-1", "--home-dir", str(self.home), "-", stdin="**done**")
+        self.assertEqual((answer["answers"], answer["flushed"]), (["m-1"], True))
+        replies = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in (self.home / "from-seat").glob("*.json")
+            if '"kind":"reply"' in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual([(item["body"], item["answers"]) for item in replies], [("**done**", ["m-1"])])
+        self.assertEqual(self.ok("owed"), {"owed": []})
+
+    def test_read_command_marks_and_reports_missing_ids(self) -> None:
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "x")
+        self.ok("seat", "enqueue", "--kind", "fleet_notice", "--id", "n-1", "--text", "x")
+        done = self.qd("read", "m-1,n-1", "m-9")
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(json.loads(done.stdout), {"missing": ["m-9"], "read": ["m-1", "n-1"]})
+        self.assertEqual(self.ok("owed"), {"owed": ["m-1"]})
+        self.assertEqual(self.status()["spool"]["total"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
