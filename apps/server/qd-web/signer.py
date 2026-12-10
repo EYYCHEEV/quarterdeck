@@ -22,6 +22,7 @@ HEX_64 = re.compile(r"[0-9a-f]{64}")
 HEX_128 = re.compile(r"[0-9a-f]{128}")
 FENCE_KIND = "card_resolve_fence"
 FENCE_PREFIX = "fence-"
+FENCE_REQUEST_KEY = re.compile(FENCE_PREFIX + REQUEST_KEY.pattern)
 FENCED_KINDS = frozenset({"card_resolve", "rank_edit"})
 PAYLOAD_KEYS = {
     "card_resolve": frozenset(
@@ -237,7 +238,9 @@ def _header_valid(header: Mapping[str, object]) -> bool:
     digest = header["payload_sha256"]
     if not isinstance(kind, str) or kind not in PAYLOAD_KEYS:
         return False
-    expiry_valid = expires is None if kind == FENCE_KIND else _is_int(expires)
+    fence = kind == FENCE_KIND
+    expiry_valid = expires is None if fence else _is_int(expires)
+    key_pattern = FENCE_REQUEST_KEY if fence else REQUEST_KEY
     return (
         isinstance(key_id, str)
         and KEY_ID.fullmatch(key_id) is not None
@@ -245,7 +248,7 @@ def _header_valid(header: Mapping[str, object]) -> bool:
         and _is_text(header["ledger_id"])
         and _is_int(header["epoch"])
         and isinstance(request_key, str)
-        and REQUEST_KEY.fullmatch(request_key) is not None
+        and key_pattern.fullmatch(request_key) is not None
         and expiry_valid
         and isinstance(digest, str)
         and HEX_64.fullmatch(digest) is not None

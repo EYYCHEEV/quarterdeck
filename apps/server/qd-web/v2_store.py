@@ -123,9 +123,15 @@ STATE_SCHEMA = (
         "CREATE TABLE IF NOT EXISTS ledger_bindings("
         "ledger_id TEXT PRIMARY KEY, machine_uid TEXT NOT NULL, "
         "highest_seen_epoch INTEGER NOT NULL, highest_seen_seq INTEGER NOT NULL, "
-        "highest_seen_digest TEXT NOT NULL, claimed_twice_by TEXT, "
-        "mismatch_reason TEXT, session_nonce TEXT, assigned_epoch INTEGER, "
+        "highest_seen_digest TEXT NOT NULL, mismatch_reason TEXT, "
+        "session_nonce TEXT, assigned_epoch INTEGER, "
         "updated_at INTEGER NOT NULL) STRICT"
+    ),
+    (
+        "CREATE TABLE IF NOT EXISTS ledger_claimers("
+        "ledger_id TEXT NOT NULL, machine_uid TEXT NOT NULL, "
+        "claimed_at INTEGER NOT NULL, "
+        "PRIMARY KEY(ledger_id, machine_uid)) STRICT"
     ),
     (
         "CREATE TABLE IF NOT EXISTS chat_receipts("
@@ -186,15 +192,23 @@ PROJECTION_SCHEMA = (
         "card_json TEXT NOT NULL) STRICT"
     ),
 )
+BINDING_SELECT = (
+    "SELECT b.ledger_id, b.machine_uid, b.highest_seen_epoch, "
+    "b.highest_seen_seq, b.highest_seen_digest, "
+    "(SELECT c.machine_uid FROM ledger_claimers c WHERE c.ledger_id = b.ledger_id "
+    "ORDER BY c.claimed_at, c.rowid LIMIT 1), "
+    "b.mismatch_reason, b.session_nonce, b.assigned_epoch FROM ledger_bindings b"
+)
+PENDING_SELECT = (
+    "SELECT request_key, command_kind, machine_uid, ledger_id, epoch, ask_id, "
+    "raw_card_id, payload_sha256, payload_json, envelope_json, fence_json, "
+    "expires_at_unix, created_at, fence_dispatched_at FROM pending_commands"
+)
 
 Notify = Callable[[str, dict[str, object]], None]
 
 
 class StoreRefused(ValueError):
-    pass
-
-
-class KeyConflict(StoreRefused):
     pass
 
 
@@ -259,16 +273,6 @@ class Receipt:
     payload_sha256: str
     answer_state: str
     detail: dict[str, object]
-    recorded_at_unix: int
-
-    def summary(self) -> dict[str, object]:
-        return {
-            "requestKey": self.request_key,
-            "commandKind": self.command_kind,
-            "answerState": self.answer_state,
-            "detail": self.detail,
-            "at": self.recorded_at_unix,
-        }
 
 
 @dataclass(frozen=True)
@@ -830,6 +834,7 @@ class V2Store:
 
     def fence_machine(self, machine_uid: str) -> dict[str, object]:
         now = self._now()
+        voided: list[str] = []
         with self._write_state() as state:
             known = state.execute(
                 "SELECT 1 FROM machines WHERE machine_uid = ?", (machine_uid,)
@@ -846,23 +851,43 @@ class V2Store:
                 "WHERE machine_uid = ? AND revoked_at IS NULL",
                 (now, machine_uid),
             ).rowcount
+            owned = state.execute(
+                BINDING_SELECT + " WHERE b.machine_uid = ?", (machine_uid,)
+            ).fetchall()
+            heirs = [
+                (binding.ledger_id, binding.claimed_twice_by)
+                for binding in map(self._binding, owned)
+                if binding.claimed_twice_by is not None
+            ]
+            for ledger_id, heir in heirs:
+                state.execute(
+                    "UPDATE ledger_bindings SET machine_uid = ?, "
+                    "session_nonce = NULL, updated_at = ? WHERE ledger_id = ?",
+                    (heir, now, ledger_id),
+                )
+                state.execute(
+                    "DELETE FROM ledger_claimers WHERE ledger_id = ? "
+                    "AND machine_uid = ?",
+                    (ledger_id, heir),
+                )
+                voided.extend(self._void_commands(state, ledger_id, now))
             released = state.execute(
-                "UPDATE ledger_bindings SET claimed_twice_by = NULL, updated_at = ? "
-                "WHERE claimed_twice_by = ?",
-                (now, machine_uid),
-            ).rowcount
-            moved = state.execute(
-                "UPDATE ledger_bindings SET machine_uid = claimed_twice_by, "
-                "claimed_twice_by = NULL, session_nonce = NULL, updated_at = ? "
-                "WHERE machine_uid = ? AND claimed_twice_by IS NOT NULL",
-                (now, machine_uid),
-            ).rowcount
+                "SELECT COUNT(*) FROM ledger_claimers c WHERE c.machine_uid = ?1 "
+                "AND NOT EXISTS (SELECT 1 FROM ledger_claimers o "
+                "WHERE o.ledger_id = c.ledger_id AND o.machine_uid != ?1)",
+                (machine_uid,),
+            ).fetchone()[0]
+            state.execute(
+                "DELETE FROM ledger_claimers WHERE machine_uid = ?", (machine_uid,)
+            )
+        for request_key in voided:
+            self._emit("answer", {"requestKey": request_key, "answerState": "voided"})
         self._emit("fleets", {})
         return {
             "machineUid": machine_uid,
             "revokedCredentials": revoked,
             "releasedLedgers": released,
-            "movedLedgers": moved,
+            "movedLedgers": len(heirs),
         }
 
     def assign_epoch(self, ledger_id: str) -> int:
@@ -883,12 +908,7 @@ class V2Store:
         return assigned
 
     def binding(self, ledger_id: str) -> Binding | None:
-        rows = self._state_rows(
-            "SELECT ledger_id, machine_uid, highest_seen_epoch, highest_seen_seq, "
-            "highest_seen_digest, claimed_twice_by, mismatch_reason, session_nonce, "
-            "assigned_epoch FROM ledger_bindings WHERE ledger_id = ?",
-            ledger_id,
-        )
+        rows = self._state_rows(BINDING_SELECT + " WHERE b.ledger_id = ?", ledger_id)
         return self._binding(rows[0]) if rows else None
 
     @staticmethod
@@ -923,28 +943,32 @@ class V2Store:
         if not isinstance(ledger_id, str):
             return Ingest("mismatch", UNSUPPORTED, "", "mismatch", 0, 0)
         now = self._now()
-        outcome = "mismatch"
         with self._write_state() as state:
-            owner = state.execute(
-                "SELECT machine_uid FROM ledger_bindings WHERE ledger_id = ?",
+            bound = state.execute(
+                "SELECT machine_uid, highest_seen_epoch, highest_seen_seq "
+                "FROM ledger_bindings WHERE ledger_id = ?",
                 (ledger_id,),
             ).fetchone()
-            if owner is not None and owner[0] != machine_uid:
-                outcome = "claimed_twice"
+            if bound is None:
+                return Ingest("mismatch", UNSUPPORTED, ledger_id, "mismatch", 0, 0)
+            outcome = "mismatch" if bound[0] == machine_uid else "claimed_twice"
+            if outcome == "claimed_twice":
                 state.execute(
-                    "UPDATE ledger_bindings SET "
-                    "claimed_twice_by = COALESCE(claimed_twice_by, ?), "
-                    "updated_at = ? WHERE ledger_id = ?",
-                    (machine_uid, now, ledger_id),
+                    "INSERT OR IGNORE INTO ledger_claimers VALUES(?,?,?)",
+                    (ledger_id, machine_uid, now),
                 )
             else:
                 state.execute(
                     "UPDATE ledger_bindings SET mismatch_reason = ?, "
                     "updated_at = ? WHERE ledger_id = ? "
-                    "AND mismatch_reason IS NULL AND claimed_twice_by IS NULL",
+                    "AND mismatch_reason IS NULL AND NOT EXISTS "
+                    "(SELECT 1 FROM ledger_claimers c "
+                    "WHERE c.ledger_id = ledger_bindings.ledger_id)",
                     (UNSUPPORTED, now, ledger_id),
                 )
-        return Ingest(outcome, UNSUPPORTED, ledger_id, outcome, 0, 0)
+        return Ingest(
+            outcome, UNSUPPORTED, ledger_id, outcome, int(bound[1]), int(bound[2])
+        )
 
     def ingest_snapshot(
         self,
@@ -968,11 +992,7 @@ class V2Store:
         now = self._now()
         with self._write_state() as state:
             row = state.execute(
-                "SELECT ledger_id, machine_uid, highest_seen_epoch, "
-                "highest_seen_seq, highest_seen_digest, claimed_twice_by, "
-                "mismatch_reason, session_nonce, assigned_epoch "
-                "FROM ledger_bindings WHERE ledger_id = ?",
-                (ledger_id,),
+                BINDING_SELECT + " WHERE b.ledger_id = ?", (ledger_id,)
             ).fetchone()
             binding = None if row is None else self._binding(row)
             decision = ingest_decision(
@@ -982,15 +1002,13 @@ class V2Store:
             new_session = binding is None or binding.session_nonce != session_nonce
             if decision.outcome == "bind":
                 state.execute(
-                    "INSERT INTO ledger_bindings VALUES(?,?,?,?,?,NULL,NULL,?,NULL,?)",
+                    "INSERT INTO ledger_bindings VALUES(?,?,?,?,?,NULL,?,NULL,?)",
                     (ledger_id, machine_uid, epoch, seq, digest, session_nonce, now),
                 )
             elif decision.reason == "second_machine":
                 state.execute(
-                    "UPDATE ledger_bindings SET "
-                    "claimed_twice_by = COALESCE(claimed_twice_by, ?), "
-                    "updated_at = ? WHERE ledger_id = ?",
-                    (machine_uid, now, ledger_id),
+                    "INSERT OR IGNORE INTO ledger_claimers VALUES(?,?,?)",
+                    (ledger_id, machine_uid, now),
                 )
             elif decision.outcome == "mismatch":
                 state.execute(
@@ -1251,12 +1269,7 @@ class V2Store:
         now = self._clock()
         bindings = [
             self._binding(row)
-            for row in self._state_rows(
-                "SELECT ledger_id, machine_uid, highest_seen_epoch, "
-                "highest_seen_seq, highest_seen_digest, claimed_twice_by, "
-                "mismatch_reason, session_nonce, assigned_epoch "
-                "FROM ledger_bindings ORDER BY ledger_id"
-            )
+            for row in self._state_rows(BINDING_SELECT + " ORDER BY b.ledger_id")
         ]
         answers = self._answers()
         granted = {
@@ -1514,14 +1527,13 @@ class V2Store:
             str(row[6]),
             str(row[7]),
             _loaded(row[8]),
-            int(str(row[9])),
         )
 
     def receipt(self, request_key: str) -> Receipt | None:
         rows = self._state_rows(
             "SELECT request_key, command_kind, ledger_id, epoch, ask_id, "
-            "raw_card_id, payload_sha256, answer_state, detail_json, "
-            "recorded_at_unix FROM answer_receipts WHERE request_key = ?",
+            "raw_card_id, payload_sha256, answer_state, detail_json "
+            "FROM answer_receipts WHERE request_key = ?",
             request_key,
         )
         return self._receipt(rows[0]) if rows else None
@@ -1546,37 +1558,19 @@ class V2Store:
         )
 
     def pending(self, request_key: str) -> Pending | None:
-        rows = self._state_rows(
-            "SELECT request_key, command_kind, machine_uid, ledger_id, epoch, "
-            "ask_id, raw_card_id, payload_sha256, payload_json, envelope_json, "
-            "fence_json, expires_at_unix, created_at, fence_dispatched_at "
-            "FROM pending_commands WHERE request_key = ?",
-            request_key,
-        )
+        rows = self._state_rows(PENDING_SELECT + " WHERE request_key = ?", request_key)
         return self._pending(rows[0]) if rows else None
 
     def pending_commands(self) -> list[Pending]:
         return [
             self._pending(row)
             for row in self._state_rows(
-                "SELECT request_key, command_kind, machine_uid, ledger_id, epoch, "
-                "ask_id, raw_card_id, payload_sha256, payload_json, envelope_json, "
-                "fence_json, expires_at_unix, created_at, fence_dispatched_at "
-                "FROM pending_commands ORDER BY created_at, request_key"
+                PENDING_SELECT + " ORDER BY created_at, request_key"
             )
         ]
 
-    def settled(
-        self, request_key: str, command_kind: str, payload_sha256: str
-    ) -> Receipt | Pending | None:
-        known: Receipt | Pending | None = self.receipt(request_key)
-        if known is None:
-            known = self.pending(request_key)
-        if known is None:
-            return None
-        if known.command_kind != command_kind or known.payload_sha256 != payload_sha256:
-            raise KeyConflict("request key was used for another command")
-        return known
+    def known(self, request_key: str) -> Receipt | Pending | None:
+        return self.receipt(request_key) or self.pending(request_key)
 
     def record_command(
         self,
@@ -1646,6 +1640,19 @@ class V2Store:
             (pending.request_key,),
         )
 
+    def _void_commands(
+        self, state: sqlite3.Connection, ledger_id: str, now: int
+    ) -> list[str]:
+        rows = state.execute(
+            PENDING_SELECT + " WHERE ledger_id = ? AND fence_json IS NOT NULL "
+            "ORDER BY created_at",
+            (ledger_id,),
+        ).fetchall()
+        detail = {"reason": "owner_fenced"}
+        for row in rows:
+            self._settle(state, self._pending(row), "voided", detail, now)
+        return [str(row[0]) for row in rows]
+
     def record_receipt(
         self, machine_uid: str, document: Mapping[str, object]
     ) -> Receipt:
@@ -1662,11 +1669,7 @@ class V2Store:
         settled = False
         with self._write_state() as state:
             row = state.execute(
-                "SELECT request_key, command_kind, machine_uid, ledger_id, epoch, "
-                "ask_id, raw_card_id, payload_sha256, payload_json, envelope_json, "
-                "fence_json, expires_at_unix, created_at, fence_dispatched_at "
-                "FROM pending_commands WHERE request_key = ?",
-                (request_key,),
+                PENDING_SELECT + " WHERE request_key = ?", (request_key,)
             ).fetchone()
             if row is not None:
                 pending = self._pending(row)
@@ -1728,11 +1731,7 @@ class V2Store:
         settled: list[str] = []
         with self._write_state() as state:
             rows = state.execute(
-                "SELECT request_key, command_kind, machine_uid, ledger_id, epoch, "
-                "ask_id, raw_card_id, payload_sha256, payload_json, envelope_json, "
-                "fence_json, expires_at_unix, created_at, fence_dispatched_at "
-                "FROM pending_commands WHERE command_kind = ? "
-                "AND expires_at_unix <= ?",
+                PENDING_SELECT + " WHERE command_kind = ? AND expires_at_unix <= ?",
                 (FETCH_KIND, now),
             ).fetchall()
             for row in rows:
@@ -1780,12 +1779,7 @@ class V2Store:
             )
             if request_key is not None:
                 row = state.execute(
-                    "SELECT request_key, command_kind, machine_uid, ledger_id, "
-                    "epoch, ask_id, raw_card_id, payload_sha256, payload_json, "
-                    "envelope_json, fence_json, expires_at_unix, created_at, "
-                    "fence_dispatched_at FROM pending_commands "
-                    "WHERE request_key = ?",
-                    (request_key,),
+                    PENDING_SELECT + " WHERE request_key = ?", (request_key,)
                 ).fetchone()
                 if row is not None:
                     detail = {"sha256": sha256, "available": True}

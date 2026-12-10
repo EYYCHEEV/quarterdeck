@@ -162,11 +162,24 @@ class ListenTest(ServerCase):
             (status, json.loads(body)["preferences"]), (200, {"theme": "dark"})
         )
 
-    def test_a_session_less_post_is_answered_401_after_its_body(self) -> None:
+    def test_a_session_less_post_is_answered_401(self) -> None:
         status, _, body = self._request(
             "PUT", "/captain/api/preferences", {"theme": "dark", "csrf": "x"}
         )
         self.assertEqual((status, json.loads(body)), (401, {"error": "session"}))
+
+    def test_a_refusal_does_not_wait_for_a_promised_body(self) -> None:
+        cases = (("PUT /captain/api/preferences", 401), ("POST /captain/nowhere", 404))
+        for line, wanted in cases:
+            raw = (
+                f"{line} HTTP/1.1\r\nHost: {self.host}\r\n"
+                f"Origin: http://{self.host}\r\nSec-Fetch-Site: same-origin\r\n"
+                "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n"
+            )
+            with self.subTest(line=line):
+                heard = exchange(self.port, raw.encode(), finish=False)
+                status, headers, _ = split(heard)
+                self.assertEqual((status, headers["connection"]), (wanted, "close"))
 
     def test_options_and_unknown_methods_get_no_cors_answer(self) -> None:
         for method in ("OPTIONS", "DELETE", "PATCH"):

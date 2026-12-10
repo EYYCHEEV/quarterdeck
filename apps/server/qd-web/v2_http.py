@@ -248,6 +248,7 @@ class Hosted:
             if request.method != "GET":
                 kind = bot_routes.header(request.headers, "content-type")
                 if kind != "application/json":
+                    self.gate.admit_post(request)
                     raise v2_live.RouteRefused(400, "bad_request")
             reply = self.captain.handle(
                 request.method, path, bytes(request.body), request

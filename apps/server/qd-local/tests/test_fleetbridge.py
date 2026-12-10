@@ -11,6 +11,7 @@ from pathlib import Path
 import support
 from fleetbridge import (
     FleetWatcher,
+    HoldTokensRefused,
     LedgerFacts,
     SnapshotRefused,
     SockFailed,
@@ -300,6 +301,33 @@ class WatcherTest(unittest.TestCase):
         (fleets / "alias").symlink_to(fleets / "main", target_is_directory=True)
         self.assertEqual(self._states(), {"main": "current"})
 
+    def test_a_fifo_in_place_of_the_projection_is_refused_without_waiting(
+        self,
+    ) -> None:
+        fleet_dir = self._write("main")
+        self.assertEqual(self._states(), {"main": "current"})
+        path = fleet_dir / "projection" / "fleet-1.json"
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        support.promptly(self.watcher.scan, path)
+        states = {ledger.name: ledger.state for ledger in self.watcher.ledgers()}
+        self.assertEqual(states, {"main": "offline"})
+
+    def test_a_projection_folder_that_is_a_link_is_not_followed(self) -> None:
+        real = support.write_projection(
+            self.sfleet / "other", "main", support.snapshot()
+        )
+        support.write_tokens(real, {"c1:3:h": "live"})
+        linked = self.sfleet / "fleets" / "main"
+        linked.mkdir(mode=0o700, parents=True)
+        (linked / "projection").symlink_to(
+            real / "projection", target_is_directory=True
+        )
+        self.assertEqual(self._states(), {"main": "syncing"})
+        self.assertIsNone(self.watcher.ledger(support.LEDGER_A))
+        with self.assertRaises(HoldTokensRefused):
+            hold_token(linked, "c1", 3, "h")
+
 
 class HoldTokenTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -332,6 +360,22 @@ class HoldTokenTest(unittest.TestCase):
         for text in ("{", "[]", '"x"'):
             path.write_text(text, encoding="utf-8")
             self.assertIsNone(hold_token(self.fleet_dir, "c1", 3, "h"))
+
+    def test_a_fifo_a_link_or_a_folder_in_its_place_is_refused(self) -> None:
+        path = self.fleet_dir / "projection" / "hold-tokens.json"
+        os.mkfifo(path, 0o600)
+        with self.assertRaises(HoldTokensRefused):
+            support.promptly(lambda: hold_token(self.fleet_dir, "c1", 3, "h"), path)
+        path.unlink()
+        real = self.fleet_dir / "tokens-elsewhere.json"
+        real.write_text(json.dumps({"c1:3:h": "live"}), encoding="utf-8")
+        path.symlink_to(real)
+        with self.assertRaises(HoldTokensRefused):
+            hold_token(self.fleet_dir, "c1", 3, "h")
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises(HoldTokensRefused):
+            hold_token(self.fleet_dir, "c1", 3, "h")
 
 
 class ProofTest(unittest.TestCase):

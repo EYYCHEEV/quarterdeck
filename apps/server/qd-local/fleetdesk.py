@@ -457,7 +457,8 @@ class FleetDesk:
         )
         if option is None:
             raise Refused(400, "bad_request")
-        if self._read_only and option.get("door", ask["door"]) == "one_way":
+        one_way = option.get("door", ask["door"]) == "one_way"
+        if self._read_only and one_way:
             raise Refused(403, "read_only_decisions")
         live = self._live_answer(card_id, card)
         if live is not None and live["answerState"] in SETTLED and stored is not None:
@@ -467,6 +468,14 @@ class FleetDesk:
                 "at": live["at"],
             }
             return _reply(request_key, "already_resolved", prior)
+        try:
+            token = fleetbridge.hold_token(
+                ledger.directory, raw_card_id, asked["rev"], asked["offerHash"]
+            )
+        except fleetbridge.HoldTokensRefused:
+            if one_way:
+                raise Refused(503, "unavailable") from None
+            token = None
         request = {
             "op": "card_resolve",
             "ledger_id": ledger_id,
@@ -475,9 +484,7 @@ class FleetDesk:
             "raw_card_id": raw_card_id,
             "expected_rev": asked["rev"],
             "expected_offer_hash": asked["offerHash"],
-            "local_hold_token": fleetbridge.hold_token(
-                ledger.directory, raw_card_id, asked["rev"], asked["offerHash"]
-            ),
+            "local_hold_token": token,
             "option_key": asked["pick"],
             "note_sha256": asked["noteSha256"],
             "request_key": request_key,

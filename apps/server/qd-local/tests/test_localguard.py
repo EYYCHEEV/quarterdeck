@@ -126,12 +126,10 @@ class FetchTest(GuardCase):
                 reply = self._post(headers)
                 self.assertEqual(reply.status, 403)
                 self.assertEqual(reply.json, {"error": "forbidden"})
-                self.assertFalse(reply.response.drain)
 
     def test_a_misdirected_post_does_not_read_the_body(self) -> None:
         reply = self._post({"Host": f"evil.example.test:{support.PORT}"})
         self.assertEqual(reply.status, 421)
-        self.assertFalse(reply.response.drain)
 
     def test_the_stub_reader_fails_once_the_gate_is_passed(self) -> None:
         with self.assertRaises(AssertionError):
@@ -234,7 +232,6 @@ class SessionTest(GuardCase):
                 self.assertEqual(
                     (reply.status, reply.json), (401, {"error": "session"})
                 )
-                self.assertTrue(reply.response.drain)
 
     def test_a_made_up_or_doubled_cookie_is_no_session(self) -> None:
         self.home.login()

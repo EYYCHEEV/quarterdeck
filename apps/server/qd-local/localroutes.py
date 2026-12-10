@@ -99,7 +99,6 @@ class Response:
     headers: list[tuple[str, str]] = field(default_factory=list)
     body: bytes = b""
     stream: Stream | None = None
-    drain: bool = False
 
 
 @dataclass(frozen=True)
@@ -230,13 +229,9 @@ class LocalApp:
             if request.method not in METHODS:
                 raise Refused(405, "method_not_allowed")
             localguard.check_fetch(request.method, request.headers, host)
-        except Refused as refusal:
-            return self._finished(request, _refusal(refusal))
-        try:
             response = self._routed(request)
         except Refused as refusal:
             response = _refusal(refusal)
-        response.drain = True
         return self._finished(request, response)
 
     def _finished(self, request: Request, response: Response) -> Response:

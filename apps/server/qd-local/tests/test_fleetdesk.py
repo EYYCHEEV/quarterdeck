@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import threading
 import unittest
 from pathlib import Path
@@ -307,6 +308,20 @@ class AnswerTest(DeskCase):
         self._answer()
         self.assertIsNone(self.home.transport.calls[0]["local_hold_token"])
         self.assertIn("local_hold_token", self.home.transport.calls[0])
+
+    def test_a_one_way_answer_is_refused_when_the_token_file_cannot_be_trusted(
+        self,
+    ) -> None:
+        path = self.fleet_dir / "projection" / "hold-tokens.json"
+        os.mkfifo(path, 0o600)
+        reply = support.promptly(self._answer, path)
+        self.assertEqual((reply.status, reply.json), (503, {"error": "unavailable"}))
+        self.assertEqual(self.home.transport.calls, [])
+        self.assertIsNone(self.home.store.card(CARD_ID))
+        self._plan({"result": "applied"})
+        two_way = support.promptly(lambda: self._answer("B", "request-key-0002"), path)
+        self.assertEqual(two_way.json["answerState"], "applied")
+        self.assertIsNone(self.home.transport.calls[0]["local_hold_token"])
 
     def test_the_same_key_and_payload_replays_without_a_second_call(self) -> None:
         self._plan({"result": "applied"})
@@ -627,6 +642,16 @@ class FetchProofTest(DeskCase):
         self.assertIsNone(self.home.store.blob(self.sha256))
         self.assertFalse(self._fleets()["cards"][0]["proof"][0]["available"])
         self.assertEqual(self.home.transport.calls, [])
+
+    def test_a_fifo_in_place_of_the_proof_is_rejected_without_waiting(self) -> None:
+        path = self.proofs / f"shot-{self.sha256[:12]}.png"
+        os.mkfifo(path, 0o600)
+        reply = support.promptly(self._fetch, path)
+        self.assertEqual(
+            (reply.json["answerState"], reply.json["detail"]),
+            ("rejected", {"reason": "absent"}),
+        )
+        self.assertIsNone(self.home.store.blob(self.sha256))
 
     def test_a_path_in_place_of_a_hash_is_refused(self) -> None:
         for value in ("../../../etc/hosts", "/etc/hosts", "a" * 63, 5):

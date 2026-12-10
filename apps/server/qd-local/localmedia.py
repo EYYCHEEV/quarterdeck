@@ -2,14 +2,13 @@ import contextlib
 import hashlib
 import os
 import secrets
-import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import media_rules
 import picture_clean
-from localfiles import private_folder, sync_folder
+from localfiles import open_plain, private_folder, sync_folder
 from localstore import Blob, LocalStore
 from localwire import Refused
 
@@ -114,13 +113,10 @@ class BlobStore:
 
     def ingest_file(self, source: Path, realm: str, expect: str) -> Blob:
         try:
-            descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            descriptor, info = open_plain(source)
         except OSError:
             raise MediaRefused("absent") from None
         try:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode):
-                raise MediaRefused("absent")
 
             def read(count: int) -> bytes:
                 return os.read(descriptor, count)

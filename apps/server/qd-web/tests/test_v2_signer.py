@@ -136,6 +136,16 @@ class CommandTests(unittest.TestCase):
                 {"target_request_key": "req-0001", "void_if_absent": True},
             )
 
+    def test_a_fence_is_signed_for_the_longest_allowed_request_key(self) -> None:
+        longest = "k" * 80
+        primary, fence = pair("card_resolve", support.resolve_payload(), longest)
+        self.assertEqual(fence.header["request_key"], "fence-" + longest)
+        self.assertTrue(signer.verify_command(self.public, primary.envelope()))
+        self.assertTrue(signer.verify_command(self.public, fence.envelope()))
+        for bad in ("k" * 81, "k" * 7, "fence-" + longest):
+            with self.subTest(length=len(bad)), self.assertRaises(signer.SignerRefused):
+                pair("card_resolve", support.resolve_payload(), bad)
+
 
 class LoadTests(unittest.TestCase):
     def write(self, mode: int, text: bytes | None = None) -> Path:

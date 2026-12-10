@@ -234,7 +234,7 @@ class ChatDesk:
             raise Refused(400, "bad_request")
         return client_id
 
-    def _forwarded(self, raw: object, text: str) -> Json:
+    def _source(self, raw: object, text: str) -> Message:
         refusal = Refused(422, "forward")
         if not isinstance(raw, dict) or set(raw) != ENVELOPE_KEYS:
             raise refusal
@@ -244,7 +244,7 @@ class ChatDesk:
         )
         if source is None or raw != envelope_of(source) or text != source.text:
             raise refusal
-        return envelope_of(source)
+        return source
 
     def send(self, seat_id: str, body: Json) -> Json:
         self._seat(seat_id)
@@ -254,11 +254,20 @@ class ChatDesk:
             return message_view(held)
         if not isinstance(text, str) or len(text) > TEXT_CHARS:
             raise Refused(400, "bad_request")
+        source = (
+            self._source(body["forwardedFrom"], text)
+            if "forwardedFrom" in body
+            else None
+        )
         attachments = (
             checked_attachments(self._store, body["attachments"], None)
             if "attachments" in body
             else []
         )
+        if source is not None:
+            carried = {item["sha256"] for item in source.attachments}
+            if any(item["sha256"] not in carried for item in attachments):
+                raise Refused(422, "attachment")
         if not text and not attachments:
             raise Refused(400, "bad_request")
         draft = Draft(
@@ -270,9 +279,7 @@ class ChatDesk:
             if "quote" in body
             else None,
             attachments=attachments,
-            forwarded_from=self._forwarded(body["forwardedFrom"], text)
-            if "forwardedFrom" in body
-            else None,
+            forwarded_from=None if source is None else envelope_of(source),
         )
         return message_view(self._store.add_message(draft)[0])
 

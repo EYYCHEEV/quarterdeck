@@ -326,6 +326,44 @@ class ForwardTest(ChatCase):
         body = {"text": "other words", "clientId": "y1", "forwardedFrom": true}
         self.assertEqual(self._post("bot-b", "send", body).status, 422)
 
+    def test_the_bot_inbox_shows_where_a_forward_came_from(self) -> None:
+        source = self.home.bot_reply("bot-a", "r1", "the log", [])["id"]
+        body = {"fromSeatId": "bot-a", "messageId": source, "clientId": "f1"}
+        forwarded = self._post("bot-b", "forward", body).json
+        self.home.say("bot-b", "plain words", "c1")
+        inbox = self.home.seat({"op": "inbox", "seat_id": "bot-b"})["messages"]
+        self.assertEqual(inbox[0]["forwardedFrom"], forwarded["forwardedFrom"])
+        self.assertNotIn("forwardedFrom", inbox[1])
+
+    def test_a_claimed_forward_carries_only_the_files_of_its_source(self) -> None:
+        kept = self.home.upload("bot-a", b"log line\n", "log.txt")["sha256"]
+        other = self.home.upload("bot-a", b"unrelated\n", "other.txt")["sha256"]
+        mine = {"sha256": kept, "name": "log.txt"}
+        stray = {"sha256": other, "name": "other.txt"}
+        source = self.home.bot_reply("bot-a", "r1", "the log", [], attachments=[mine])
+        true = {
+            "seatId": "bot-a",
+            "messageId": source["id"],
+            "from": "bot",
+            "at": iso(self.home.clock()),
+            "textSha256": hashlib.sha256(b"the log").hexdigest(),
+        }
+        for number, files in enumerate(([stray], [mine, stray])):
+            body = {
+                "text": "the log",
+                "clientId": f"x{number}",
+                "forwardedFrom": true,
+                "attachments": files,
+            }
+            reply = self._post("bot-b", "send", body)
+            self.assertEqual((reply.status, reply.json), (422, {"error": "attachment"}))
+        self.assertFalse(self.home.store.has_grant(other, "seat:bot-b"))
+        sent = self.home.say(
+            "bot-b", "the log", "x9", forwardedFrom=true, attachments=[mine]
+        )
+        self.assertEqual(sent["forwardedFrom"], true)
+        self.assertEqual([item["sha256"] for item in sent["attachments"]], [kept])
+
 
 class AttachmentTest(ChatCase):
     def test_the_server_fills_type_and_size_and_grants_the_seat(self) -> None:

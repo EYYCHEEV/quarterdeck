@@ -3,7 +3,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import localguard
-from localroutes import BODY_BYTES, LENGTH, LocalApp, Request, Response
+from localroutes import LocalApp, Request, Response
 
 REQUEST_SECONDS = 30
 POLL_SECONDS = 0.5
@@ -67,12 +67,6 @@ class LocalHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(FAILURE)
 
-    def _unread(self, taken: int) -> int:
-        lengths = localguard.header_values(self.headers.items(), "content-length")
-        if len(lengths) != 1 or LENGTH.fullmatch(lengths[0]) is None:
-            return 0
-        return max(0, int(lengths[0]) - taken)
-
     def _write(self, response: Response) -> None:
         self.send_response_only(response.status)
         for name, value in response.headers:
@@ -88,21 +82,11 @@ class LocalHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
     def _serve(self) -> None:
-        taken = [0]
-
-        def read(count: int) -> bytes:
-            data = self.rfile.read(count)
-            taken[0] += len(data)
-            return data
-
         self.close_connection = True
         headers = tuple(self.headers.items())
-        request = Request(self.command, self.path, headers, read)
+        request = Request(self.command, self.path, headers, self.rfile.read)
         response = self.server.app.handle(request)
         with contextlib.suppress(OSError):
-            unread = self._unread(taken[0])
-            if response.drain and 0 < unread <= BODY_BYTES:
-                self.rfile.read(unread)
             self._write(response)
 
     do_GET = _serve

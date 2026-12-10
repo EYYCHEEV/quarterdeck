@@ -72,6 +72,8 @@ def inbox_item(message: Message) -> Json:
         item["quote"] = message.quote
     if message.attachments:
         item["attachments"] = message.attachments
+    if message.forwarded_from is not None:
+        item["forwardedFrom"] = message.forwarded_from
     return item
 
 

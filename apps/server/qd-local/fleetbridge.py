@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import peercred
-from localfiles import read_plain
+from localfiles import plain_folder, read_plain
 from localwire import ASK_ID, LEDGER_ID, RAW_CARD_ID, Json, label, whole
 
 PROJECTION_BYTES = 8 * 1024 * 1024
@@ -50,6 +50,10 @@ class SnapshotRefused(ValueError):
 
 
 class SockFailed(Exception):
+    pass
+
+
+class HoldTokensRefused(Exception):
     pass
 
 
@@ -262,13 +266,13 @@ class FleetWatcher:
         self._signature: tuple[tuple[str, str, str, str], ...] = ()
 
     def _read(self, entry: _Watched) -> None:
-        path = entry.directory / "projection" / "fleet-1.json"
         try:
-            info = os.lstat(path)
-            key = (info.st_mtime_ns, info.st_size, info.st_ino)
-            if entry.readable and key == entry.stat_key:
-                return
-            raw = read_plain(path, PROJECTION_BYTES)
+            with plain_folder(entry.directory, "projection") as folder:
+                info = os.stat("fleet-1.json", dir_fd=folder, follow_symlinks=False)
+                key = (info.st_mtime_ns, info.st_size, info.st_ino)
+                if entry.readable and key == entry.stat_key:
+                    return
+                raw = read_plain("fleet-1.json", PROJECTION_BYTES, dir_fd=folder)
         except OSError:
             entry.readable, entry.stat_key = False, None
             return
@@ -408,10 +412,16 @@ def sock_call(
 def hold_token(
     fleet_dir: Path, raw_card_id: str, rev: int, offer_hash: str
 ) -> str | None:
-    path = fleet_dir / "projection" / "hold-tokens.json"
     try:
-        document = json.loads(read_plain(path, TOKEN_FILE_BYTES))
-    except (OSError, ValueError, RecursionError):
+        with plain_folder(fleet_dir, "projection") as folder:
+            raw = read_plain("hold-tokens.json", TOKEN_FILE_BYTES, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise HoldTokensRefused("the hold-token file is not a plain file") from None
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError):
         return None
     if not isinstance(document, dict):
         return None

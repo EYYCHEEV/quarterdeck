@@ -50,6 +50,10 @@ class Gate:
             raise self.refuse
         return self
 
+    def admit_post(self, request: Any) -> None:
+        if self.refuse is not None:
+            raise self.refuse
+
     def authorize_post(self, request: Any, csrf: str) -> object:
         if self.refuse is not None:
             raise self.refuse
@@ -540,6 +544,18 @@ class CaptainEventTests(HostedCase):
             "DELETE", "/captain/api/preferences", None, COOKIE
         )
         self.assertEqual((status, headers["Allow"]), (405, "GET, PUT"))
+
+    def test_a_put_without_a_session_is_401_whatever_its_body_says(self) -> None:
+        self.gate.refuse = application.AuthenticationRequired("sign in")
+        status, body = self.captain(
+            "PUT", "/captain/api/preferences", {"theme": "sepia", "csrf": "t"}
+        )
+        self.assertEqual((status, body), (401, {"error": "session"}))
+        status, _, raw = self.call(
+            "PUT", "/captain/api/preferences", b'{"theme":"sepia","csrf":"t"}', COOKIE
+        )
+        self.assertEqual((status, json.loads(raw)), (401, {"error": "session"}))
+        self.assertEqual(self.store.theme(), ("system", None))
 
 
 class ReceiptTests(HostedCase):

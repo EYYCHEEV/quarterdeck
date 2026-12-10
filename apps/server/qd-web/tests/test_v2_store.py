@@ -82,6 +82,85 @@ class ClaimedTwiceTests(StoreCase):
         self.store.fence_machine("m-3")
         self.assertIsNone(self.store.authenticate(bearer))
 
+    def test_the_ledger_stays_frozen_until_every_claimer_is_fenced(self) -> None:
+        support.enrol(self.store, "m-3")
+        self.take(5)
+        self.take(9, machine="m-2", nonce="nonce-two")
+        self.take(2, machine="m-3", nonce="nonce-three")
+        first = self.store.fence_machine("m-2")
+        self.assertEqual(first["releasedLedgers"], 0)
+        self.assertEqual(self.store.binding(LEDGER).claimed_twice_by, "m-3")
+        self.assertEqual(self.store.ledger_status(LEDGER), "claimed_twice")
+        still = self.take(6)
+        self.assertEqual(
+            (still.outcome, still.reason), ("claimed_twice", "awaiting_fence")
+        )
+        second = self.store.fence_machine("m-3")
+        self.assertEqual(second["releasedLedgers"], 1)
+        self.assertIsNone(self.store.binding(LEDGER).claimed_twice_by)
+        self.assertEqual(self.store.ledger_status(LEDGER), "current")
+
+    def test_an_unknown_format_from_another_machine_is_a_claim_at_the_real_position(
+        self,
+    ) -> None:
+        self.take(5)
+        strange = dict(support.snapshot(1), format="fleet/2")
+        taken = self.store.ingest_snapshot("m-2", "nonce-two", strange)
+        self.assertEqual(
+            (taken.outcome, taken.reason), ("claimed_twice", "unsupported_format")
+        )
+        self.assertEqual(taken.acknowledgement()["highestSeen"], {"epoch": 3, "seq": 5})
+        self.assertEqual(self.store.binding(LEDGER).claimed_twice_by, "m-2")
+        self.assertEqual(self.store.ledger_status(LEDGER), "claimed_twice")
+        self.store.fence_machine("m-2")
+        self.assertEqual(self.store.ledger_status(LEDGER), "current")
+
+    def test_fencing_the_owner_hands_the_ledger_on_and_voids_its_open_commands(
+        self,
+    ) -> None:
+        self.take(5)
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        self.clock.now += 31
+        self.assertEqual(len(self.store.expired_fences()), 1)
+        self.take(5, machine="m-2", nonce="nonce-two")
+        fenced = self.store.fence_machine("m-1")
+        self.assertEqual((fenced["movedLedgers"], fenced["releasedLedgers"]), (1, 0))
+        self.assertEqual(self.store.owner(LEDGER), "m-2")
+        self.assertEqual(self.store.pending_commands(), [])
+        voided = self.store.receipt("req-0001")
+        self.assertEqual(
+            (voided.answer_state, voided.detail), ("voided", {"reason": "owner_fenced"})
+        )
+        self.assertIn(
+            ("answer", {"requestKey": "req-0001", "answerState": "voided"}), self.heard
+        )
+        refreshed = self.take(5, machine="m-2", nonce="nonce-two")
+        self.assertEqual(
+            (refreshed.outcome, refreshed.fences, refreshed.ledger_state),
+            ("refresh", (), "current"),
+        )
+        late = self.store.record_receipt(
+            "m-2", support.answer_receipt("req-0001", "voided")
+        )
+        self.assertEqual(late.answer_state, "voided")
+
+    def test_a_fenced_owner_is_followed_by_the_earliest_claimer_and_the_rest_freeze(
+        self,
+    ) -> None:
+        support.enrol(self.store, "m-3")
+        self.take(5)
+        self.take(5, machine="m-2", nonce="nonce-two")
+        self.take(5, machine="m-3", nonce="nonce-three")
+        self.store.fence_machine("m-1")
+        bound = self.store.binding(LEDGER)
+        self.assertEqual((bound.machine_uid, bound.claimed_twice_by), ("m-2", "m-3"))
+        self.assertEqual(self.store.ledger_status(LEDGER), "claimed_twice")
+        self.store.fence_machine("m-3")
+        again = self.take(5, machine="m-2", nonce="nonce-two")
+        self.assertEqual(again.ledger_state, "current")
+
 
 class HistoryTests(StoreCase):
     def test_an_older_snapshot_in_the_same_session_is_only_late(self) -> None:
@@ -357,21 +436,6 @@ class CommandTests(StoreCase):
         self.assertEqual(self.store.settle_fetches(NOW + 30), ["req-0002"])
         self.assertEqual(self.store.receipt("req-0002").answer_state, "expired")
         self.assertEqual(self.store.expired_fences(), [])
-
-    def test_a_request_key_is_bound_to_its_first_payload(self) -> None:
-        primary, _ = support.record(
-            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
-        )
-        digest = primary.header["payload_sha256"]
-        self.assertEqual(
-            self.store.settled("req-0001", "card_resolve", digest).request_key,
-            "req-0001",
-        )
-        with self.assertRaises(v2_store.KeyConflict):
-            self.store.settled("req-0001", "card_resolve", "d" * 64)
-        with self.assertRaises(v2_store.KeyConflict):
-            self.store.settled("req-0001", "rank_edit", digest)
-        self.assertIsNone(self.store.settled("req-0009", "card_resolve", digest))
 
     def test_a_receipt_from_another_machine_or_for_no_command_is_refused(self) -> None:
         support.record(

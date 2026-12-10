@@ -1,14 +1,17 @@
+import concurrent.futures
 import hashlib
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
 import threading
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -223,6 +226,20 @@ class Reply:
 
 def forbidden_read(_count: int) -> bytes:
     raise AssertionError("the request body was read")
+
+
+Result = TypeVar("Result")
+
+
+def promptly(call: Callable[[], Result], fifo: Path, seconds: float = 5.0) -> Result:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return pool.submit(call).result(seconds)
+    except concurrent.futures.TimeoutError:
+        os.close(os.open(fifo, os.O_RDWR | os.O_NONBLOCK))
+        raise AssertionError("the call waited on a FIFO") from None
+    finally:
+        pool.shutdown(wait=True)
 
 
 class Home:

@@ -268,7 +268,7 @@ class BotRoutes:
                 or receipt.command_kind != v2_store.FETCH_KIND
                 or self.store.owner(receipt.ledger_id) != machine_uid
             ):
-                raise not_found()
+                raise forbidden()
             return f"fleet:{receipt.ledger_id}", False, None, request_key
         if ledger_id is None or self.store.owner(ledger_id) != machine_uid:
             raise forbidden()

@@ -2,21 +2,54 @@ import contextlib
 import os
 import secrets
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 
 READ_BYTES = 1024 * 1024
+PLAIN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class FileRefused(OSError):
     pass
 
 
-def read_plain(path: Path, limit: int, *, private: bool = False) -> bytes:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def open_plain(
+    path: Path | str, *, dir_fd: int | None = None
+) -> tuple[int, os.stat_result]:
+    descriptor = os.open(path, PLAIN_FLAGS, dir_fd=dir_fd)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise FileRefused("not a plain file")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, info
+
+
+@contextlib.contextmanager
+def plain_folder(root: Path, *names: str) -> Iterator[int]:
+    held = os.open(root, FOLDER_FLAGS)
+    try:
+        for name in names:
+            inner = os.open(name, FOLDER_FLAGS, dir_fd=held)
+            os.close(held)
+            held = inner
+        yield held
+    finally:
+        os.close(held)
+
+
+def read_plain(
+    path: Path | str,
+    limit: int,
+    *,
+    private: bool = False,
+    dir_fd: int | None = None,
+) -> bytes:
+    descriptor, info = open_plain(path, dir_fd=dir_fd)
+    try:
         if private and (
             info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077
         ):

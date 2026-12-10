@@ -32,6 +32,10 @@ class Sessions:
             raise self.refuse
         return request
 
+    def admit_post(self, request: object) -> None:
+        if self.refuse is not None:
+            raise self.refuse
+
     def authorize_post(self, request: object, csrf: str, /) -> object:
         if self.refuse is not None:
             raise self.refuse
@@ -343,7 +347,7 @@ class MediaRouteTests(RouteCase):
         support.enrol(self.store, "m-2")
         self.assertEqual(self.upload(self.machine, b"x").status, 400)
         self.assertEqual(
-            self.upload(self.machine, b"x", "request_key=req-0404").status, 404
+            self.upload(self.machine, b"x", "request_key=req-0404").status, 403
         )
         self.assertEqual(
             self.upload(self.machine, b"x", f"ledger_id={support.SIBLING}").status, 403
@@ -354,6 +358,21 @@ class MediaRouteTests(RouteCase):
         self.assertEqual(
             self.upload(self.seat, b"x", f"ledger_id={LEDGER}").status, 400
         )
+
+    def test_an_unknown_request_key_looks_like_one_of_another_machine(self) -> None:
+        self.sync()
+        other = support.enrol(self.store, "m-2")
+        payload = {"ask_id": "a42", "proof_sha256": support.PROOF}
+        support.record(
+            self.store, "fetch_proof", "req-0002", payload, int(support.START) + 30
+        )
+        theirs = self.upload(other, support.PROOF_BYTES, "request_key=req-0002")
+        unknown = self.upload(other, support.PROOF_BYTES, "request_key=req-0404")
+        self.assertEqual((theirs.status, theirs.payload), (403, {"error": "forbidden"}))
+        self.assertEqual(
+            (unknown.status, unknown.payload), (theirs.status, theirs.payload)
+        )
+        self.assertIsNone(self.store.blob(support.PROOF))
 
     def test_a_body_longer_than_it_says_or_over_the_limit_is_refused(self) -> None:
         limit = support.media_rules.MAX_MEDIA_BYTES
@@ -414,7 +433,21 @@ class CaptainReadTests(RouteCase):
                 self.ask("PUT", "/captain/api/preferences", body)
             self.assertEqual(raised.exception.status, 400)
         self.assertEqual(self.store.theme(), ("system", None))
-        self.assertEqual(self.sessions.posts, [])
+
+    def test_a_refused_session_is_told_nothing_about_the_body(self) -> None:
+        self.sessions.refuse = PermissionError("no")
+        for body in ({"theme": "sepia", "csrf": "t"}, {"theme": "dark"}, None):
+            with self.subTest(body), self.assertRaises(PermissionError):
+                self.ask("PUT", "/captain/api/preferences", body)
+        for path in (
+            CARD_PATH,
+            support.ASK_PATH + "/rank",
+            "/captain/api/credentials",
+            "/captain/api/machines/m-1/fence",
+        ):
+            with self.subTest(path), self.assertRaises(PermissionError):
+                self.ask("POST", path, {"unexpected": 1})
+        self.assertEqual(self.store.theme(), ("system", None))
 
     def test_fleets_join_fleet_cards_and_seat_cards_in_one_queue(self) -> None:
         self.sync()
@@ -616,6 +649,82 @@ class CaptainCommandTests(RouteCase):
             ("applied", {"sha256": support.PROOF, "available": True}),
         )
         self.assertEqual(len(self.sent), 1)
+
+    def test_a_replayed_answer_comes_from_the_state_file_when_the_projection_is_gone(
+        self,
+    ) -> None:
+        first = self.answer().payload
+        self.store.drop_projection()
+        self.assertEqual(self.answer().payload, first)
+        reply = self.refused(lambda: self.answer(pick="B"))
+        self.assertEqual(
+            (reply.status, reply.payload), (409, {"error": "key_conflict"})
+        )
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_answer_while_the_projection_is_empty_is_409_not_404(self) -> None:
+        self.store.drop_projection()
+        reply = self.refused(self.answer)
+        self.assertEqual(
+            (reply.status, reply.payload),
+            (409, {"error": "ledger_not_current", "ledgerState": "syncing"}),
+        )
+        self.assertEqual(self.sent, [])
+
+    def test_a_request_key_of_every_allowed_length_is_signed(self) -> None:
+        path = support.ASK_PATH + "/rank"
+        for length in (8, 74, 75, 80):
+            body = {"captainRank": length, "requestKey": "k" * length, "csrf": "t"}
+            with self.subTest(length=length):
+                ranked = self.ask("POST", path, body)
+                self.assertEqual(ranked.payload["answerState"], "applied")
+        self.verdict = None
+        longest = "a" * 80
+        self.assertEqual(self.answer(longest).payload["answerState"], "unknown")
+        fence = self.store.pending(longest).fence
+        self.assertEqual(fence["header"]["request_key"], "fence-" + longest)
+        self.assertTrue(
+            support.signer.verify_command(
+                support.signer.public_key(support.SEED), fence
+            )
+        )
+        self.assertEqual(self.refused(lambda: self.answer("b" * 81)).status, 400)
+        self.assertEqual(len(self.sent), 5)
+
+    def test_a_request_key_used_on_one_ledger_or_epoch_conflicts_on_another(
+        self,
+    ) -> None:
+        self.sync(5, ledger=support.SIBLING)
+        body = {"captainRank": 0, "requestKey": "req-0003", "csrf": "t"}
+        first = self.ask("POST", support.ASK_PATH + "/rank", body)
+        self.assertEqual(first.payload["answerState"], "applied")
+        sibling = f"/captain/asks/{support.SIBLING}:3:a42/rank"
+        later = f"/captain/asks/{LEDGER}:4:a42/rank"
+        for path in (sibling, later):
+            reply = self.refused(lambda path=path: self.ask("POST", path, body))
+            self.assertEqual(
+                (reply.status, reply.payload), (409, {"error": "key_conflict"})
+            )
+        other_kind = self.refused(lambda: self.answer("req-0003"))
+        self.assertEqual(
+            (other_kind.status, other_kind.payload), (409, {"error": "key_conflict"})
+        )
+        self.assertEqual(len(self.sent), 1)
+
+    def test_after_the_owner_is_fenced_the_new_owner_takes_answers(self) -> None:
+        self.verdict = None
+        self.assertEqual(self.answer().payload["answerState"], "unknown")
+        support.enrol(self.store, "m-2")
+        self.store.ingest_snapshot("m-2", "nonce-two", support.snapshot(5))
+        fenced = self.ask("POST", "/captain/api/machines/m-1/fence", {"csrf": "t"})
+        self.assertEqual(fenced.payload["movedLedgers"], 1)
+        refreshed = self.store.ingest_snapshot("m-2", "nonce-two", support.snapshot(5))
+        self.assertEqual((refreshed.fences, refreshed.ledger_state), ((), "current"))
+        self.assertEqual(self.answer().payload["answerState"], "voided")
+        self.verdict = "applied"
+        again = self.answer("req-0002")
+        self.assertEqual(again.payload["answerState"], "applied")
+        self.assertEqual([machine for machine, _ in self.sent], ["m-1", "m-2"])
 
 
 class ReadOnlyTests(RouteCase):

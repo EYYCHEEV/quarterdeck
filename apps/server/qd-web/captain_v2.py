@@ -19,7 +19,7 @@ FLEETS_PATH = "/captain/fleets"
 CREDENTIALS_PATH = "/captain/api/credentials"
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CARD_ANSWER = re.compile(
-    rf"/captain/cards/(fleet:{UUID}:[0-9]{{1,9}}:[A-Za-z0-9._-]{{1,80}})/answer"
+    rf"/captain/cards/fleet:({UUID}):([0-9]{{1,9}}):([A-Za-z0-9._-]{{1,80}})/answer"
 )
 ASK_ACTION = re.compile(
     rf"/captain/asks/({UUID}):([0-9]{{1,9}}):([a-z0-9][a-z0-9_-]{{0,28}})"
@@ -51,6 +51,8 @@ MINT_OPTIONAL = frozenset({"seatId", "machineUid", "pushTier"})
 
 class Sessions(Protocol):
     def authenticate(self, request: object) -> object: ...
+
+    def admit_post(self, request: object) -> None: ...
 
     def authorize_post(self, request: object, _csrf: str, /) -> object: ...
 
@@ -262,15 +264,40 @@ class CaptainRoutes:
         receipt = self._await(request_key)
         return self._outcome(pending if receipt is None else receipt)
 
-    def _known(
-        self, request_key: str, kind: str, payload: Mapping[str, object]
-    ) -> v2_store.Receipt | v2_store.Pending | None:
+    def _document(
+        self,
+        request: object,
+        body: bytes,
+        required: frozenset[str],
+        optional: frozenset[str] = frozenset(),
+    ) -> dict[str, object]:
         try:
-            return self.store.settled(request_key, kind, signer.payload_digest(payload))
-        except v2_store.KeyConflict:
-            raise v2_live.RouteRefused(409, "key_conflict") from None
+            return fields(body, required, optional)
+        except v2_live.RouteRefused:
+            self.sessions.admit_post(request)
+            raise
 
-    def _answer(self, card_id: str, document: dict[str, object]) -> dict[str, object]:
+    def _replay(
+        self,
+        held: v2_store.Receipt | v2_store.Pending,
+        kind: str,
+        ledger_id: str,
+        epoch: int,
+        payload: Mapping[str, object],
+    ) -> dict[str, object]:
+        asked = (kind, ledger_id, epoch, signer.payload_digest(payload))
+        stored = (held.command_kind, held.ledger_id, held.epoch, held.payload_sha256)
+        if stored != asked:
+            raise v2_live.RouteRefused(409, "key_conflict")
+        return self._outcome(held)
+
+    def _answer(
+        self,
+        ledger_id: str,
+        epoch: int,
+        raw_card_id: str,
+        document: dict[str, object],
+    ) -> dict[str, object]:
         request_key = request_key_of(document)
         rev = document["rev"]
         offer = document["offerHash"]
@@ -286,22 +313,22 @@ class CaptainRoutes:
             or len(note) > NOTE_LIMIT
         ):
             raise bad_request()
-        card = self.store.card(card_id)
-        if card is None:
-            raise not_found()
-        ledger_id = v2_store.as_text(card["ledger_id"])
         payload: dict[str, object] = {
-            "ask_id": card["ask_id"],
-            "raw_card_id": card["raw_card_id"],
+            "raw_card_id": raw_card_id,
             "rev": rev,
             "offer_hash": offer,
             "option_key": pick,
             "note_sha256": hashlib.sha256(note.encode("utf-8")).hexdigest(),
         }
-        known = self._known(request_key, "card_resolve", payload)
-        if known is not None:
-            return self._outcome(known)
+        held = self.store.known(request_key)
+        if held is not None:
+            asked = {**payload, "ask_id": held.ask_id}
+            return self._replay(held, "card_resolve", ledger_id, epoch, asked)
         self._current(ledger_id)
+        card = self.store.card(v2_store.fleet_card_id(ledger_id, epoch, raw_card_id))
+        if card is None:
+            raise not_found()
+        payload["ask_id"] = card["ask_id"]
         if rev != card["rev"] or offer != card["offer_hash"]:
             raise v2_live.RouteRefused(
                 409, "hold_superseded", {"currentRev": card["rev"]}
@@ -315,7 +342,6 @@ class CaptainRoutes:
         }
         if pick not in keys:
             raise bad_request()
-        epoch = v2_store.as_int(card["epoch"])
         return self._send("card_resolve", ledger_id, epoch, request_key, payload, note)
 
     def _ask(self, ledger_id: str, epoch: int, ask_id: str) -> dict[str, object]:
@@ -332,9 +358,9 @@ class CaptainRoutes:
         if not v2_store.is_int(rank):
             raise bad_request()
         payload: dict[str, object] = {"ask_id": ask_id, "captain_rank": rank}
-        known = self._known(request_key, "rank_edit", payload)
-        if known is not None:
-            return self._outcome(known)
+        held = self.store.known(request_key)
+        if held is not None:
+            return self._replay(held, "rank_edit", ledger_id, epoch, payload)
         self._current(ledger_id)
         self._ask(ledger_id, epoch, ask_id)
         return self._send("rank_edit", ledger_id, epoch, request_key, payload, "")
@@ -347,9 +373,9 @@ class CaptainRoutes:
         if not isinstance(proof, str) or signer.HEX_64.fullmatch(proof) is None:
             raise bad_request()
         payload: dict[str, object] = {"ask_id": ask_id, "proof_sha256": proof}
-        known = self._known(request_key, v2_store.FETCH_KIND, payload)
-        if known is not None:
-            return self._outcome(known)
+        held = self.store.known(request_key)
+        if held is not None:
+            return self._replay(held, v2_store.FETCH_KIND, ledger_id, epoch, payload)
         self._current(ledger_id)
         card = self._ask(ledger_id, epoch, ask_id).get("card")
         proofs = card.get("proof") if isinstance(card, dict) else None
@@ -403,21 +429,23 @@ class CaptainRoutes:
         epoch = LEDGER_EPOCH.fullmatch(path)
         revoke = CREDENTIAL_REVOKE.fullmatch(path)
         if answer is not None:
-            document = fields(body, ANSWER_FIELDS)
+            document = self._document(request, body, ANSWER_FIELDS)
             owner = self._authorized(request, document, fresh=True)
-            return self._reply(owner, self._answer(answer.group(1), document))
+            card = (answer.group(1), int(answer.group(2)), answer.group(3))
+            return self._reply(owner, self._answer(*card, document))
         if action is not None:
             ranked = action.group(4) == "rank"
-            document = fields(body, RANK_FIELDS if ranked else FETCH_FIELDS)
+            wanted = RANK_FIELDS if ranked else FETCH_FIELDS
+            document = self._document(request, body, wanted)
             owner = self._authorized(request, document, fresh=False)
             target = (action.group(1), int(action.group(2)), action.group(3))
             run = self._rank if ranked else self._fetch
             return self._reply(owner, run(*target, document))
         if path == CREDENTIALS_PATH:
-            document = fields(body, MINT_REQUIRED, MINT_OPTIONAL)
+            document = self._document(request, body, MINT_REQUIRED, MINT_OPTIONAL)
             owner = self._authorized(request, document, fresh=True)
             return self._reply(owner, self._mint(document))
-        document = fields(body, CSRF_FIELDS)
+        document = self._document(request, body, CSRF_FIELDS)
         owner = self._authorized(request, document, fresh=True)
         try:
             if fence is not None:
@@ -436,11 +464,11 @@ class CaptainRoutes:
         return self._reply(owner, result)
 
     def _put(self, body: bytes, request: object) -> v2_live.Reply:
-        document = fields(body, PREFERENCE_FIELDS)
+        document = self._document(request, body, PREFERENCE_FIELDS)
+        owner = self._authorized(request, document, fresh=False, put=True)
         theme = document["theme"]
         if not isinstance(theme, str) or theme not in v2_store.THEMES:
             raise bad_request()
-        owner = self._authorized(request, document, fresh=False, put=True)
         self.store.set_theme(theme)
         return self._reply(owner, self._preferences())
 
