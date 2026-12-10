@@ -1,0 +1,27 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:hosted,real:local",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "captain",
+      "client_id": "dup-2",
+      "op": "chat_send",
+      "seat": "bot-a",
+      "text": "f"
+    },
+    {
+      "actor": "captain",
+      "client_id": "dup-2",
+      "expect": {
+        "status": 409
+      },
+      "op": "chat_send",
+      "seat": "bot-a",
+      "text": "s"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:chat_send",
+  "source_case": "flood-duplicate-client-id-conflict"
+}

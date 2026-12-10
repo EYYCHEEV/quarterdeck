@@ -1,0 +1,19 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:local",
+  "mutation": "",
+  "ops": [
+    {
+      "client_id": "c",
+      "expect": {
+        "status": 403
+      },
+      "op": "seat_reply",
+      "seat": "bot-a",
+      "text": "S"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:seat_reply",
+  "source_case": "spoof-seat-replies-as-other-seat"
+}

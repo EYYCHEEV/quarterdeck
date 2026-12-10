@@ -1,0 +1,21 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "reference:html_proof_scripts",
+  "mutation": "interleave: raced ops 1 and 2",
+  "ops": [
+    {
+      "actor": "bot-a",
+      "content": "<html><b",
+      "name": "proof.png",
+      "op": "media_put"
+    },
+    {
+      "actor": "captain",
+      "op": "media_get",
+      "sha256": "$blob:proof.png"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "html_inert:script-src",
+  "source_case": "malformed-png-extension-html"
+}
