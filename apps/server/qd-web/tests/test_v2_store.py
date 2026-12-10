@@ -1,6 +1,8 @@
 import importlib
 import sys
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -264,6 +266,69 @@ class LifecycleTests(StoreCase):
             facts.update(frozen)
             self.assertNotEqual(v2_store.ledger_state(**facts), "current")
 
+    def test_a_machine_that_is_up_in_the_second_of_its_snapshot_is_current_at_once(self) -> None:
+        self.store.stream_closed("m-1")
+        self.clock.now += 60
+        self.assertEqual(self.take(5, nonce="nonce-two").ledger_state, "syncing")
+        self.store.stream_opened("m-1")
+        self.assertEqual(self.store.ledger_status(LEDGER), "current")
+
+    def test_a_stream_that_closes_in_the_first_second_of_its_session_is_offline_after_the_grace(self) -> None:
+        closers = {"closed": lambda: self.store.stream_closed("m-1"), "restart": self.store.reset_streams}
+        for seq, (name, close) in enumerate(closers.items(), start=5):
+            with self.subTest(name):
+                self.assertEqual(self.take(seq, nonce=f"nonce-{name}").ledger_state, "current")
+                close()
+                self.clock.now += v2_store.STREAM_GRACE
+                self.assertEqual(self.store.ledger_status(LEDGER), "syncing")
+                self.clock.now += 1
+                self.assertEqual(self.store.ledger_status(LEDGER), "offline")
+                self.store.stream_opened("m-1")
+
+    def test_a_session_that_starts_in_the_second_the_last_stream_closed_has_45_seconds_to_connect(self) -> None:
+        self.take(5)
+        self.clock.now += 100
+        self.store.stream_closed("m-1")
+        self.assertEqual(self.take(6, nonce="nonce-two").ledger_state, "syncing")
+        self.clock.now += v2_store.STALE_AFTER - 1
+        self.assertEqual(self.store.ledger_status(LEDGER), "syncing")
+        self.clock.now += 1
+        self.assertEqual(self.store.ledger_status(LEDGER), "offline")
+
+
+class WatchTests(StoreCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.take(5)
+        self.store.watch_states()
+        self.clock.now += 1
+        self.heard.clear()
+
+    def test_two_changes_inside_one_sweep_still_announce_the_last_one(self) -> None:
+        self.store.stream_closed("m-1")
+        self.assertEqual((self.states(), self.heard), ({LEDGER: "syncing"}, [("fleets", {})]))
+        self.clock.now += v2_store.STREAM_GRACE + 1
+        self.assertTrue(self.store.watch_states())
+        self.assertEqual((self.states(), self.heard), ({LEDGER: "offline"}, [("fleets", {})] * 2))
+
+    def test_a_sweep_says_nothing_while_the_state_is_the_one_last_announced(self) -> None:
+        self.assertFalse(self.store.watch_states())
+        self.store.stream_closed("m-1")
+        self.heard.clear()
+        for seconds in (0, 5, 5):
+            self.clock.now += seconds
+            self.assertFalse(self.store.watch_states())
+        self.assertEqual(self.heard, [])
+        self.clock.now += 1
+        self.assertEqual([self.store.watch_states() for _ in range(3)], [True, False, False])
+        self.assertEqual(self.heard, [("fleets", {})])
+
+    def test_a_state_that_changes_and_changes_back_between_sweeps_is_announced_each_time(self) -> None:
+        self.store.stream_closed("m-1")
+        self.store.stream_opened("m-1")
+        self.assertEqual((self.states(), self.heard), ({LEDGER: "current"}, [("fleets", {})] * 2))
+        self.assertFalse(self.store.watch_states())
+
 
 class ProjectionTests(StoreCase):
     def test_a_dropped_projection_keeps_receipts_and_preferences(self) -> None:
@@ -394,6 +459,39 @@ class CommandTests(StoreCase):
         with self.assertRaises(v2_store.StoreRefusedError):
             self.store.record_receipt("m-1", support.answer_receipt("req-0001", "made_up"))
         self.assertIsNone(self.store.receipt("req-0001"))
+
+    def command(self, key: str, option: str = "A") -> tuple[Any, bool]:
+        primary, fence = support.command_signer().sign_pair(
+            "card_resolve",
+            machine_uid="m-1",
+            ledger_id=LEDGER,
+            epoch=3,
+            request_key=key,
+            expires_at_unix=NOW + 30,
+            payload=support.resolve_payload(option),
+        )
+        return self.store.record_command(primary.envelope(), fence.envelope())
+
+    def test_a_request_key_is_recorded_once_and_read_back_ever_after(self) -> None:
+        first, recorded = self.command("req-0001")
+        self.assertTrue(recorded)
+        self.assertEqual(self.command("req-0001", "B"), (first, False))
+        self.assertEqual(self.store.pending_commands(), [first])
+        self.store.record_receipt("m-1", support.answer_receipt("req-0001", "applied"))
+        self.assertEqual(self.command("req-0001"), (self.store.receipt("req-0001"), False))
+        self.assertEqual(self.store.pending_commands(), [])
+
+    def test_threads_racing_on_one_request_key_record_it_once(self) -> None:
+        gate = threading.Barrier(8)
+
+        def run(option: str) -> tuple[Any, bool]:
+            gate.wait(5)
+            return self.command("req-0001", option)
+
+        with ThreadPoolExecutor(8) as pool:
+            taken = list(pool.map(run, "ABABABAB"))
+        self.assertEqual(sorted(recorded for _, recorded in taken), [False] * 7 + [True])
+        self.assertEqual([held for held, _ in taken], self.store.pending_commands() * 8)
 
 
 class GrantTests(StoreCase):

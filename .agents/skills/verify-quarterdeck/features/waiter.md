@@ -10,7 +10,7 @@
 - An offer whose invocation was cancelled or failed wakes the agent again, at most three times per message.
 - Routine notices wait 3 s to batch; a chat message or an urgent notice wakes at once.
 - Outbox drain and home store fetch with 1 s to 60 s backoff, without exiting, on a thread of their own: a home store that hangs delays neither the local wake nor `beat`.
-- `beat` touched every 5 s; `qd seat status` reports `up`, `down`, `unconfirmed` or `restarting`.
+- `beat` touched every 5 s; `qd seat status` reports `up`, `down`, `unconfirmed` or `restarting`, and while `down` names the command that brings the waiter back in `recovery`.
 
 ## How to get to it (user POV)
 

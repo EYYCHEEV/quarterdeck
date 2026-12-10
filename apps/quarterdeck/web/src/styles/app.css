@@ -1031,6 +1031,8 @@ textarea::placeholder {
   min-height: var(--hit);
   padding: var(--space-2) var(--space-3);
   resize: none;
+  font-size: var(--text-lead);
+  line-height: var(--leading-input);
   color: var(--ink);
   background: var(--bg);
   border: var(--line-w) solid var(--line-strong);

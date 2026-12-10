@@ -21,7 +21,8 @@ LEDGER_ID = re.compile(r"[0-9a-f-]{36}")
 ASK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,28}")
 RAW_CARD_ID = re.compile(r"[A-Za-z0-9._-]{1,80}")
 CARD_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
-CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
 
 Json = dict[str, Any]
 
@@ -56,5 +57,13 @@ def label(value: object, limit: int) -> str | None:
     if not isinstance(value, str) or not 0 < len(value) <= limit:
         return None
     if CONTROL.search(value) is not None:
+        return None
+    return value
+
+
+def prose(value: object, limit: int) -> str | None:
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    if UNSTORABLE.search(value) is not None:
         return None
     return value

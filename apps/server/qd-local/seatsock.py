@@ -1,6 +1,10 @@
 import contextlib
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import socket
 import stat
 import threading
@@ -10,7 +14,7 @@ from pathlib import Path
 
 import peercred
 from fleetdesk import seat_card_id
-from localchat import TEXT_CHARS, checked_attachments, checked_quote
+from localchat import TEXT_CHARS, checked_attachments, checked_quote, stored
 from localmedia import BlobStore, MediaRefusedError, Reader
 from localstore import Card, Draft, LocalStore, Message, Seat
 from localwire import (
@@ -22,6 +26,7 @@ from localwire import (
     Json,
     RefusedError,
     label,
+    prose,
     whole,
 )
 
@@ -35,6 +40,7 @@ STATES = ("delivered", "read")
 OPTIONS = 8
 ANSWERS = 100
 BAD = "bad_request"
+TOKEN = re.compile(r"[0-9a-f]{64}")
 
 
 class SeatSocketRefusedError(RuntimeError):
@@ -57,6 +63,17 @@ def _stamp(request: Json, name: str) -> int:
     if value is None or value < 0:
         raise _refuse()
     return value
+
+
+def _token_sha256(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def _proved(request: Json, held: str) -> bool:
+    token = request.get("token")
+    if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
+        return False
+    return hmac.compare_digest(_token_sha256(token), held)
 
 
 def inbox_item(message: Message) -> Json:
@@ -87,8 +104,7 @@ class SeatDesk:
         self._store = store
         self._blobs = blobs
         self._clock = clock
-        self._ops: dict[str, Callable[[Json, Reader], Json]] = {
-            "register": self._register,
+        self._ops: dict[str, Callable[[str, Json, Reader], Json]] = {
             "inbox": self._inbox,
             "receipt": self._receipt,
             "reply": self._reply,
@@ -103,22 +119,31 @@ class SeatDesk:
             return {"ok": False, "error": BAD}
         if not isinstance(request, dict):
             return {"ok": False, "error": BAD}
-        op = self._ops.get(str(request.get("op", request.get("kind"))))
-        if op is None:
-            return {"ok": False, "error": "unknown_op"}
+        name = str(request.get("op", request.get("kind")))
         try:
-            return {"ok": True, **op(request, read)}
+            if name == "register":
+                return {"ok": True, **self._register(request)}
+            op = self._ops.get(name)
+            if op is None:
+                return {"ok": False, "error": "unknown_op"}
+            return {"ok": True, **op(self._seat(request), request, read)}
         except RefusedError as refusal:
             return {"ok": False, "error": refusal.code}
 
-    def _known_seat(self, request: Json) -> str:
+    def _seat(self, request: Json) -> str:
         seat_id = _seat_id(request)
-        if self._store.seat(seat_id) is None:
+        held = self._store.seat_token(seat_id)
+        if held is None:
             raise _refuse("unknown_seat")
+        if not _proved(request, held):
+            raise RefusedError(403, "forbidden")
         return seat_id
 
-    def _register(self, request: Json, _read: Reader) -> Json:
+    def _register(self, request: Json) -> Json:
         seat_id = _seat_id(request)
+        held = self._store.seat_token(seat_id)
+        if held and not _proved(request, held):
+            raise RefusedError(403, "forbidden")
         name, cli_kind = (
             label(request.get("name"), 80),
             label(request.get("cli_kind"), 40),
@@ -130,25 +155,21 @@ class SeatDesk:
             raise _refuse()
         if ledger_id is not None and (not isinstance(ledger_id, str) or LEDGER_ID.fullmatch(ledger_id) is None):
             raise _refuse()
-        self._store.upsert_seat(
-            Seat(
-                seat_id,
-                name,
-                request["kind"],
-                cli_kind,
-                request["push_tier"],
-                ledger_id,
-                0,
-            )
-        )
-        return {"seat_id": seat_id, "protocol": PROTOCOL}
+        seat = Seat(seat_id, name, request["kind"], cli_kind, request["push_tier"], ledger_id, 0)
+        reply = {"seat_id": seat_id, "protocol": PROTOCOL}
+        if held:
+            self._store.upsert_seat(seat)
+            return reply
+        token = secrets.token_hex(32)
+        if not self._store.upsert_seat(seat, _token_sha256(token)):
+            raise RefusedError(403, "forbidden")
+        return {**reply, "token": token}
 
-    def _inbox(self, request: Json, _read: Reader) -> Json:
-        seat_id = self._known_seat(request)
+    def _inbox(self, seat_id: str, _request: Json, _read: Reader) -> Json:
         return {"messages": [inbox_item(item) for item in self._store.inbox(seat_id)]}
 
-    def _receipt(self, request: Json, _read: Reader) -> Json:
-        seat_id, at = _seat_id(request), _stamp(request, "at_unix")
+    def _receipt(self, seat_id: str, request: Json, _read: Reader) -> Json:
+        at = _stamp(request, "at_unix")
         message_id, state = request.get("msg_id"), request.get("state")
         if request.get("format") != "chat-receipt/1" or request.get("kind") != "receipt":
             raise _refuse()
@@ -161,9 +182,9 @@ class SeatDesk:
             raise _refuse("not_addressed")
         return {"msg_id": message_id, "state": state}
 
-    def _reply(self, request: Json, _read: Reader) -> Json:
-        seat_id, gen = self._known_seat(request), _stamp(request, "gen")
-        client_id, body = request.get("client_id"), request.get("body")
+    def _reply(self, seat_id: str, request: Json, _read: Reader) -> Json:
+        gen = _stamp(request, "gen")
+        client_id, body = request.get("client_id"), prose(request.get("body"), TEXT_CHARS)
         answers = request.get("answers")
         _stamp(request, "at_unix")
         if request.get("format") != "chat-reply/1" or request.get("kind") != "reply":
@@ -172,15 +193,12 @@ class SeatDesk:
             raise _refuse()
         if request.get("id") != "reply-" + client_id:
             raise _refuse()
-        if not isinstance(body, str) or len(body) > TEXT_CHARS:
+        if body is None:
             raise _refuse()
         if not isinstance(answers, list) or len(answers) > ANSWERS:
             raise _refuse()
         if not all(isinstance(item, str) for item in answers):
             raise _refuse()
-        held = self._store.find_message(seat_id, "bot", client_id)
-        if held is not None:
-            return {"id": held.id, "fresh": False}
         attachments = (
             checked_attachments(self._store, request["attachments"], "seat:" + seat_id)
             if "attachments" in request
@@ -198,16 +216,16 @@ class SeatDesk:
             answers=answers,
             gen=gen,
         )
-        message, fresh = self._store.add_message(draft)
+        message, fresh = stored(self._store, draft)
         return {"id": message.id, "fresh": fresh}
 
-    def _card(self, request: Json, _read: Reader) -> Json:
-        seat_id, sent_at = self._known_seat(request), _stamp(request, "sent_at_unix")
+    def _card(self, seat_id: str, request: Json, _read: Reader) -> Json:
+        sent_at = _stamp(request, "sent_at_unix")
         card_id, options = request.get("card_id"), request.get("options")
-        title, body = label(request.get("title"), 200), request.get("body")
+        title, body = label(request.get("title"), 200), prose(request.get("body"), TEXT_CHARS)
         if not isinstance(card_id, str) or RAW_CARD_ID.fullmatch(card_id) is None:
             raise _refuse()
-        if title is None or not isinstance(body, str) or len(body) > TEXT_CHARS:
+        if title is None or body is None:
             raise _refuse()
         if not isinstance(options, list) or not 0 < len(options) <= OPTIONS:
             raise _refuse()
@@ -236,8 +254,8 @@ class SeatDesk:
         )
         return {"card_id": global_id}
 
-    def _media(self, request: Json, read: Reader) -> Json:
-        seat_id, size = self._known_seat(request), whole(request.get("size"))
+    def _media(self, seat_id: str, request: Json, read: Reader) -> Json:
+        size = whole(request.get("size"))
         if size is None or label(request.get("name"), 255) is None:
             raise _refuse()
         try:

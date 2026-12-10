@@ -221,6 +221,11 @@ class CaptainRoutes:
             "detail": {},
         }
 
+    def _resolved(self, held: v2_store.Receipt | v2_store.Pending) -> dict[str, object]:
+        if isinstance(held, v2_store.Pending):
+            return self._outcome(self._await(held.request_key) or held)
+        return self._outcome(held)
+
     def _current(self, ledger_id: str) -> str:
         machine_uid = self.store.owner(ledger_id)
         if machine_uid is None:
@@ -251,10 +256,11 @@ class CaptainRoutes:
             expires_at_unix=int(self._clock()) + v2_store.COMMAND_TTL,
             payload=payload,
         )
-        pending = self.store.record_command(primary.envelope(), None if fence is None else fence.envelope())
+        held, recorded = self.store.record_command(primary.envelope(), None if fence is None else fence.envelope())
+        if not recorded:
+            return self._replay(held, kind, ledger_id, epoch, payload)
         self._dispatch(machine_uid, {"command": primary.envelope(), "note": note})
-        receipt = self._await(request_key)
-        return self._outcome(pending if receipt is None else receipt)
+        return self._resolved(held)
 
     def _document(
         self,
@@ -281,7 +287,7 @@ class CaptainRoutes:
         stored = (held.command_kind, held.ledger_id, held.epoch, held.payload_sha256)
         if stored != asked:
             raise v2_live.RouteRefusedError(409, "key_conflict")
-        return self._outcome(held)
+        return self._resolved(held)
 
     def _answer(
         self,

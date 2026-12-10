@@ -112,7 +112,8 @@ class ForwardReachesTheSeatTests(hosted_case.HostedCase):
         listener = sys.modules["seatsock"].SeatSocket(home.home, home.seats)
         listener.start()
         self.addCleanup(listener.close)
-        entry = self.pulled(self.qd.seat_socket.SeatSocketHome(listener.path, "bot-c"), home.clock())
+        token = self.qd.httpwire.Secret(home.tokens["bot-c"])
+        entry = self.pulled(self.qd.seat_socket.SeatSocketHome(listener.path, "bot-c", token), home.clock())
         self.assertEqual((entry["msg_id"], entry["sender"], entry["text"]), (sent["id"], "captain", WORDS))
         self.assertEqual(entry["forwardedFrom"], origin)
         [shown] = home.call("GET", "/captain/api/chat/bot-c").json["messages"]

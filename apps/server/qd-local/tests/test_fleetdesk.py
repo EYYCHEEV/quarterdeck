@@ -258,14 +258,25 @@ class WaiterTest(DeskCase):
                 self.assertEqual(self._ledger()["seq"], seq)
                 self.assertNotIn(b"waiter", self._served())
 
-    def test_a_restart_hides_a_down_waiter_until_its_grace_ends(self) -> None:
+    def test_a_restart_hides_a_down_waiter_in_its_grace_and_after_it(self) -> None:
         grace = self.home.clock() + 30
         self._project(lifecycle="restarting", grace_until=grace, waiter="down", since=SINCE, seq=11)
         self.assertEqual(self._ledger()["ledgerState"], "restarting")
         self.assertNotIn(b"waiter", self._served())
         self.home.clock.advance(30)
+        self.assertEqual(self._ledger()["ledgerState"], "down")
+        self.assertNotIn(b"waiter", self._served())
+
+    def test_a_down_waiter_is_named_only_while_its_fleet_runs(self) -> None:
+        for seq, lifecycle in enumerate(("down", "paused", "moved"), 11):
+            with self.subTest(lifecycle=lifecycle):
+                self._project(lifecycle=lifecycle, waiter="down", since=SINCE, seq=seq)
+                self.assertEqual(self._ledger()["ledgerState"], "down")
+                self.assertNotIn(b"waiter", self._served())
+        self._project(waiter="down", since=SINCE, seq=14)
         ledger = self._ledger()
-        self.assertEqual((ledger["ledgerState"], ledger["waiterDown"]), ("down", {"since": SINCE}))
+        self.assertEqual((ledger["ledgerState"], ledger["waiterDown"]), ("current", {"since": SINCE}))
+        self.assertIn(b'"waiterDown":{"since":"' + SINCE.encode("ascii") + b'"}', self._served())
 
     def test_a_projection_with_no_health_or_a_bad_one_is_current_and_names_no_waiter(self) -> None:
         bad: tuple[object, ...] = (
@@ -803,6 +814,14 @@ class SeatCardTest(DeskCase):
         self.assertEqual(self._pick("Z").status, 400)
         reply = self._answer("A", card_id="seat:bot-b:q2", rev=1)
         self.assertEqual(reply.status, 404)
+
+    def test_a_note_that_cannot_be_stored_as_text_is_refused_and_leaves_the_card_open(self) -> None:
+        for note in ("before\x00after", "half a \ud83d pair"):
+            with self.subTest(note=note):
+                reply = self._pick("B", note=note)
+                self.assertEqual((reply.status, reply.json), (400, {"error": "bad_request"}))
+        self.assertEqual(self.home.call("GET", "/captain/cards").json["cards"][0]["answerState"], "pending")
+        self.assertEqual(self.home.seat({"op": "inbox", "seat_id": "bot-b"})["messages"], [])
 
 
 if __name__ == "__main__":

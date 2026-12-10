@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import TracebackType
@@ -37,10 +37,13 @@ CHAT_PAGE_BYTES = 786_432
 CHAT_AFTER = 50
 CHAT_FEATURES = ("quote", "read", "cursor")
 QUOTE_LIMIT = 280
+CHAT_TEXT_CHARS = 200_000
+UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
 QUOTE_SHOWN = 4000
 NAME_LIMIT = 40
 UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"})
 BOT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 RECEIPT_FEATURES = ("delivered", "answers", "attachments", "forward")
 SEAT_CARD_STATES = {"open": "pending", "done": "applied", "withdrawn": "voided"}
 PRODUCT_NAMES = {
@@ -249,6 +252,34 @@ def chat_origin(value: Any) -> dict[str, Any] | None:
     ):
         return None
     return value
+
+
+def chat_shape(document: Any) -> bool:
+    if not isinstance(document, dict):
+        return False
+    client_id = document.get("clientId")
+    return (
+        document.get("qd") == "chat/1"
+        and isinstance(document.get("bot"), str)
+        and isinstance(document.get("text"), str)
+        and (client_id is None or (isinstance(client_id, str) and CLIENT_ID.fullmatch(client_id) is not None))
+    )
+
+
+def bot_chat_refusal(document: dict[str, Any], known_captain_ids: Collection[str]) -> str | None:
+    if not chat_shape(document):
+        return "bad_request"
+    text = document["text"]
+    if len(text) > CHAT_TEXT_CHARS:
+        return "too_large"
+    if UNSTORABLE.search(text) is not None:
+        return "bad_request"
+    if not text and chat_attachments(document.get("attachments")) is None:
+        return "bad_request"
+    answers = document.get("answers", [])
+    if answers != [] and (chat_answers(answers) is None or any(item not in known_captain_ids for item in answers)):
+        return "bad_request"
+    return None
 
 
 def display_name(bot: str, names: Mapping[str, str]) -> str | None:
@@ -871,7 +902,7 @@ class CardService:
 
     @staticmethod
     def _request(request_id: str) -> str:
-        if not isinstance(request_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id) is None:
+        if not isinstance(request_id, str) or CLIENT_ID.fullmatch(request_id) is None:
             raise CardRefusedError("request id is invalid")
         return request_id
 
@@ -915,95 +946,104 @@ class CardService:
         self,
         message: MailMessage,
         bot: str,
+        known: Collection[str],
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         if message.subject != f"CHAT: {bot}" or message.sender not in {bot, self.account_name}:
             return None
         try:
             document = json.loads(message.body)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
             return None
-        if not isinstance(document, dict):
-            return None
-        client_id = document.get("clientId")
-        if (
-            document.get("qd") != "chat/1"
-            or document.get("bot") != bot
-            or not isinstance(document.get("text"), str)
-            or (
-                client_id is not None
-                and (
-                    not isinstance(client_id, str)
-                    or re.fullmatch(
-                        r"[A-Za-z0-9_-]{1,80}",
-                        client_id,
-                    )
-                    is None
-                )
-            )
-        ):
+        mine = message.sender == self.account_name
+        accepted = chat_shape(document) if mine else bot_chat_refusal(document, known) is None
+        if not accepted or document["bot"] != bot:
             return None
         event = {
             "id": message.id,
-            "from": ("account" if message.sender == self.account_name else "bot"),
+            "from": "account" if mine else "bot",
             "text": document["text"],
             "at": message.sent,
         }
+        client_id = document.get("clientId")
         if client_id is not None:
             event["clientId"] = client_id
-        if message.sender == self.account_name and isinstance(document.get("fresh"), bool):
-            event["fresh"] = document["fresh"]
-        if message.sender == bot:
-            answers = chat_answers(document.get("answers"))
-            if answers is not None:
-                event["answers"] = answers
-        else:
+        if mine:
+            if isinstance(document.get("fresh"), bool):
+                event["fresh"] = document["fresh"]
             origin = chat_origin(document.get("forwardedFrom"))
             if origin is not None:
                 event["forwardedFrom"] = origin
+        elif document.get("answers"):
+            event["answers"] = document["answers"]
         attachments = chat_attachments(document.get("attachments"))
         if attachments is not None:
             event["attachments"] = attachments
         return event, document
+
+    def _captain_ids(self, bot: str, messages: Iterable[MailMessage]) -> set[str]:
+        return {
+            message.id
+            for message in messages
+            if message.sender == self.account_name and self._chat_parse(message, bot, ()) is not None
+        }
+
+    def _chat_entries(
+        self,
+        bot: str,
+        mails: Sequence[MailMessage],
+    ) -> list[tuple[MailMessage, dict[str, Any], dict[str, Any]]]:
+        own: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for message in mails:
+            if message.sender == self.account_name:
+                parsed = self._chat_parse(message, bot, ())
+                if parsed is not None:
+                    own[message.id] = parsed
+        entries: list[tuple[MailMessage, dict[str, Any], dict[str, Any]]] = []
+        for message in mails:
+            mine = message.sender == self.account_name
+            parsed = own.get(message.id) if mine else self._chat_parse(message, bot, own)
+            if parsed is not None:
+                entries.append((message, *parsed))
+        return entries
 
     def _settle_answers(self, messages: list[MailMessage]) -> None:
         receipts = self.receipts
         if receipts is None:
             return
         allowed = self._chat_set()
-        mine: dict[str, set[str]] = {}
-        fresh: list[tuple[str, MailMessage]] = []
+        fresh: dict[str, list[MailMessage]] = {}
         heard: set[str] = set()
         for message in messages:
             if not message.subject.startswith("CHAT: "):
                 continue
             bot = message.subject.removeprefix("CHAT: ")
-            if bot not in allowed:
+            if bot not in allowed or message.sender != bot:
                 continue
-            if message.sender == self.account_name:
-                mine.setdefault(bot, set()).add(message.id)
-            elif message.sender == bot:
+            if message.id in self._answered:
                 heard.add(message.id)
-                if message.id not in self._answered:
-                    fresh.append((bot, message))
-        for bot, message in fresh:
-            event = self._chat_event(message, bot)
-            if event is None:
-                continue
-            known = mine.get(bot, ())
-            named = [item for item in event.get("answers", ()) if item in known]
-            if named:
-                receipts.advance_answers(
-                    bot,
-                    named,
-                    int(datetime.fromisoformat(message.sent).timestamp()),
-                )
+            else:
+                fresh.setdefault(bot, []).append(message)
+        for bot, replies in fresh.items():
+            known = self._captain_ids(bot, messages)
+            for message in replies:
+                parsed = self._chat_parse(message, bot, known)
+                if parsed is None:
+                    continue
+                heard.add(message.id)
+                answers = parsed[0].get("answers")
+                if answers:
+                    receipts.advance_answers(
+                        bot,
+                        answers,
+                        int(datetime.fromisoformat(message.sent).timestamp()),
+                    )
         self._answered = heard
 
     def chat_addressed(self, bot: str, message_id: str) -> bool:
         return bot in self._chat_set() and any(
             message.id == message_id
             and message.sender == self.account_name
-            and self._chat_event(message, bot) is not None
+            and self._chat_parse(message, bot, ()) is not None
             for message in self._messages
         )
 
@@ -1036,14 +1076,6 @@ class CardService:
             if held is not None:
                 self.receipts.grant(held.realm, f"seat:{bot}", item["sha256"])
 
-    def _chat_event(
-        self,
-        message: MailMessage,
-        bot: str,
-    ) -> dict[str, Any] | None:
-        parsed = self._chat_parse(message, bot)
-        return None if parsed is None else parsed[0]
-
     def _chat_info(self, bot: str) -> dict[str, str]:
         info = {"id": bot}
         note = self._chat_notes.get(bot)
@@ -1053,7 +1085,7 @@ class CardService:
 
     def chat(self, bot: str) -> dict[str, Any]:
         bot = self._chat_bot(bot, self._chat_set())
-        messages = [event for message in self._messages if (event := self._chat_event(message, bot)) is not None]
+        messages = [event for _, event, _ in self._chat_entries(bot, self._chat_mails(self._messages, bot))]
         return {
             "bot": self._chat_info(bot),
             "messages": messages,
@@ -1067,11 +1099,7 @@ class CardService:
         return [message for message in messages if message.subject == subject]
 
     def _chat_view(self, bot: str, mails: list[MailMessage], waiter: str | None) -> dict[str, Any]:
-        entries: list[tuple[MailMessage, dict[str, Any], dict[str, Any]]] = []
-        for message in mails:
-            parsed = self._chat_parse(message, bot)
-            if parsed is not None:
-                entries.append((message, *parsed))
+        entries = self._chat_entries(bot, mails)
         events = [event for _, event, _ in entries]
         index = {event["id"]: number for number, event in enumerate(events)}
         mine = [number for number, event in enumerate(events) if event["from"] == "account"]
@@ -1219,7 +1247,7 @@ class CardService:
             enrolment = None if receipts is None else receipts.enrolment(bot)
             if enrolment is None and bot not in self._commanders:
                 continue
-            events = [event for message in mails if (event := self._chat_event(message, bot)) is not None]
+            events = [event for _, event, _ in self._chat_entries(bot, mails)]
             if enrolment is None:
                 due = next_quiet_due((events,), now)
             else:
@@ -1392,13 +1420,15 @@ class CardService:
         }
 
     def chat_sent(self, bot: str, message_id: str) -> dict[str, Any] | None:
-        for message in self._messages:
+        messages = self._messages
+        for message in messages:
             if message.id == message_id:
-                event = self._chat_event(message, bot)
-                if event is None:
+                known = () if message.sender == self.account_name else self._captain_ids(bot, messages)
+                parsed = self._chat_parse(message, bot, known)
+                if parsed is None:
                     return None
-                shown = self._chat_message(event)
-                self._chat_extras(bot, event, shown, {})
+                shown = self._chat_message(parsed[0])
+                self._chat_extras(bot, parsed[0], shown, {})
                 return shown
         return None
 
@@ -1410,7 +1440,7 @@ class CardService:
         attachments: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[str, str]:
         bot = self._chat_bot(bot, self._chat_set())
-        if not isinstance(text, str) or not (text or attachments):
+        if not isinstance(text, str) or not (text or attachments) or UNSTORABLE.search(text) is not None:
             raise ChatTextRefusedError("chat text is invalid")
         return bot, self._request(request_id)
 

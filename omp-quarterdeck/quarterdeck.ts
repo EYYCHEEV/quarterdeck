@@ -2768,10 +2768,18 @@ async function replaceSeatFile(directory: string, name: string, content: string)
   await syncDirectory(directory);
 }
 
+let lastSeatStamp = 0n;
+
+function nextSeatStamp() {
+  const now = BigInt(Date.now()) * 1_000_000n + process.hrtime.bigint() % 1_000_000n;
+  lastSeatStamp = now > lastSeatStamp ? now : lastSeatStamp + 1n;
+  return lastSeatStamp;
+}
+
 async function publishSeatFiles(directory: string, contents: readonly string[]) {
   if (contents.length === 0) return;
   for (const content of contents) {
-    const stamp = `${BigInt(Date.now()) * 1_000_000n + process.hrtime.bigint() % 1_000_000n}-${process.pid}-${randomBytes(4).toString("hex")}`;
+    const stamp = `${nextSeatStamp()}-${process.pid}-${randomBytes(4).toString("hex")}`;
     await writeSeatFile(directory, `.tmp-${stamp}`, `${stamp}.json`, `${content}\n`);
   }
   await syncDirectory(directory);

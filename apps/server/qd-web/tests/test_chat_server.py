@@ -472,8 +472,8 @@ class ChatThreadTests(unittest.TestCase):
     def test_the_largest_message_fits_in_one_page_under_the_apps_read_limit(self) -> None:
         cases = (
             ("the largest send", "\U0001f600" * 32768, 5),
-            ("a bot mail as large as the mail limit", "x" * 262144, 2),
-            ("a message larger than the budget", "x" * 800000, 1),
+            ("the largest bot message", "x" * 200000, 3),
+            ("a message larger than the budget", "\U0001f600" * 200000, 1),
         )
         for label, text, expected in cases:
             with self.subTest(message=label):
@@ -797,6 +797,16 @@ class ChatSendTests(unittest.TestCase):
                 self.assertEqual(answer(env.send("bot-b", "Hi")), (502, {"error": "mail"}))
         env.mail.fail = None
         self.assertEqual(answer(env.send("bot-b", "Hi"))[0], 200)
+
+    def test_a_client_id_the_mail_server_holds_with_other_words_is_409_key_conflict(self) -> None:
+        env = Env(self)
+        env.refresh()
+        env.mail.fail = qd_jmap.KeyConflict("other words")
+        self.assertEqual(answer(env.send("bot-b", "Hi", client_id="client-aaa")), (409, {"error": "key_conflict"}))
+        self.assertEqual(env.service.chat_thread("bot-b")["messages"], [])
+        env.mail.fail = None
+        status, body = answer(env.send("bot-b", "Hi", client_id="client-aaa"))
+        self.assertEqual((status, body["text"]), (200, "Hi"))
 
     def test_a_failed_send_is_not_remembered_as_sent(self) -> None:
         env = Env(self)

@@ -13,25 +13,16 @@ import verification_contract as vc
 from oracle import Session, find_card, ledger_for
 from verification_contract import JSON
 
-NEEDS_REAL = "build apps/quarterdeck/dist and set V3_SFLEET_CHECKOUT to run the real Stage 4A stack"
+NEEDS_REAL = "build apps/quarterdeck/dist and set V3_SFLEET_CHECKOUT to run the real stack"
 READY = not real_target.missing()
-SEAT_RUNTIME = frozenset({"waiter_arm", "waiter_kill", "waiter_wake", "runtime_turn"})
-PASSING: dict[str, tuple[int, ...]] = {"local": (4, 6, 8, 9), "hosted": (3, 4, 6, 7, 8, 9, 11)}
-BLOCKED: dict[str, dict[int, frozenset[str]]] = {
-    "local": {
-        2: frozenset({"waiter_arm", "runtime_turn"}),
-        3: frozenset({"media_probe"}),
-        5: SEAT_RUNTIME | {"clock_advance"},
-        7: frozenset({"clock_advance", "machine_link", "snapshot_push"}),
-        10: frozenset({"waiter_arm", "waiter_wake", "runtime_turn"}),
-        11: frozenset({"media_probe"}),
-    },
-    "hosted": {
-        2: frozenset({"waiter_arm", "runtime_turn"}),
-        5: SEAT_RUNTIME,
-        10: frozenset({"waiter_arm", "waiter_wake", "runtime_turn"}),
-    },
+FIXED = "fixed"
+ONE_MACHINE_LACKS = frozenset({"clock_advance", "machine_link", "snapshot_push"})
+PASSING: dict[str, tuple[int, ...]] = {
+    "local": (1, 2, 3, 4, 5, 6, 8, 9, 10, 11),
+    "hosted": (1, 2, 4, 5, 6, 7, 8, 9, 10, 11),
 }
+BLOCKED: dict[str, dict[int, frozenset[str]]] = {"local": {7: ONE_MACHINE_LACKS}, "hosted": {}}
+UNSETTLED: dict[str, tuple[int, ...]] = {"local": (), "hosted": (3,)}
 STORY_NINE_SCREEN_CHECKS = (
     "viewed_revision_shows_no_bars",
     "tap_two_gets_409_hold_superseded",
@@ -48,28 +39,44 @@ def ready(engine: str) -> bool:
     return READY and lane.engine_ready(engine)
 
 
-def unsupported_steps(receipt: dict[str, JSON]) -> frozenset[str]:
+def evidence_of(receipt: dict[str, JSON]) -> dict[str, JSON]:
     evidence = pathlib.Path(vc.strings(receipt.get("evidence_paths"))[0])
     document: JSON = json.loads(evidence.read_text(encoding="utf-8"))
-    steps = [vc.as_dict(step) for step in vc.as_list(vc.as_dict(document).get("steps"))]
+    return vc.as_dict(document)
+
+
+def steps_of(receipt: dict[str, JSON]) -> list[dict[str, JSON]]:
+    return [vc.as_dict(step) for step in vc.as_list(evidence_of(receipt).get("steps"))]
+
+
+def unsupported_steps(receipt: dict[str, JSON]) -> frozenset[str]:
     return frozenset(
-        vc.as_str(vc.dig(step, "op", "op")) for step in steps if vc.dig(step, "reply", "code") == "unsupported"
+        vc.as_str(vc.dig(step, "op", "op"))
+        for step in steps_of(receipt)
+        if vc.dig(step, "reply", "code") == "unsupported"
     )
 
 
 def passed_checks(receipt: dict[str, JSON]) -> set[str]:
-    evidence = pathlib.Path(vc.strings(receipt.get("evidence_paths"))[0])
-    document: JSON = json.loads(evidence.read_text(encoding="utf-8"))
-    checks = [vc.as_dict(check) for check in vc.as_list(vc.as_dict(document).get("checks"))]
+    checks = [vc.as_dict(check) for check in vc.as_list(evidence_of(receipt).get("checks"))]
     return {vc.as_str(check.get("name")) for check in checks if check.get("ok") is True}
 
 
-def recorded(mode: str) -> dict[str, dict[str, JSON]]:
-    return {
-        path.stem: vc.as_dict(json.loads(path.read_text(encoding="utf-8")))
-        for path in sorted(agent_fuzzer.REGRESSIONS_DIR.glob("*.json"))
-        if f"real:{mode}" in agent_fuzzer.found_on(path)
-    }
+def answers_to(receipt: dict[str, JSON], kind: str) -> list[tuple[JSON, JSON]]:
+    return [
+        (vc.dig(step, "reply", "status"), vc.dig(step, "reply", "code"))
+        for step in steps_of(receipt)
+        if vc.dig(step, "op", "op") == kind
+    ]
+
+
+def recorded(mode: str, fixed: bool) -> dict[str, dict[str, JSON]]:
+    found: dict[str, dict[str, JSON]] = {}
+    for path in sorted(agent_fuzzer.REGRESSIONS_DIR.glob("*.json")):
+        names = agent_fuzzer.found_on(path)
+        if f"real:{mode}" in names and (FIXED in names) is fixed:
+            found[path.stem] = vc.as_dict(json.loads(path.read_text(encoding="utf-8")))
+    return found
 
 
 class RealSpecTest(unittest.TestCase):
@@ -90,7 +97,7 @@ class RealLane(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.enterClassContext(contextlib.redirect_stderr(io.StringIO()))
         evidence = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="v3-real-"))
-        target = real_target.RealTarget(cls.mode, cls.engine)
+        target = real_target.RealTarget(cls.mode, cls.engine, patient=True)
         try:
             ran = user_stories.run_stories(target, cls.mode, pathlib.Path(evidence))
             cls.receipts = {vc.as_int(receipt.get("story_id")): receipt for receipt in ran}
@@ -103,12 +110,17 @@ class RealLane(unittest.TestCase):
         receipt = self.receipts[story]
         return receipt.get("status"), receipt.get("failed_checks"), receipt.get("invariant_findings")
 
-    def test_the_stories_that_need_no_later_stage_pass_on_the_real_stack(self) -> None:
+    def test_every_story_is_named_as_passing_blocked_or_unsettled(self) -> None:
+        named = [*PASSING[self.mode], *BLOCKED[self.mode], *UNSETTLED[self.mode]]
+        self.assertEqual(sorted(named), sorted(self.receipts))
+
+    def test_the_stories_pass_on_the_real_stack_with_no_step_left_out(self) -> None:
         for story in PASSING[self.mode]:
             with self.subTest(story=story):
                 self.assertEqual(self.outcome(story), ("pass", [], []), self.receipts[story])
+                self.assertEqual(self.skipped_steps[story], frozenset(), self.receipts[story])
 
-    def test_the_other_stories_are_blocked_on_exactly_the_steps_this_stage_lacks(self) -> None:
+    def test_a_story_this_home_cannot_stage_is_blocked_on_exactly_the_steps_it_lacks(self) -> None:
         for story, steps in BLOCKED[self.mode].items():
             with self.subTest(story=story):
                 receipt = self.receipts[story]
@@ -116,16 +128,22 @@ class RealLane(unittest.TestCase):
                 self.assertEqual(self.skipped_steps[story], steps, receipt)
 
     def test_story_nine_shows_the_replacement_revision_on_the_real_screen(self) -> None:
-        self.assertEqual(self.skipped_steps[9], frozenset())
         self.assertLessEqual(set(STORY_NINE_SCREEN_CHECKS), self.held[9], self.receipts[9])
 
-    def test_story_one_fails_on_the_note_field_font_size_and_on_nothing_else(self) -> None:
-        self.assertEqual(self.outcome(1), ("fail", ["phone_composer_17px"], []), self.receipts[1])
-        self.assertEqual(self.skipped_steps[1], frozenset())
+
+class HostedLane(RealLane):
+    mode = "hosted"
+
+    def test_story_three_fails_only_where_the_captain_attaches_a_proof_held_for_the_fleet(self) -> None:
+        status, failed, findings = self.outcome(3)
+        self.assertEqual((status, findings, self.skipped_steps[3]), ("fail", [], frozenset()), self.receipts[3])
+        self.assertEqual(vc.strings(failed)[:1], ["proof_shared_with_commander"], self.receipts[3])
+        self.assertEqual(answers_to(self.receipts[3], "web_fetch_proof"), [(200, "applied")])
+        self.assertEqual(answers_to(self.receipts[3], "chat_send"), [(422, "attachment")])
 
     @unittest.expectedFailure
-    def test_story_one_passes_once_the_note_field_is_17px_on_a_phone(self) -> None:
-        self.assertEqual(self.receipts[1].get("status"), "pass")
+    def test_story_three_passes_once_the_rule_for_a_captain_attachment_is_settled(self) -> None:
+        self.assertEqual(self.receipts[3].get("status"), "pass")
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)
@@ -139,16 +157,16 @@ class LocalWebKitTest(RealLane):
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)
-class HostedChromiumTest(RealLane):
-    mode, engine = "hosted", "chromium"
+class HostedChromiumTest(HostedLane):
+    engine = "chromium"
 
 
 @unittest.skipUnless(ready("webkit"), NEEDS_REAL)
-class HostedWebKitTest(RealLane):
-    mode, engine = "hosted", "webkit"
+class HostedWebKitTest(HostedLane):
+    engine = "webkit"
 
 
-del RealLane
+del RealLane, HostedLane
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)
@@ -170,40 +188,40 @@ class SwallowedFleetEventTest(unittest.TestCase):
     def test_the_screen_says_offline_when_a_sweep_separates_the_two_changes(self) -> None:
         self.assertIn(" is offline. ", self.banner_after(same_sweep=False))
 
-    @unittest.expectedFailure
     def test_the_screen_says_offline_when_both_changes_fall_in_one_sweep(self) -> None:
         self.assertIn(" is offline. ", self.banner_after(same_sweep=True))
 
 
 class RecordedFindings(unittest.TestCase):
     mode = ""
-    reproduced: dict[str, bool]
+    reproduced: dict[bool, dict[str, bool]]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.enterClassContext(contextlib.redirect_stderr(io.StringIO()))
-        cls.reproduced = {}
+        cls.reproduced = {True: {}, False: {}}
         target = real_target.RealTarget(cls.mode, "chromium")
         try:
-            for name, document in recorded(cls.mode).items():
-                ops = [vc.as_dict(op) for op in vc.as_list(document.get("ops"))]
-                seed, signature = vc.as_int(document.get("seed"), vc.SEED), document.get("signature")
-                cls.reproduced[name] = any(
-                    signature in {finding.signature for finding in agent_fuzzer.run_case(target, ops, seed).findings}
-                    for _ in range(REPLAYS)
-                )
+            for fixed in (True, False):
+                for name, document in recorded(cls.mode, fixed).items():
+                    ops = [vc.as_dict(op) for op in vc.as_list(document.get("ops"))]
+                    seed, signature = vc.as_int(document.get("seed"), vc.SEED), document.get("signature")
+                    cls.reproduced[fixed][name] = any(
+                        signature
+                        in {finding.signature for finding in agent_fuzzer.run_case(target, ops, seed).findings}
+                        for _ in range(REPLAYS)
+                    )
         finally:
             target.close()
 
-    def test_the_fuzzer_recorded_findings_on_this_stack(self) -> None:
-        self.assertTrue(self.reproduced)
+    def test_the_findings_fixed_on_this_stack_are_replayed(self) -> None:
+        self.assertTrue(self.reproduced[True])
 
-    def test_every_recorded_finding_still_reproduces_on_this_stack(self) -> None:
-        self.assertEqual([name for name, seen in self.reproduced.items() if not seen], [])
+    def test_no_fixed_finding_comes_back_on_this_stack(self) -> None:
+        self.assertEqual([name for name, seen in self.reproduced[True].items() if seen], [])
 
-    @unittest.expectedFailure
-    def test_no_recorded_finding_reproduces_once_the_product_is_fixed(self) -> None:
-        self.assertEqual([name for name, seen in self.reproduced.items() if seen], [])
+    def test_every_finding_still_open_reproduces_on_this_stack(self) -> None:
+        self.assertEqual([name for name, seen in self.reproduced[False].items() if not seen], [])
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)

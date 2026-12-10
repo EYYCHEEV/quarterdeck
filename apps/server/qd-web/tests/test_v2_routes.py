@@ -4,7 +4,10 @@ import importlib
 import io
 import json
 import sys
+import threading
 import unittest
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -13,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 support: Any = importlib.import_module("v2_support")
+hosted: Any = importlib.import_module("test_v2_http")
 LEDGER = support.LEDGER
 CARD_PATH = f"/captain/cards/{support.CARD_ID}/answer"
 MESSAGE = "m1@example.test"
@@ -53,6 +57,7 @@ class Sessions:
 
 class RouteCase(unittest.TestCase):
     signed = True
+    wait_seconds = 0.0
 
     def setUp(self) -> None:
         self.clock = support.Clock()
@@ -85,7 +90,7 @@ class RouteCase(unittest.TestCase):
             stale=StaleError,
             seat_cards=lambda: [("card-bot-b-7", 1_796_847_600)],
             clock=self.clock,
-            wait_seconds=0.0,
+            wait_seconds=self.wait_seconds,
         )
 
     def dispatch(self, machine_uid: str, data: Any) -> int:
@@ -670,6 +675,138 @@ class CaptainCommandTests(RouteCase):
         self.assertEqual(self.answer().payload["answerState"], "applied")
         self.assertEqual([machine for machine, _ in self.sent], ["m-2"])
 
+    def test_a_retry_before_the_machine_answers_is_the_same_unknown_and_another_pick_a_conflict(self) -> None:
+        self.verdict = None
+        first = self.answer().payload
+        self.assertEqual((first["answerState"], self.answer().payload), ("unknown", first))
+        reply = self.refused(lambda: self.answer(pick="B"))
+        self.assertEqual((reply.status, reply.payload), (409, {"error": "key_conflict"}))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_retry_that_meets_the_receipt_on_its_way_answers_with_it(self) -> None:
+        self.verdict = None
+        self.assertEqual(self.answer().payload["answerState"], "unknown")
+        known = self.store.known
+
+        def answered_meanwhile(request_key: str) -> Any:
+            held = known(request_key)
+            self.store.record_receipt("m-1", support.answer_receipt(request_key, "applied"))
+            return held
+
+        with mock.patch.object(self.store, "known", answered_meanwhile):
+            self.assertEqual(self.answer().payload["answerState"], "applied")
+        self.assertEqual(len(self.sent), 1)
+
+
+class DoubleClickTests(RouteCase):
+    wait_seconds = 5.0
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sync()
+
+    def dispatch(self, machine_uid: str, data: Any) -> int:
+        sent = super().dispatch(machine_uid, data)
+        header = data["command"]["header"]
+        if header["command_kind"] == "fetch_proof":
+            self.store.put_blob(
+                support.PROOF,
+                "text/plain; charset=utf-8",
+                20,
+                f"fleet:{LEDGER}",
+                self.media.path(support.PROOF),
+                request_key=header["request_key"],
+            )
+        self.captain.notice()
+        return sent
+
+    def together(self, *clicks: Callable[[], Any]) -> list[tuple[int, Any]]:
+        gate = threading.Barrier(len(clicks))
+        known = self.store.known
+
+        def unseen(request_key: str) -> Any:
+            held = known(request_key)
+            gate.wait(5)
+            return held
+
+        def answered(click: Callable[[], Any]) -> tuple[int, Any]:
+            try:
+                reply = click()
+            except support.v2_live.RouteRefusedError as refused:
+                reply = refused.reply()
+            return reply.status, reply.payload
+
+        with mock.patch.object(self.store, "known", unseen), ThreadPoolExecutor(len(clicks)) as pool:
+            return list(pool.map(answered, clicks))
+
+    def test_a_double_click_answers_both_requests_the_same_and_sends_once(self) -> None:
+        applied = {"requestKey": "req-0001", "answerState": "applied", "detail": {}, "csrf": "csrf-next"}
+        self.assertEqual(self.together(self.answer, self.answer), [(200, applied)] * 2)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.store.pending_commands(), [])
+
+    def test_two_picks_racing_on_one_key_send_one_and_refuse_the_other(self) -> None:
+        replies = self.together(self.answer, lambda: self.answer(pick="B"))
+        self.assertEqual(sorted(status for status, _ in replies), [200, 409])
+        self.assertIn((409, {"error": "key_conflict"}), replies)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_doubled_rank_edit_or_proof_fetch_answers_both_the_same_and_sends_once(self) -> None:
+        fetched = {"sha256": support.PROOF, "available": True}
+        cases = {
+            "rank": ({"captainRank": 0, "requestKey": "req-0003", "csrf": "t"}, {}),
+            "fetch-proof": ({"proofSha256": support.PROOF, "requestKey": "req-0005", "csrf": "t"}, fetched),
+        }
+        for sent, (action, (body, detail)) in enumerate(cases.items(), start=1):
+            with self.subTest(action):
+                expected = {
+                    "requestKey": body["requestKey"],
+                    "answerState": "applied",
+                    "detail": detail,
+                    "csrf": "csrf-next",
+                }
+                path = f"{support.ASK_PATH}/{action}"
+                click = functools.partial(self.ask, "POST", path, body)
+                self.assertEqual(self.together(click, click), [(200, expected)] * 2)
+                self.assertEqual(len(self.sent), sent)
+
+
+class DoubleClickHttpTests(hosted.HostedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        machine = support.enrol(self.store, "m-1")
+        document = {"session_nonce": "nonce-one", "snapshot": support.snapshot(5)}
+        synced = self.hosted.bots.handle(
+            "POST",
+            "/bot/fleet/snapshot",
+            support.bearer_headers(machine),
+            json.dumps(document).encode(),
+        )
+        self.assertEqual(synced.status, 200)
+        self.serve()
+
+    def test_two_posts_at_once_with_one_key_are_both_200_and_another_pick_is_409(self) -> None:
+        body = {"rev": 3, "offerHash": support.OFFER, "pick": "A", "note": "", "requestKey": "req-0001", "csrf": "t"}
+        gate = threading.Barrier(2)
+        known = self.store.known
+
+        def unseen(request_key: str) -> Any:
+            held = known(request_key)
+            gate.wait(5)
+            return held
+
+        def click(_turn: int) -> Any:
+            return self.captain("POST", CARD_PATH, body)
+
+        with mock.patch.object(self.store, "known", unseen), ThreadPoolExecutor(2) as pool:
+            replies = list(pool.map(click, range(2)))
+        unknown = {"requestKey": "req-0001", "answerState": "unknown", "detail": {}, "csrf": "csrf-next"}
+        self.assertEqual(replies, [(200, unknown)] * 2)
+        self.assertEqual(len(self.store.pending_commands()), 1)
+        self.assertEqual(self.captain("POST", CARD_PATH, body), (200, unknown))
+        other = self.captain("POST", CARD_PATH, dict(body, pick="B"))
+        self.assertEqual(other, (409, {"error": "key_conflict"}))
+
 
 class SilentMachineTests(RouteCase):
     def state(self) -> tuple[str, str]:
@@ -691,6 +828,16 @@ class SilentMachineTests(RouteCase):
         self.assertEqual(seen, [("connected", "current"), ("stale", "stale"), ("offline", "offline")])
         self.assertEqual(self.sync().payload["ledgerState"], "current")
         self.assertEqual(self.state(), ("connected", "current"))
+
+    def test_a_machine_that_drops_and_times_out_inside_one_sweep_is_announced_offline(self) -> None:
+        self.sync()
+        self.bots.sweep()
+        self.clock.now += 1
+        self.store.stream_closed("m-1")
+        self.clock.now += support.v2_store.STREAM_GRACE + 1
+        self.heard.clear()
+        self.bots.sweep()
+        self.assertEqual((self.state(), self.heard), (("offline", "offline"), [("fleets", {})]))
 
 
 class ReadOnlyTests(RouteCase):

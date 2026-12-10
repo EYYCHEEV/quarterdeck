@@ -39,17 +39,44 @@ class ChatCase(unittest.TestCase):
 class SendTest(ChatCase):
     def test_a_sent_message_is_stored_once_per_client_id(self) -> None:
         first = self.home.say("bot-a", "hello", "c1")
-        again = self.home.say("bot-a", "changed words", "c1")
-        self.assertEqual((again["id"], again["text"]), (first["id"], "hello"))
+        again = self.home.say("bot-a", "hello", "c1")
+        self.assertEqual(again, first)
         thread = self._thread()
         self.assertEqual([item["id"] for item in thread["messages"]], [first["id"]])
         self.assertEqual(first["from"], "captain")
         self.assertEqual(first["receipt"]["state"], "sent")
         self.assertEqual(first["csrf"], self.home.csrf)
 
+    def test_a_client_id_reused_for_another_payload_is_a_conflict_that_stores_nothing(self) -> None:
+        source = self.home.bot_reply("bot-a", "r1", "the door file matches", [])["id"]
+        blob = self.home.upload("bot-a", b"log line\n", "log.txt")
+        quote = {"id": source, "text": "door"}
+        files = [{"sha256": blob["sha256"], "name": "log.txt"}]
+        first = self.home.say("bot-a", "hello", "c1", quote=quote, attachments=files)
+        before = self.home.store.newest_seq()
+        described = [{**files[0], "mime": blob["mime"], "size": blob["size"]}]
+        same = self.home.say("bot-a", "hello", "c1", quote=quote, attachments=described)
+        self.assertEqual(same, first)
+        bodies: tuple[dict[str, Any], ...] = (
+            {"text": "changed words", "quote": quote, "attachments": files},
+            {"text": "hello", "attachments": files},
+            {"text": "hello", "quote": {"id": source, "text": "file"}, "attachments": files},
+            {"text": "hello", "quote": quote},
+            {"text": "hello", "quote": quote, "attachments": [{**files[0], "name": "other.txt"}]},
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                refused = self._post("bot-a", "send", {**body, "clientId": "c1"})
+                self.assertEqual((refused.status, refused.json), (409, {"error": "key_conflict"}))
+        self.assertEqual(self.home.store.newest_seq(), before)
+        kept = self._thread()["messages"]
+        self.assertEqual([(item["id"], item["text"]) for item in kept[1:]], [(first["id"], "hello")])
+
     def test_bad_sends_are_refused(self) -> None:
         cases: tuple[dict[str, Any], ...] = (
             {"text": "", "clientId": "c1"},
+            {"text": "before\x00after", "clientId": "c1"},
+            {"text": "half a \ud83d pair", "clientId": "c1"},
             {"text": 5, "clientId": "c1"},
             {"text": "x", "clientId": "has space"},
             {"text": "x", "clientId": "c" * 81},
@@ -61,6 +88,7 @@ class SendTest(ChatCase):
                 self.assertEqual(self._post("bot-a", "send", body).status, 400)
         body = {"text": "x", "clientId": "c1"}
         self.assertEqual(self._post("bot-c", "send", body).status, 404)
+        self.assertEqual(self._thread()["messages"], [])
 
     def test_the_thread_pages_by_fifty(self) -> None:
         sent = [self.home.say("bot-a", f"m{n}", f"c{n}")["id"] for n in range(55)]
@@ -98,8 +126,8 @@ class ReceiptViewTest(ChatCase):
         one = self.home.say("bot-a", "one", "c1")["id"]
         two = self.home.say("bot-a", "two", "c2")["id"]
         three = self.home.say("bot-a", "three", "c3")["id"]
-        other = self.home.say("bot-b", "elsewhere", "c1")["id"]
-        reply = self.home.bot_reply("bot-a", "r1", "done", [three, one, other, "nope"])
+        self.home.say("bot-b", "elsewhere", "c1")
+        reply = self.home.bot_reply("bot-a", "r1", "done", [three, one])
         self.assertTrue(reply["ok"])
         states = {
             item["id"]: item["receipt"]["state"] for item in self._thread()["messages"] if item["from"] == "captain"
@@ -111,12 +139,28 @@ class ReceiptViewTest(ChatCase):
         self.assertEqual((stored["from"], stored["answers"]), ("bot", [three, one]))
         self.assertNotIn("receipt", stored)
 
+    def test_a_reply_that_answers_anything_but_a_captain_message_of_its_thread_is_refused_whole(self) -> None:
+        one = self.home.say("bot-a", "one", "c1")["id"]
+        other = self.home.say("bot-b", "elsewhere", "c1")["id"]
+        own = self.home.bot_reply("bot-a", "r0", "noted", [])["id"]
+        before = self.home.store.newest_seq()
+        for number, named in enumerate(([other], ["nope"], [own], [one, "nope"]), 1):
+            with self.subTest(named=named):
+                reply = self.home.bot_reply("bot-a", f"r{number}", "done", named)
+                self.assertEqual(reply, {"ok": False, "error": "bad_request"})
+        self.assertEqual(self.home.store.newest_seq(), before)
+        kept = self._thread()["messages"]
+        self.assertEqual([item["id"] for item in kept], [one, own])
+        self.assertEqual(kept[0]["receipt"]["state"], "sent")
+
     def test_a_reply_is_stored_once_per_client_id(self) -> None:
         first = self.home.bot_reply("bot-a", "r1", "done", [])
-        again = self.home.bot_reply("bot-a", "r1", "done again", [])
+        again = self.home.bot_reply("bot-a", "r1", "done", [])
         self.assertEqual((first["fresh"], again["fresh"]), (True, False))
         self.assertEqual(first["id"], again["id"])
-        self.assertEqual(len(self._thread()["messages"]), 1)
+        changed = self.home.bot_reply("bot-a", "r1", "done again", [])
+        self.assertEqual(changed, {"ok": False, "error": "key_conflict"})
+        self.assertEqual([item["text"] for item in self._thread()["messages"]], ["done"])
 
     def test_unread_follows_the_newest_captain_message(self) -> None:
         self.assertFalse(self._row()["unread"])
@@ -227,11 +271,19 @@ class WaiterAlertTest(ChatCase):
         self._project(seq=12)
         self.assertEqual(self._row("bot-a")["rev"], up)
 
-    def test_a_restart_hides_the_alert_until_its_grace_ends(self) -> None:
+    def test_a_restart_hides_the_alert_in_its_grace_and_after_it(self) -> None:
         grace = self.home.clock() + 30
         self._project(lifecycle="restarting", grace_until=grace, waiter="down", since=SINCE)
         self.assertNotIn("waiterDown", self._row())
         self.home.clock.advance(30)
+        self.assertNotIn(b"waiter", self.home.call("GET", "/captain/api/chats").body)
+
+    def test_a_fleet_that_is_not_running_shows_no_alert(self) -> None:
+        for seq, lifecycle in enumerate(("down", "paused", "moved"), 11):
+            with self.subTest(lifecycle=lifecycle):
+                self._project(lifecycle=lifecycle, waiter="down", since=SINCE, seq=seq)
+                self.assertNotIn(b"waiter", self.home.call("GET", "/captain/api/chats").body)
+        self._project(waiter="down", since=SINCE, seq=14)
         self.assertEqual(self._row()["waiterDown"], {"since": SINCE})
 
     def test_a_commander_with_no_chat_row_gets_none(self) -> None:
@@ -322,6 +374,21 @@ class ForwardTest(ChatCase):
         self.assertEqual(len(self._thread("bot-b")["messages"]), 1)
         inbox = self.home.seat({"op": "inbox", "seat_id": "bot-b"})["messages"]
         self.assertEqual(inbox[0]["sender"], "captain")
+
+    def test_a_forward_client_id_reused_for_another_payload_is_a_conflict(self) -> None:
+        one = self.home.bot_reply("bot-a", "r1", "the log", [])["id"]
+        two = self.home.bot_reply("bot-a", "r2", "the other log", [])["id"]
+        body = {"fromSeatId": "bot-a", "messageId": one, "clientId": "f1"}
+        first = self._post("bot-b", "forward", body).json
+        resent = {"text": "the log", "clientId": "f1", "forwardedFrom": first["forwardedFrom"]}
+        self.assertEqual(self._post("bot-b", "send", resent).json["id"], first["id"])
+        refused = (
+            self._post("bot-b", "forward", {**body, "messageId": two}),
+            self._post("bot-b", "send", {"text": "the log", "clientId": "f1"}),
+        )
+        for reply in refused:
+            self.assertEqual((reply.status, reply.json), (409, {"error": "key_conflict"}))
+        self.assertEqual([item["id"] for item in self._thread("bot-b")["messages"]], [first["id"]])
 
     def test_an_unknown_source_is_not_found(self) -> None:
         source = self.home.bot_reply("bot-a", "r1", "the log", [])["id"]

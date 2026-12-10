@@ -13,7 +13,7 @@ import media_rules
 from localfiles import read_plain, write_private
 from localmedia import BlobStore, MediaRefusedError
 from localstore import Card, Draft, LocalStore
-from localwire import REQUEST_KEY, Json, RefusedError, iso, whole
+from localwire import REQUEST_KEY, Json, RefusedError, iso, prose, whole
 
 FLEET_CARD = re.compile(r"fleet:([0-9a-f-]{36}):([0-9]{1,9}):([A-Za-z0-9._-]{1,80})")
 SEAT_CARD = re.compile(r"seat:[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}:[A-Za-z0-9._-]{1,80}")
@@ -306,10 +306,10 @@ class FleetDesk:
     def answer(self, card_id: str, body: Json) -> Json:
         request_key = self._request_key(body)
         rev, offer_hash = whole(body["rev"]), body["offerHash"]
-        pick, note = body["pick"], body["note"]
+        pick, note = body["pick"], prose(body["note"], NOTE_CHARS)
         if rev is None or not isinstance(offer_hash, str) or not isinstance(pick, str):
             raise RefusedError(400, "bad_request")
-        if not isinstance(note, str) or len(note) > NOTE_CHARS:
+        if note is None:
             raise RefusedError(400, "bad_request")
         asked = {
             "rev": rev,

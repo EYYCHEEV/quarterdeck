@@ -52,6 +52,18 @@ function route(name, values) {
   return base + contract.routes[name].replace(/\{([a-z0-9_]+)\}/g, (_, key) => encodeURIComponent(String(values[key] ?? "")));
 }
 
+function media(op, download) {
+  const asked = new URLSearchParams();
+  if (typeof op.realm === "string") {
+    asked.set("realm", op.realm);
+  }
+  if (download) {
+    asked.set("download", "1");
+  }
+  const query = asked.toString();
+  return route("media", op) + (query ? `?${query}` : "");
+}
+
 async function launch() {
   if (browser) {
     return browser;
@@ -589,7 +601,7 @@ async function measureProof(held, op) {
     false,
   );
   const buttons = await within(frame.locator("button, input[type='submit'], a[href]").count(), -1);
-  const response = await held.page.request.get(route("media", op));
+  const response = await held.page.request.get(media(op, false));
   return answer(200, "proof", {
     iframe: {
       sandbox: await element.getAttribute("sandbox"),
@@ -634,7 +646,7 @@ async function verifyDownload(op) {
       digest: [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
       bytes: bytes.byteLength,
     };
-  }, route("media", op));
+  }, media(op, true));
   if (result.status !== 200) {
     return answer(result.status, "not_granted");
   }

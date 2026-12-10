@@ -231,6 +231,64 @@ class PropertyTests(unittest.TestCase):
 
         check(st.lists(step, min_size=1, max_size=8), body, examples=25)
 
+    def test_after_a_sweep_the_last_fleets_event_showed_the_state_the_ledger_is_in(self) -> None:
+        st = strategies()
+        step = st.one_of(st.sampled_from(("open", "close", "snapshot", "sweep")), st.integers(1, 60))
+
+        def body(sequence: list[str | int]) -> None:
+            clock = support.Clock()
+            store, _ = support.open_store(self, clock)
+            support.enrol(store, "m-1")
+            shown: list[str] = []
+
+            def notify(kind: str, _data: dict[str, Any]) -> None:
+                if kind == "fleets":
+                    shown.append(store.ledger_status(support.LEDGER))
+
+            store.set_notify(notify)
+            for seq, turn in enumerate(["snapshot", *sequence, "sweep"], start=1):
+                if turn == "open":
+                    store.stream_opened("m-1")
+                elif turn == "close":
+                    store.stream_closed("m-1")
+                elif turn == "snapshot":
+                    store.ingest_snapshot("m-1", "nonce-one", support.snapshot(seq))
+                elif turn == "sweep":
+                    events = len(shown) + store.watch_states()
+                    self.assertEqual((shown[-1], len(shown)), (store.ledger_status(support.LEDGER), events))
+                    self.assertFalse(store.watch_states())
+                else:
+                    clock.now += int(turn)
+            store.close()
+
+        check(st.lists(step, max_size=12), body, examples=60)
+
+    def test_a_close_and_a_new_session_inside_one_second_are_judged_in_the_order_they_came(self) -> None:
+        st = strategies()
+        step = st.sampled_from(("open", "close", "nonce-one", "nonce-two"))
+
+        def body(sequence: list[str]) -> None:
+            clock = support.Clock()
+            store, _ = support.open_store(self, clock)
+            support.enrol(store, "m-1")
+            streams, session, starting = 1, "", False
+            for seq, turn in enumerate(sequence, start=1):
+                if turn == "open":
+                    store.stream_opened("m-1")
+                    streams += 1
+                elif turn == "close":
+                    store.stream_closed("m-1")
+                    streams, starting = max(streams - 1, 0), False
+                else:
+                    store.ingest_snapshot("m-1", turn, support.snapshot(seq))
+                    session, starting = turn, starting or turn != session
+            clock.now += v2_store.STREAM_GRACE + 1
+            expected = "connected" if streams else "syncing" if starting else "offline"
+            self.assertEqual(store.fleets()["machines"][0]["machineState"], expected)
+            store.close()
+
+        check(st.lists(step, max_size=8), body, examples=60)
+
     def test_the_queue_order_does_not_depend_on_the_arrival_order(self) -> None:
         st = strategies()
         number = st.integers(-3, 3)

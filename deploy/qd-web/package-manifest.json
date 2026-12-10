@@ -4,7 +4,7 @@
     "appRecord": "12a06cdbd7111047da7dfd0ef4484b632f681a4e88b9b963369e840e4b973b6f"
   },
   "files": {
-    "README.md": "9cc240fb1b30d1b0c1d7dd1a7764ae89031bd8ca9368dff69d185b32a379d8b8",
+    "README.md": "a2b9fb52f44facffbaaccd809a5270c998e79c0e9081ac2c3000a66b06d83c38",
     "THIRD_PARTY_NOTICES.md": "c0d03710f1a83bae60a93b22e544e5d80a46627efb8b733190e53e3c1f7d9cc7",
     "application.py": "50fbdd7c688be99e72d1edd6ca4129fcd252ee3a5b806f8bd47026b4effdb541",
     "approval_app.py": "ab4c9e3d4b61bcf8c3e6e5f4d9b875ec494d88b2bb1f08debc33c2660fdda2a8",
@@ -13,9 +13,9 @@
     "bot_list.py": "fb258e296ed830ea2bbf5bbd999282c11f55f88b2b228e29ed3e5c46ed3604a8",
     "bot_routes.py": "4e5c91d8f0dc8fdc6256aa67fff48151ae8d26a97cb205a2ffd1f1ffe819c599",
     "bundle.py": "682a8849d752ea43fb32b309e94d359aa2c26890397ddf03b3ee6c2f43246bf7",
-    "captain_v2.py": "298f373966b8479faa9bbc1cdb79a745cd21625fd4954acc7486b81e5ff26fc1",
-    "cards.py": "4cc81b5978b92871a0947aee33afc3357af00bad8f38d5500bd11503187895a0",
-    "chat_api.py": "57cc5e092c47539481e631583aa54daeb319f9d9a3c777eae8ee238d3ec43487",
+    "captain_v2.py": "a592e5c75964e820a3206c5362fc3b7b64b594808587e3f9efcc2bcea29b2a9b",
+    "cards.py": "d5f7c1c4bebf47e16ce6dc55f1f6a5dbe78d108c57dd9d3a6309648d21c01840",
+    "chat_api.py": "8ecb439e2cb8a941c6a52dbe616dc58212dffab91550a0940b6802d3cb3b8b89",
     "checker_adapter.py": "c1295dbbdcfeba4891aa258a4bb6c20b426422a859b96fbc1ec252344c33ef07",
     "compose-fragment.json": "09ff9b011af020114a0603aa3c526e1c1bad9ed5d6698131a3c68eaf908fe6f4",
     "door_policy.py": "e1a13bc0b3086952e3d79274d0414af3e3215c96f59c854b3bbce1dd7bb24b03",
@@ -31,7 +31,7 @@
     "package_plan.py": "6573e4e15f6829874edccb7ebc131531f0ff332559d743e890fe9de53cbe65e6",
     "picture_clean.py": "9fb85328eea9592d4b06b28bb0b9a87c7c15d14d89027f3de9c8eea6c36287bf",
     "qd_cards.py": "af602dfc3d3b33f507c96ee766a82440d647d515833b08bad0ebc401e8537646",
-    "qd_jmap.py": "7c5f0bc3e3166f4427a1ce99e78dbc91bdd20c7976ecbd5afd92736eed231bf9",
+    "qd_jmap.py": "53a40bac51b6cc2fd63e8d5c29b6624f0d046575d83d41413b1e92744d4e56b5",
     "runtime-config.template.json": "81f7aa6a83f3d4c045763fc666a001bfc16b47118c814a045e8cb333de76e5ba",
     "security.py": "c9cd25407bef7b449456f6834339b099209ea2f0df57a474476cb670cef6542a",
     "server.py": "af15c557de8433dc27fbc96218c1953660133a03d85395b3d1df3d76d9f9eb3f",
@@ -39,7 +39,7 @@
     "v2_http.py": "c5e044985350dc7bf38bf4f99f692c726705cb7efc88e18e545333160f372bbc",
     "v2_live.py": "dac6f524edf4f4b57ba0d491ae4d230b8b8480dcd06550bd12a344e088df332d",
     "v2_media.py": "40d7406a47b2484c2f06084f5d563127dc755c2c7bee636f0b5a56b2848734ed",
-    "v2_store.py": "ae33f0c6f1c2884d80aee7ed80dc0ac19c99aa632da24dd32915f5eaee7304f4",
+    "v2_store.py": "f24c6231662cb73721b3327a2af7e1f5f1505e42dada6e4385b0858c84dfd79d",
     "webapp.py": "e9d86dd9fcd1e30aba086541ad6677eb380be6681e1ef324d3efb0de26b68e02"
   }
 }

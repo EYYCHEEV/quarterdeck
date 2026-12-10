@@ -36,6 +36,7 @@ from comp2_wire_support import (
     RECEIVED_UNIX,
     REPLY_KEYS,
     SEAT,
+    SOCK_TOKEN,
     FakeDesk,
     FakeHosted,
     FakeJmap,
@@ -75,9 +76,9 @@ SLACK_S = 2.0
 TURN_WAIT_S = 0.3
 SLOW_ANSWER = b'{"ok":true,"padding":"' + b"x" * 60 + b'"}\n'
 STORED_PNG = sha256_hex(cleaned(PNG))
-REFUSED_CODES = ("bad_request", "quote", "attachment", "picture_refused")
+REFUSED_CODES = ("bad_request", "quote", "attachment", "picture_refused", "key_conflict")
 DEFERRED_CODES = ("not_addressed", "short_body", "too_large")
-DOWN_CODES = ("unknown_seat", "unknown_op", "internal", "")
+DOWN_CODES = ("unknown_seat", "unknown_op", "forbidden", "internal", "")
 REFUSED_STATUSES = (400, 422)
 DEFERRED_STATUSES = (404, 409, 413)
 DOWN_STATUSES = (401, 403, 429, 500, 502, 503, 504, 302, 418)
@@ -198,6 +199,10 @@ def card_item(card_id: str = "bot-a-7") -> Json:
 
 def no_bot_route(*_request: object) -> tuple[int, bytes]:
     raise AssertionError("a pull never calls the bot routes")
+
+
+def sock_home(path: pathlib.Path, seat_id: str = SEAT, token: str = SOCK_TOKEN) -> SeatSocketHome:
+    return SeatSocketHome(path, seat_id, Secret(token))
 
 
 class ParkedHome:
@@ -330,8 +335,8 @@ class SeatSocketHomeTest(WireCase):
         self.desk = FakeDesk()
         self.server = LineSocketServer(self.tmp / "local" / "seat.sock", self.desk)
         self.addCleanup(self.server.close)
-        self.home = SeatSocketHome(self.server.path, SEAT)
-        self.absent = SeatSocketHome(self.tmp / "absent.sock", SEAT)
+        self.home = sock_home(self.server.path)
+        self.absent = sock_home(self.tmp / "absent.sock")
 
     def queue_reply(self, msg_id: str, client_id: str) -> None:
         self.chat(msg_id)
@@ -445,6 +450,31 @@ class SeatSocketHomeTest(WireCase):
         self.assertEqual([set(entry) for entry in self.desk.requests], [set(REPLY_KEYS)])
         self.assertEqual(self.desk.chats["c1"]["body"], "On it.")
 
+    def test_every_request_carries_the_seats_token(self) -> None:
+        self.desk.captain_says("m1", "Check the door file.")
+        self.home.fetch()
+        self.home.send(receipt_envelope("read", "m1", SEAT, 3, EPOCH))
+        self.home.send(reply_envelope("On it.", "c1", [], SEAT, 0, EPOCH))
+        self.home.put_media("shot.png", self.file("shot.png", PNG))
+        self.home.send(card_item())
+        self.assertEqual(
+            ([entry["op"] for entry in self.desk.requests], self.desk.tokens),
+            (["inbox", "receipt", "reply", "media", "card"], [SOCK_TOKEN] * 5),
+        )
+
+    def test_a_token_the_store_does_not_take_is_a_setup_fault_that_keeps_the_reply_queued(self) -> None:
+        self.queue_reply("m1", "c1")
+        wrong = sock_home(self.server.path, token="0" * 64)
+        with self.assertRaises(HomeStoreError) as failure:
+            wrong.fetch()
+        self.assertIs(type(failure.exception), HomeStoreError)
+        self.assertIn("QD_BOT_TOKEN_FILE", str(failure.exception))
+        self.assertNotIn("0" * 64, str(failure.exception))
+        stopped = flush(self.seat, self.journal, wrong)
+        self.assertEqual((stopped.sent, stopped.refused, stopped.pending, stopped.reachable), ((), (), 1, False))
+        self.assertEqual((self.queued_ids(), self.refused_ids(), self.desk.chats), (["reply-c1"], [], {}))
+        self.assertEqual(flush(self.seat, self.journal, self.home).sent, ("reply-c1",))
+
     def test_the_stored_media_answer_describes_the_cleaned_bytes(self) -> None:
         stored = self.home.put_media("shot.png", self.file("shot.png", PNG))
         self.assertEqual(stored, StoredMedia(sha256=STORED_PNG, mime="image/png", size_bytes=len(cleaned(PNG))))
@@ -500,7 +530,7 @@ class SeatSocketHomeTest(WireCase):
                 self.assertEqual((type(sent.exception), type(stored.exception)), (expected, expected))
         self.desk.errors = {}
         with self.assertRaises(HomeStoreError) as unknown:
-            SeatSocketHome(self.server.path, "bot-b").send({**item, "seat_id": "bot-b"})
+            sock_home(self.server.path, "bot-b").send({**item, "seat_id": "bot-b"})
         self.assertIs(type(unknown.exception), HomeStoreError)
         self.assertEqual(self.desk.chats, {})
 
@@ -538,13 +568,13 @@ class SeatSocketHomeTest(WireCase):
 
     def test_a_missing_foreign_or_garbled_socket_is_the_store_being_down_never_a_refusal(self) -> None:
         self.down(self.absent)
-        self.down(SeatSocketHome(self.file("plain", b"not a socket"), SEAT))
+        self.down(sock_home(self.file("plain", b"not a socket")))
         path = self.tmp / "hostile.sock"
         for name, line in (*HOSTILE_ANSWERS[:12], ("no verdict", b"{}\n"), ("truthy", b'{"ok":"yes"}\n')):
             with self.subTest(answer=name):
                 peer = SocketPeer(path, saying(line))
                 try:
-                    self.down(SeatSocketHome(path, SEAT))
+                    self.down(sock_home(path))
                 finally:
                     peer.close()
 
@@ -556,7 +586,7 @@ class SeatSocketHomeTest(WireCase):
                 peer = SocketPeer(path, saying(line))
                 try:
                     with self.assertRaises(HomeStoreError) as failure:
-                        SeatSocketHome(path, SEAT).put_media("shot.png", picture)
+                        sock_home(path).put_media("shot.png", picture)
                 finally:
                     peer.close()
                 self.assertIs(type(failure.exception), HomeStoreError)
@@ -1146,11 +1176,19 @@ class SelectionTest(WireCase):
             "QD_CAPTAIN": "captain",
         }
 
+    def sock_env(self) -> dict[str, str]:
+        return {
+            "QD_HOME_SOCK": str(self.tmp / "seat.sock"),
+            "QD_BOT_TOKEN_FILE": str(self.file("sock.key", f"{SOCK_TOKEN}\n".encode())),
+        }
+
     def test_the_home_url_selects_hosted_the_socket_selects_local_and_neither_selects_nothing(self) -> None:
         self.assertIsNone(rich_home_from({"HOME": str(self.tmp), "QD_HOME_DIR": str(self.tmp)}, self.seat))
-        local = rich_home_from({"QD_HOME_SOCK": str(self.tmp / "seat.sock")}, self.seat)
+        local = rich_home_from(self.sock_env(), self.seat)
         assert isinstance(local, SeatSocketHome)
-        self.assertEqual((local.path, local.seat_id), (self.tmp / "seat.sock", SEAT))
+        self.assertEqual(
+            (local.path, local.seat_id, local.token.bearer()), (self.tmp / "seat.sock", SEAT, f"Bearer {SOCK_TOKEN}")
+        )
         hosted = rich_home_from({**self.hosted_env(), "QD_HOME_SOCK": str(self.tmp / "seat.sock")}, self.seat)
         self.assertIsInstance(hosted, HostedHome)
         self.assertIsInstance(hosted, RichHome)
@@ -1175,6 +1213,18 @@ class SelectionTest(WireCase):
                 rich_home_from({**self.hosted_env(), name: loose}, self.seat)
             self.assertNotIn("value-for-tests", str(failure.exception))
 
+    def test_a_local_home_needs_the_seats_private_token_file(self) -> None:
+        sock = {"QD_HOME_SOCK": str(self.tmp / "seat.sock")}
+        for value in (None, ""):
+            env = sock if value is None else {**sock, "QD_BOT_TOKEN_FILE": value}
+            with self.subTest(value=value), self.assertRaisesRegex(WireConfigError, "needs QD_BOT_TOKEN_FILE"):
+                rich_home_from(env, self.seat)
+        loose = self.file("loose.key", f"{SOCK_TOKEN}\n".encode(), 0o644)
+        for path in (loose, self.tmp / "absent.key"):
+            with self.subTest(path=path.name), self.assertRaises(WireConfigError) as failure:
+                rich_home_from({**sock, "QD_BOT_TOKEN_FILE": str(path)}, self.seat)
+            self.assertNotIn(SOCK_TOKEN, str(failure.exception))
+
 
 class CliCase(WireCase):
     def setUp(self) -> None:
@@ -1196,7 +1246,7 @@ class CliCase(WireCase):
         ):
             code = cli.main(list(argv))
         shown = out.getvalue() + err.getvalue()
-        self.assertEqual([secret for secret in (BOT_TOKEN, MAIL_KEY) if secret in shown], [])
+        self.assertEqual([secret for secret in (BOT_TOKEN, MAIL_KEY, SOCK_TOKEN) if secret in shown], [])
         return code, out.getvalue(), err.getvalue()
 
     def ok(self, *argv: str, stdin: str = "") -> Json:
@@ -1227,10 +1277,19 @@ class CliLocalTest(CliCase):
         self.desk = FakeDesk()
         self.sock = self.tmp / "local" / "seat.sock"
         self.env["QD_HOME_SOCK"] = str(self.sock)
+        self.env["QD_BOT_TOKEN_FILE"] = str(self.file("sock.key", f"{SOCK_TOKEN}\n".encode()))
 
     def serve(self) -> None:
         server = LineSocketServer(self.sock, self.desk)
         self.addCleanup(server.close)
+
+    def test_the_socket_without_the_seats_token_file_exits_2_and_asks_nothing(self) -> None:
+        self.serve()
+        del self.env["QD_BOT_TOKEN_FILE"]
+        for argv in (("inbox", "--tier", "B"), ("seat", "sync"), ("reply", "On it.", "--client-id", "c1")):
+            with self.subTest(argv=argv):
+                self.assertIn("QD_HOME_SOCK needs QD_BOT_TOKEN_FILE", self.refused(*argv))
+        self.assertEqual((self.desk.requests, self.queued_ids(), self.outbox_ids()), ([], [], []))
 
     def test_a_pull_seat_lists_reads_answers_and_asks_through_the_local_socket(self) -> None:
         self.serve()
@@ -1826,7 +1885,7 @@ class FlushTurnTest(CliCase):
         desk.captain_says("m1", "Check the door file.")
         server = LineSocketServer(self.tmp / "local" / "seat.sock", desk)
         self.addCleanup(server.close)
-        return desk, self.parked(SeatSocketHome(server.path, SEAT), park_sends)
+        return desk, self.parked(sock_home(server.path), park_sends)
 
     def parked(self, home: RichHome, park_sends: bool = False) -> ParkedHome:
         parked = ParkedHome(home, park_sends)
@@ -1905,7 +1964,7 @@ class FlushTurnTest(CliCase):
     def test_seat_flush_waits_out_a_delivery_pass_so_a_queued_reply_goes_out_once(self) -> None:
         desk, home = self.local(park_sends=True)
         request = ReplyRequest(body="On it.", to=("m1",), client_id="c1")
-        absent = SeatSocketHome(self.tmp / "absent.sock", SEAT)
+        absent = sock_home(self.tmp / "absent.sock")
         self.assertFalse(rich_reply(self.seat, self.journal, absent, request, EPOCH).flushed)
         with mock.patch.object(cli, "home_of", return_value=home):
             passing = self.pool.submit(self.waiter_pass, home)

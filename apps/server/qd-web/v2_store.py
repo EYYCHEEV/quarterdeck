@@ -195,6 +195,10 @@ PENDING_SELECT = (
     "raw_card_id, payload_sha256, payload_json, envelope_json, fence_json, "
     "expires_at_unix, created_at FROM pending_commands"
 )
+RECEIPT_SELECT = (
+    "SELECT request_key, command_kind, ledger_id, epoch, ask_id, "
+    "raw_card_id, payload_sha256, answer_state, detail_json FROM answer_receipts"
+)
 
 Notify = Callable[[str, dict[str, object]], None]
 AnswerKey = tuple[str, int, str, int, str]
@@ -389,16 +393,11 @@ def restart_grace(lifecycle: str | None, grace_until: int | None, now: float) ->
     return lifecycle == "restarting" and grace_until is not None and now < grace_until
 
 
-def waiter_down_since(
-    lifecycle: str | None,
-    grace_until: int | None,
-    health: Mapping[str, object],
-    now: float,
-) -> str | None:
+def waiter_down_since(lifecycle: str | None, health: Mapping[str, object]) -> str | None:
     since = health.get("since")
-    if health.get("commander_waiter") != "down" or not isinstance(since, str):
+    if lifecycle != "running" or health.get("commander_waiter") != "down" or not isinstance(since, str):
         return None
-    return None if restart_grace(lifecycle, grace_until, now) else since
+    return since
 
 
 def ledger_state(
@@ -626,7 +625,6 @@ class V2Store:
         self.catalog = media.MediaCatalog(self.state_path)
         self._projection = _open(self.projection_path, PROJECTION_SCHEMA)
         self._watched: dict[str, str] = {}
-        self._announced = False
 
     def close(self) -> None:
         with self._state_lock, self._projection_lock:
@@ -640,24 +638,29 @@ class V2Store:
     def _now(self) -> int:
         return int(self._clock())
 
-    def _emit(self, kind: str, data: dict[str, object]) -> None:
-        if kind == "fleets":
-            self._announced = True
-        if self._notify is not None:
-            self._notify(kind, data)
-
-    def watch_states(self) -> bool:
-        states = {
+    def _ledger_states(self) -> dict[str, str]:
+        return {
             str(row[0]): self.ledger_status(str(row[0]))
             for row in self._state_rows("SELECT ledger_id FROM ledger_bindings ORDER BY ledger_id")
         }
-        changed = states != self._watched and not self._announced
+
+    def _announce(self, states: dict[str, str]) -> None:
         self._watched = states
-        self._announced = False
-        if changed:
-            self._emit("fleets", {})
-            self._announced = False
-        return changed
+        if self._notify is not None:
+            self._notify("fleets", {})
+
+    def _emit(self, kind: str, data: dict[str, object]) -> None:
+        if kind == "fleets":
+            self._announce(self._ledger_states())
+        elif self._notify is not None:
+            self._notify(kind, data)
+
+    def watch_states(self) -> bool:
+        states = self._ledger_states()
+        if states == self._watched:
+            return False
+        self._announce(states)
+        return True
 
     @contextlib.contextmanager
     def _write_state(self) -> Iterator[sqlite3.Connection]:
@@ -824,7 +827,8 @@ class V2Store:
     def stream_closed(self, machine_uid: str) -> None:
         with self._write_state() as state:
             state.execute(
-                "UPDATE machines SET stream_open = MAX(stream_open - 1, 0), stream_closed_at = ? WHERE machine_uid = ?",
+                "UPDATE machines SET stream_open = MAX(stream_open - 1, 0), stream_closed_at = ?, "
+                "session_started_at = NULL WHERE machine_uid = ?",
                 (self._now(), machine_uid),
             )
         self._emit("fleets", {})
@@ -832,7 +836,8 @@ class V2Store:
     def reset_streams(self) -> None:
         with self._write_state() as state:
             state.execute(
-                "UPDATE machines SET stream_open = 0, stream_closed_at = ? WHERE stream_open > 0",
+                "UPDATE machines SET stream_open = 0, stream_closed_at = ?, session_started_at = NULL "
+                "WHERE stream_open > 0",
                 (self._now(),),
             )
 
@@ -844,7 +849,8 @@ class V2Store:
             if known is None:
                 raise StoreRefusedError("machine is unknown")
             state.execute(
-                "UPDATE machines SET fenced_at = ?, stream_open = 0, stream_closed_at = ? WHERE machine_uid = ?",
+                "UPDATE machines SET fenced_at = ?, stream_open = 0, stream_closed_at = ?, "
+                "session_started_at = NULL WHERE machine_uid = ?",
                 (now, now, machine_uid),
             )
             revoked = state.execute(
@@ -1238,20 +1244,19 @@ class V2Store:
             }
         return found
 
-    def _waiters(self, now: float) -> dict[str, tuple[str, str]]:
+    def _waiters(self) -> dict[str, tuple[str, str]]:
         found: dict[str, tuple[str, str]] = {}
         for row in self._projection_rows(
-            "SELECT ledger_id, lifecycle, grace_until, commander_json, health_json "
-            "FROM fleet_snapshots ORDER BY ledger_id"
+            "SELECT ledger_id, lifecycle, commander_json, health_json FROM fleet_snapshots ORDER BY ledger_id"
         ):
-            since = waiter_down_since(str(row[1]), _optional_int(row[2]), _loaded(row[4]), now)
+            since = waiter_down_since(str(row[1]), _loaded(row[3]))
             if since is not None:
-                found[str(row[0])] = (as_text(_loaded(row[3])["seat_id"]), since)
+                found[str(row[0])] = (as_text(_loaded(row[2])["seat_id"]), since)
         return found
 
     def waiters_down(self) -> dict[str, str]:
         down: dict[str, str] = {}
-        for seat_id, since in self._waiters(self._clock()).values():
+        for seat_id, since in self._waiters().values():
             down.setdefault(seat_id, since)
         return down
 
@@ -1260,7 +1265,7 @@ class V2Store:
         bindings = [self._binding(row) for row in self._state_rows(BINDING_SELECT + " ORDER BY b.ledger_id")]
         answers = self._answers()
         granted = {(str(row[0]), str(row[1])) for row in self._state_rows("SELECT realm, sha256 FROM blob_grants")}
-        waiters = self._waiters(now)
+        waiters = self._waiters()
         machines: list[dict[str, object]] = []
         asks: list[dict[str, object]] = []
         cards: list[dict[str, object]] = []
@@ -1514,12 +1519,7 @@ class V2Store:
         )
 
     def receipt(self, request_key: str) -> Receipt | None:
-        rows = self._state_rows(
-            "SELECT request_key, command_kind, ledger_id, epoch, ask_id, "
-            "raw_card_id, payload_sha256, answer_state, detail_json "
-            "FROM answer_receipts WHERE request_key = ?",
-            request_key,
-        )
+        rows = self._state_rows(RECEIPT_SELECT + " WHERE request_key = ?", request_key)
         return self._receipt(rows[0]) if rows else None
 
     @staticmethod
@@ -1548,13 +1548,14 @@ class V2Store:
         return [self._pending(row) for row in self._state_rows(PENDING_SELECT + " ORDER BY created_at, request_key")]
 
     def known(self, request_key: str) -> Receipt | Pending | None:
-        return self.receipt(request_key) or self.pending(request_key)
+        with self._state_lock:
+            return self.receipt(request_key) or self.pending(request_key)
 
     def record_command(
         self,
         envelope: Mapping[str, object],
         fence: Mapping[str, object] | None,
-    ) -> Pending:
+    ) -> tuple[Receipt | Pending, bool]:
         header = envelope["header"]
         payload = envelope["payload"]
         if not isinstance(header, dict) or not isinstance(payload, dict):
@@ -1566,8 +1567,12 @@ class V2Store:
         fence_sig = None if fence is None else as_text(fence["signature_hex"])
         raw_card_id = payload.get("raw_card_id")
         with self._write_state() as state:
-            state.execute(
-                "INSERT INTO pending_commands VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            settled = state.execute(RECEIPT_SELECT + " WHERE request_key = ?", (request_key,)).fetchone()
+            if settled is not None:
+                return self._receipt(settled), False
+            recorded = state.execute(
+                "INSERT INTO pending_commands VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) "
+                "ON CONFLICT(request_key) DO NOTHING",
                 (
                     request_key,
                     kind,
@@ -1584,11 +1589,9 @@ class V2Store:
                     as_int(header["expires_at_unix"]),
                     self._now(),
                 ),
-            )
-        recorded = self.pending(request_key)
-        if recorded is None:
-            raise StoreRefusedError("command was not recorded")
-        return recorded
+            ).rowcount
+            held = state.execute(PENDING_SELECT + " WHERE request_key = ?", (request_key,)).fetchone()
+        return self._pending(held), recorded == 1
 
     def _settle(
         self,

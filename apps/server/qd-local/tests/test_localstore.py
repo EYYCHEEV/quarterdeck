@@ -2,16 +2,19 @@ import sqlite3
 import stat
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from localstore import Draft, LocalStore
+from localstore import Draft, KeyConflictError, LocalStore, Seat, UnknownAnswerError
 
 import support
 
 TABLES = {
     "seats",
+    "seat_tokens",
     "messages",
     "cards",
     "blobs",
@@ -30,6 +33,7 @@ COLUMNS = {
         "fleet_ledger_id",
         "created_at",
     ),
+    "seat_tokens": ("seat_id", "token_sha256", "created_at"),
     "messages": (
         "id",
         "seat_id",
@@ -119,15 +123,90 @@ class FileTest(StoreCase):
         self.home.reopen()
         self.assertEqual(self.home.store.boot_epoch, first + 1)
 
+    def test_a_database_made_before_seat_tokens_still_opens_and_keeps_its_seats(self) -> None:
+        self._send("c1")
+        self.store._db.execute("DROP TABLE seat_tokens")
+        self.home.reopen()
+        store = self.home.store
+        self.assertEqual([seat.seat_id for seat in store.seats()], ["bot-a"])
+        self.assertEqual(len(store.page("bot-a", limit=50)[0]), 1)
+        self.assertEqual((store.seat_token("bot-a"), store.seat_token("bot-b")), ("", None))
+
+
+class SeatTokenTest(StoreCase):
+    def test_a_seat_takes_one_token_hash_and_a_second_changes_nothing(self) -> None:
+        seat = Seat("bot-b", "Bot B", "plain", "omp", "A", None, 0)
+        self.assertTrue(self.store.upsert_seat(seat, "a" * 64))
+        self.assertEqual(self.store.seat_token("bot-b"), "a" * 64)
+        before = self.store.newest_seq()
+        renamed = Seat("bot-b", "Bot Bee", "plain", "omp", "C", None, 0)
+        self.assertFalse(self.store.upsert_seat(renamed, "b" * 64))
+        self.assertEqual(self.store.seat_token("bot-b"), "a" * 64)
+        self.assertEqual(self.store.newest_seq(), before)
+        kept = self.store.seat("bot-b")
+        self.assertIsNotNone(kept)
+        if kept is not None:
+            self.assertEqual((kept.name, kept.push_tier), ("Bot B", "A"))
+        self.assertTrue(self.store.upsert_seat(renamed))
+        self.assertEqual(self.store.seat_token("bot-b"), "a" * 64)
+
+    def test_the_token_hash_survives_a_reopen(self) -> None:
+        held = self.store.seat_token("bot-a")
+        self.assertRegex(held or "", "^[0-9a-f]{64}$")
+        self.home.reopen()
+        self.assertEqual(self.home.store.seat_token("bot-a"), held)
+
 
 class MessageTest(StoreCase):
     def test_one_message_per_seat_sender_and_client_id(self) -> None:
         draft = Draft("bot-a", "captain", "hello", "c1")
         first, fresh = self.store.add_message(draft)
-        again, repeated = self.store.add_message(Draft("bot-a", "captain", "new", "c1"))
+        again, repeated = self.store.add_message(draft)
         self.assertEqual((fresh, repeated), (True, False))
         self.assertEqual((again.id, again.text), (first.id, "hello"))
         self.assertEqual(len(self.store.page("bot-a", limit=50)[0]), 1)
+
+    def test_a_held_client_id_with_another_payload_is_a_conflict_that_stores_nothing(self) -> None:
+        sent = self._send("c1")
+        quote = {"id": sent, "from": "captain", "at": "2027-01-15T08:00:00Z", "text": "text"}
+        origin = {"seatId": "bot-b", "messageId": "m1", "from": "bot", "at": "2027-01-15T08:00:00Z", "textSha256": "0"}
+        file = {"sha256": "a" * 64, "mime": "text/plain", "size": 1, "name": "a.txt"}
+        held = Draft("bot-a", "bot", "done", "r1", quote=quote, attachments=[file], answers=[sent])
+        first = self.store.add_message(held)[0]
+        before = self.store.newest_seq()
+        same = replace(held, quote=dict(quote), attachments=[dict(file)], answers=[sent, sent], gen=7)
+        self.assertEqual(self.store.add_message(same), (first, False))
+        changes: tuple[dict[str, Any], ...] = (
+            {"text": "done again"},
+            {"quote": None},
+            {"quote": {**quote, "text": "tex"}},
+            {"attachments": []},
+            {"attachments": [{**file, "name": "b.txt"}]},
+            {"answers": []},
+            {"forwarded_from": origin},
+        )
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(KeyConflictError):
+                self.store.add_message(replace(held, **change))
+        self.assertEqual(self.store.newest_seq(), before)
+        self.assertEqual([item.id for item in self.store.page("bot-a", limit=50)[0]], [sent, first.id])
+        self.assertEqual(self.store.message(first.id), first)
+
+    def test_an_answer_to_anything_but_a_captain_message_of_the_seat_stores_nothing(self) -> None:
+        self.home.register("bot-b")
+        mine, theirs = self._send("c1"), self._send("c1", "bot-b")
+        own = self.store.add_message(Draft("bot-a", "bot", "noted", "r0"))[0].id
+        before = self.store.newest_seq()
+        for number, named in enumerate(([theirs], [own], ["missing"], [mine, "missing"])):
+            draft = Draft("bot-a", "bot", "done", f"r{number + 1}", answers=named)
+            with self.subTest(named=named), self.assertRaises(UnknownAnswerError):
+                self.store.add_message(draft)
+        self.assertEqual(self.store.newest_seq(), before)
+        self.assertEqual(len(self.store.page("bot-a", limit=50)[0]), 2)
+        mark = self.store.message(mine)
+        self.assertIsNotNone(mark)
+        if mark is not None:
+            self.assertIsNone(mark.read_at)
 
     def test_the_table_itself_refuses_a_second_row(self) -> None:
         self._send("c1")

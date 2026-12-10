@@ -1,6 +1,6 @@
 {
   "format": "v2-fuzz-reproducer/1",
-  "found_on": "real:hosted",
+  "found_on": "fixed,real:hosted",
   "mutation": "",
   "ops": [
     {

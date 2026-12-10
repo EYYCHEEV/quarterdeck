@@ -5383,6 +5383,34 @@ describe("Plane A parity", () => {
     ]]);
   }, 15_000);
 
+  test("chats fetched together are spooled and offered in the order they were published when the monotonic clock crosses a millisecond between them", async () => {
+    const { harness, home } = await homeStoreHarness();
+    const toSeat = join(home, "to-seat");
+    let monotonic = 7_900_000n;
+    const hrtime = spyOn(process.hrtime, "bigint").mockImplementation(() => {
+      monotonic += 999_000n;
+      return monotonic;
+    });
+    clockRestores.push(() => hrtime.mockRestore());
+    const ids = ["chat-first", "chat-second", "chat-third", "chat-fourth"];
+    for (const id of ids) await publishSeat(toSeat, captainChat(id));
+
+    await startDrain(harness);
+
+    const spool = join(harness.seat, "spool");
+    expect((await seatEnvelopes(spool)).map((envelope) => envelope.id)).toEqual(ids);
+    const stamps = (await seatFiles(spool)).map((name) => BigInt(name.split("-", 1)[0]));
+    expect(stamps).toEqual([...stamps].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)));
+    expect(new Set(stamps).size).toBe(ids.length);
+    await startInvocation(harness.pi);
+    expect(seatInbox(harness.pi)).toEqual([[
+      "[qd offer gen=1 inv=t1-1-i1 count=4]",
+      seatInboxNote,
+      ...ids.map((id) => JSON.stringify({ id, kind: "captain_chat", sender: "captain@example.com", text: privateBody })),
+      seatReplyNote,
+    ]]);
+  }, 15_000);
+
   test("a rich home store names the qd command that syncs the seat with it, QD_HOME_DIR and a plain seat name none", () => {
     const seat = {
       QUARTERDECK_CONFIG: "/opt/example/connect-config.json",
@@ -5594,7 +5622,9 @@ describe("Plane A parity", () => {
     const clock = useClock(harness);
     clock.now = seatEpochMs;
     const sock = join(harness.root, "seat.sock");
-    const environment = { HOME: harness.root, PATH: process.env.PATH ?? "/usr/bin:/bin", QD_HOME_SOCK: sock };
+    const tokenFile = join(harness.root, "seat-token");
+    await writeFile(tokenFile, `${"ab".repeat(32)}\n`, { mode: 0o600 });
+    const environment = { HOME: harness.root, PATH: process.env.PATH ?? "/usr/bin:/bin", QD_HOME_SOCK: sock, QD_BOT_TOKEN_FILE: tokenFile };
     harness.config.seatQdCommand = ["env", "-i", ...Object.entries(environment).map(([name, value]) => `${name}=${value}`), ...seatQd];
     await publishSeat(join(harness.seat, "spool"), captainChat("chat-1"));
     await startDrain(harness);

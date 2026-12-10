@@ -78,7 +78,7 @@
       "ok": "settings",
       "reply": "preferences"
     },
-    "media_get": {"method": "GET", "path": "/captain/media/{sha256}", "raw": true},
+    "media_get": {"method": "GET", "path": "/captain/media/{sha256}", "raw": true, "stored_realm": "sha256"},
     "captain_upload": {"method": "POST", "path": "/captain/media", "upload": true, "csrf": "header", "ok": "stored"},
     "media_put": {
       "method": "POST",

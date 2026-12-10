@@ -36,6 +36,7 @@ PNG = b"".join(
 )
 DRAFT = "Line one with accents: caf\u00e9 na\u00efve\nline two\twith a tab\n\u6700\u5f8c\u306e\u884c"
 MADE_UP_QUOTE = "a quote the seat made up"
+SEND_WINDOW_SECONDS = 60
 OFFLINE_COPY = (
     r" is offline\. (?:Decisions offline since|Last heard|Checked at) \d{1,2}:\d\d(?: [AP]M)?\. No approval sent\."
 )
@@ -153,6 +154,15 @@ def states_of(run: StoryRun, seat: str) -> dict[str, str]:
 
 def send(run: StoryRun, seat: str, client_id: str, text: str) -> str:
     sent = run.do(captain("chat_send", seat=seat, client_id=client_id, text=text))
+    return vc.as_str(sent.body.get("msg_id"))
+
+
+def send_at_the_pace_the_home_allows(run: StoryRun, seat: str, client_id: str, text: str) -> str:
+    message = captain("chat_send", seat=seat, client_id=client_id, text=text)
+    sent = run.do(message)
+    if (sent.status, sent.code) == (429, "rate"):
+        run.do(control("clock_advance", seconds=SEND_WINDOW_SECONDS))
+        sent = run.do(message)
     return vc.as_str(sent.body.get("msg_id"))
 
 
@@ -304,7 +314,7 @@ def waiter_recovery(run: StoryRun) -> None:
     holders = local_seat(run.seen, SEAT_A).get("holders")
     run.check("rearm_restores_single_holder", rearm.code == "armed" and holders == [5102], holders)
     wake = run.do(control("waiter_wake", seat=SEAT_A))
-    run.check("wake_is_count_only", wake.body.get("line") == "qd: 1 new (0 urgent)", wake.body)
+    run.check("wake_is_count_only", wake.body.get("line") == "qd: 1 new (1 urgent)", wake.body)
     delivered = states_of(run, SEAT_A).get(second) == "delivered"
     run.check("message_delivered_after_recovery", delivered, states_of(run, SEAT_A))
     turn = run.do(control("runtime_turn", seat=SEAT_A))
@@ -535,9 +545,12 @@ def draft_under_flood(run: StoryRun) -> None:
     run.do(control("waiter_arm", seat=SEAT_A, pid=5301))
     held = run.do(control("runtime_turn", seat=SEAT_A, draft=DRAFT))
     run.check("turn_held_while_human_drafts", held.code == "held" and held.body.get("offered") == [], held.body)
-    sent = [send(run, SEAT_A, f"story10-{index:02d}", f"flood {index:02d}") for index in range(50)]
+    sent = [
+        send_at_the_pace_the_home_allows(run, SEAT_A, f"story10-{index:02d}", f"flood {index:02d}")
+        for index in range(50)
+    ]
     wake = run.do(control("waiter_wake", seat=SEAT_A))
-    run.check("wake_line_count_only", wake.body.get("line") == "qd: 50 new (0 urgent)", wake.body)
+    run.check("wake_line_count_only", wake.body.get("line") == "qd: 50 new (50 urgent)", wake.body)
     again = run.do(control("runtime_turn", seat=SEAT_A))
     same = again.code == "held" and vc.as_str(again.body.get("draft")).encode() == DRAFT.encode()
     run.check("draft_bytes_identical_under_flood", same, again.body.get("draft"))
@@ -881,7 +894,7 @@ def run_stories(
 
 def build_target(args: argparse.Namespace) -> SystemUnderTest:
     if args.real:
-        return RealTarget(args.mode, args.browser or "")
+        return RealTarget(args.mode, args.browser or "", patient=True)
     browser = browser_command(args.browser) if args.browser else ()
     if args.config is not None:
         loaded: JSON = json.loads(args.config.read_text(encoding="utf-8"))

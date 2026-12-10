@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS seats(
     seat_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
     cli_kind TEXT NOT NULL, push_tier TEXT NOT NULL, fleet_ledger_id TEXT,
     created_at INTEGER NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS seat_tokens(
+    seat_id TEXT PRIMARY KEY, token_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS messages(
     id TEXT PRIMARY KEY, seat_id TEXT NOT NULL, sender TEXT NOT NULL,
     text TEXT NOT NULL, quote_json TEXT, attachments_json TEXT NOT NULL,
@@ -58,6 +61,14 @@ EVENT_BATCH = 200
 
 
 class StoreRefusedError(RuntimeError):
+    pass
+
+
+class KeyConflictError(Exception):
+    pass
+
+
+class UnknownAnswerError(Exception):
     pass
 
 
@@ -153,6 +164,10 @@ def _packed(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _loaded(packed: str | None) -> Any:
+    return None if packed is None else json.loads(packed)
+
+
 def _message(row: Sequence[Any]) -> Message:
     return Message(
         rowid=row[0],
@@ -160,10 +175,10 @@ def _message(row: Sequence[Any]) -> Message:
         seat_id=row[2],
         sender=row[3],
         text=row[4],
-        quote=None if row[5] is None else json.loads(row[5]),
+        quote=_loaded(row[5]),
         attachments=json.loads(row[6]),
         answers=json.loads(row[7]),
-        forwarded_from=None if row[8] is None else json.loads(row[8]),
+        forwarded_from=_loaded(row[8]),
         client_id=row[9],
         gen=row[10],
         sent_at=row[11],
@@ -296,8 +311,16 @@ class LocalStore:
         with self._changed:
             self._changed.notify_all()
 
-    def upsert_seat(self, seat: Seat) -> None:
+    def upsert_seat(self, seat: Seat, token_sha256: str | None = None) -> bool:
         with self._write() as database:
+            if token_sha256 is not None:
+                minted = database.execute(
+                    "INSERT INTO seat_tokens(seat_id, token_sha256, created_at) "
+                    "VALUES(?, ?, ?) ON CONFLICT(seat_id) DO NOTHING",
+                    (seat.seat_id, token_sha256, self._now()),
+                )
+                if minted.rowcount == 0:
+                    return False
             held = database.execute(
                 "SELECT name, kind, cli_kind, push_tier, fleet_ledger_id FROM seats WHERE seat_id = ?",
                 (seat.seat_id,),
@@ -310,7 +333,7 @@ class LocalStore:
                 seat.fleet_ledger_id,
             )
             if held == wanted:
-                return
+                return True
             database.execute(
                 "INSERT INTO seats(seat_id, name, kind, cli_kind, push_tier, "
                 "fleet_ledger_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
@@ -321,6 +344,7 @@ class LocalStore:
                 (seat.seat_id, *wanted, self._now()),
             )
             self._emit(database, "refresh", "chat:" + seat.seat_id)
+            return True
 
     def seat(self, seat_id: str) -> Seat | None:
         row = self._row(
@@ -334,6 +358,13 @@ class LocalStore:
             "SELECT seat_id, name, kind, cli_kind, push_tier, fleet_ledger_id, created_at FROM seats ORDER BY seat_id"
         )
         return [Seat(*row) for row in rows]
+
+    def seat_token(self, seat_id: str) -> str | None:
+        row = self._row(
+            "SELECT COALESCE(token_sha256, '') FROM seats LEFT JOIN seat_tokens USING(seat_id) WHERE seat_id = ?",
+            (seat_id,),
+        )
+        return None if row is None else str(row[0])
 
     def _advance(self, database: sqlite3.Connection, message_id: str, state: str, at: int) -> bool:
         if state == "delivered":
@@ -359,7 +390,9 @@ class LocalStore:
         return row is not None
 
     def _insert(self, database: sqlite3.Connection, draft: Draft) -> tuple[str, bool]:
-        answers = [item for item in dict.fromkeys(draft.answers) if self._addressed(database, draft.seat_id, item)]
+        answers = list(dict.fromkeys(draft.answers))
+        if not all(self._addressed(database, draft.seat_id, item) for item in answers):
+            raise UnknownAnswerError(draft.client_id)
         identifier = "m" + secrets.token_hex(12)
         now = self._now()
         cursor = database.execute(
@@ -383,9 +416,13 @@ class LocalStore:
         )
         if cursor.rowcount == 0:
             held = database.execute(
-                "SELECT id FROM messages WHERE seat_id = ? AND sender = ? AND client_id = ?",
+                "SELECT id, text, quote_json, attachments_json, answers_json, forwarded_from_json "
+                "FROM messages WHERE seat_id = ? AND sender = ? AND client_id = ?",
                 (draft.seat_id, draft.sender, draft.client_id),
             ).fetchone()
+            kept = (held[1], _loaded(held[2]), json.loads(held[3]), json.loads(held[4]), _loaded(held[5]))
+            if kept != (draft.text, draft.quote, list(draft.attachments), answers, draft.forwarded_from):
+                raise KeyConflictError(draft.client_id)
             return str(held[0]), False
         for attachment in draft.attachments:
             database.execute(
@@ -408,13 +445,6 @@ class LocalStore:
 
     def message(self, message_id: str) -> Message | None:
         row = self._row(f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?", (message_id,))
-        return None if row is None else _message(row)
-
-    def find_message(self, seat_id: str, sender: str, client_id: str) -> Message | None:
-        row = self._row(
-            f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE seat_id = ? AND sender = ? AND client_id = ?",
-            (seat_id, sender, client_id),
-        )
         return None if row is None else _message(row)
 
     def mark(self, seat_id: str, message_id: str, state: str, at: int) -> bool:
@@ -552,7 +582,8 @@ class LocalStore:
             if cursor.rowcount == 0:
                 return False
             if note is not None:
-                self._insert(database, note)
+                with contextlib.suppress(KeyConflictError):
+                    self._insert(database, note)
             for kind, entity_id in events:
                 self._emit(database, kind, entity_id)
             return True

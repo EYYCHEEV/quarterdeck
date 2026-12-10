@@ -4,13 +4,15 @@ from collections.abc import Callable, Iterable, Mapping
 from qd_cli import sockline
 from qd_cli.envelope import KIND_RECEIPT, KIND_REPLY
 from qd_cli.home import HomeDeferredError, HomeRefusedError, HomeStoreError, StoredMedia
+from qd_cli.httpwire import Secret
 from qd_cli.media import blob_size, read_chunks
 from qd_cli.wire import KIND_CARD, local_card, local_reply, seat_chat
 
 MEDIA_TIMEOUT_SECONDS = 30.0
-REFUSALS = frozenset({"attachment", "bad_request", "picture_refused", "quote"})
+REFUSALS = frozenset({"attachment", "bad_request", "key_conflict", "picture_refused", "quote"})
 DEFERRALS = frozenset({"not_addressed", "short_body", "too_large"})
 CODE_CHARS = 40
+BEARER = "Bearer "
 
 SocketCall = Callable[[pathlib.Path, Mapping[str, object], Iterable[bytes], float], dict[str, object]]
 
@@ -27,9 +29,10 @@ REQUESTS: Mapping[object, Callable[[Mapping[str, object]], dict[str, object]]] =
 
 
 class SeatSocketHome:
-    def __init__(self, path: pathlib.Path, seat_id: str, call: SocketCall = sockline.call) -> None:
+    def __init__(self, path: pathlib.Path, seat_id: str, token: Secret, call: SocketCall = sockline.call) -> None:
         self.path = path
         self.seat_id = seat_id
+        self.token = token
         self.call = call
 
     def _ask(
@@ -38,8 +41,9 @@ class SeatSocketHome:
         body: Iterable[bytes] = (),
         timeout: float = sockline.TIMEOUT_SECONDS,
     ) -> dict[str, object]:
+        signed = {**request, "seat_id": self.seat_id, "token": self.token.bearer().removeprefix(BEARER)}
         try:
-            reply = self.call(self.path, {**request, "seat_id": self.seat_id}, body, timeout)
+            reply = self.call(self.path, signed, body, timeout)
         except sockline.FAILURES as error:
             raise HomeStoreError(f"seat.sock is not reachable ({type(error).__name__})") from error
         if reply.get("ok") is True:
@@ -49,6 +53,8 @@ class SeatSocketHome:
             raise HomeRefusedError(f"the local home store refused it: {code}")
         if code in DEFERRALS:
             raise HomeDeferredError(f"the local home store set it aside for now: {code}")
+        if code == "forbidden":
+            raise HomeStoreError("the local home store does not take this seat's token; check QD_BOT_TOKEN_FILE")
         raise HomeStoreError(f"the local home store answered {code!r}")
 
     def fetch(self) -> list[dict[str, object]]:

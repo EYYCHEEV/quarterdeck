@@ -162,6 +162,12 @@ def ledger_state(facts: LedgerFacts, now: float) -> str:
     return "current" if facts.lifecycle == "running" else "mismatch"
 
 
+def waiter_down(snapshot: Snapshot | None) -> str | None:
+    if snapshot is None or snapshot.lifecycle != "running":
+        return None
+    return snapshot.waiter_down_since
+
+
 def _texts(source: Json, names: tuple[str, ...]) -> bool:
     return all(isinstance(source.get(name), str) for name in names)
 
@@ -320,8 +326,7 @@ class FleetWatcher:
                 grace_until=None if snapshot is None else snapshot.grace_until,
             )
             state = ledger_state(facts, now)
-            since = None if snapshot is None or in_grace(facts, now) else snapshot.waiter_down_since
-            ledgers.append(Ledger(entry.directory, name, snapshot, state, since))
+            ledgers.append(Ledger(entry.directory, name, snapshot, state, waiter_down(snapshot)))
         return ledgers
 
     def _folders(self) -> list[Path]:

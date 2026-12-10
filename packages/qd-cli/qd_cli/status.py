@@ -37,6 +37,7 @@ def seat_status(seat: SeatDir, journal: Journal, table: ProcessTable, now_unix: 
     unconfirmed = sorted(state.wake_unconfirmed(gen))
     confirmed = beat_age is not None and beat_age <= BEAT_STALE_S and not unconfirmed
     replies = sum(1 for item in outbox.items if item.envelope.kind == KIND_REPLY)
+    waiter = waiter_health(grace_active, armed, failed, owner_alive, confirmed)
     return {
         "arm_failed": failed,
         "beat_age_s": None if beat_age is None else round(beat_age, 3),
@@ -56,6 +57,7 @@ def seat_status(seat: SeatDir, journal: Journal, table: ProcessTable, now_unix: 
         "owner": None
         if owner is None
         else {"alive": owner_alive, "pid": owner.pid, "runtime": owner.runtime, "start_time": owner.start_time},
+        "recovery": f"qd seat arm --seat {seat.seat_id}" if waiter == WAITER_DOWN else None,
         "seat_id": seat.seat_id,
         "spool": {
             "invalid": spool.invalid,
@@ -63,6 +65,6 @@ def seat_status(seat: SeatDir, journal: Journal, table: ProcessTable, now_unix: 
             "total": len(spool.items),
             "urgent": sum(1 for item in pending if item.envelope.urgent),
         },
-        "waiter": waiter_health(grace_active, armed, failed, owner_alive, confirmed),
+        "waiter": waiter,
         "wake_unconfirmed": unconfirmed,
     }

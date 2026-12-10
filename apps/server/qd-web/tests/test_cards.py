@@ -1024,6 +1024,108 @@ class ChatRowMarkerTests(unittest.TestCase):
         self.assertFalse(updates.check_once())
 
 
+class BotChatRuleTests(unittest.TestCase):
+    FILE: ClassVar[dict[str, Any]] = {
+        "sha256": "a" * 64,
+        "mime": "text/plain; charset=utf-8",
+        "size": 17,
+        "name": "notes.txt",
+    }
+    CASES: ClassVar[tuple[tuple[str, dict[str, Any], str | None], ...]] = (
+        ("words", {}, None),
+        ("the longest text", {"text": "x" * 200_000}, None),
+        ("one character more", {"text": "x" * 200_001}, "too_large"),
+        ("one character more and an unknown answer", {"text": "x" * 200_001, "answers": ["zz"]}, "too_large"),
+        ("no text and no file", {"text": ""}, "bad_request"),
+        ("no text and a file", {"text": "", "attachments": [FILE]}, None),
+        ("no text and a file with no size", {"text": "", "attachments": [{"sha256": "a" * 64}]}, "bad_request"),
+        ("no text and no files in the list", {"text": "", "attachments": []}, "bad_request"),
+        ("a text that is a number", {"text": 5}, "bad_request"),
+        ("another format", {"qd": "chat/2"}, "bad_request"),
+        ("a client id with a space", {"clientId": "a b"}, "bad_request"),
+        ("an answer to the owner's message", {"answers": ["c1"]}, None),
+        ("an empty list of answers", {"answers": []}, None),
+        ("an answer to an unknown message", {"answers": ["zz"]}, "bad_request"),
+        ("a known and an unknown answer", {"answers": ["c1", "zz"]}, "bad_request"),
+        ("an answer to the bot's own message", {"answers": ["b0"]}, "bad_request"),
+        ("an answer to the owner's message in another thread", {"answers": ["c2"]}, "bad_request"),
+        ("answers that are one id and no list", {"answers": "c1"}, "bad_request"),
+        ("answers that are null", {"answers": None}, "bad_request"),
+        ("a text that holds a NUL", {"text": "before\x00after"}, "bad_request"),
+        ("a text that holds half a surrogate pair", {"text": "half a \ud83d pair"}, "bad_request"),
+    )
+
+    @staticmethod
+    def service(*mails: cards.MailMessage) -> cards.CardService:
+        service = cards.CardService(FakeMail(mails), FixtureChecker(), bot_source=lambda: {"bot-b", "bot-c"})
+        service.refresh()
+        return service
+
+    def test_the_refusal_reason_agrees_with_what_the_thread_shows(self) -> None:
+        chat = ChatRowMarkerTests.chat
+        for label, changes, reason in self.CASES:
+            with self.subTest(label=label):
+                document = {"qd": "chat/1", "bot": "bot-b", "text": "Hi", **changes}
+                service = self.service(
+                    chat("b0", "bot-b", "bot-b"),
+                    chat("c1", "account-user", "bot-b"),
+                    chat("c2", "account-user", "bot-c"),
+                    chat("b1", "bot-b", "bot-b", body=document),
+                )
+                shown = [entry["id"] for entry in service.chat_thread("bot-b")["messages"]]
+                self.assertEqual(cards.bot_chat_refusal(document, {"c1"}), reason)
+                self.assertEqual(shown, ["b0", "c1"] if reason else ["b0", "c1", "b1"])
+
+    def test_a_document_that_is_no_object_is_refused(self) -> None:
+        for document in ([], "Hi", None, 5):
+            with self.subTest(document=document):
+                self.assertEqual(cards.bot_chat_refusal(document, ()), "bad_request")
+
+    def test_a_refused_bot_mail_is_not_counted_and_does_not_move_the_row(self) -> None:
+        def unread(mail_id: str, **fields: object) -> cards.MailMessage:
+            document = {"qd": "chat/1", "bot": "bot-b", "text": "Late", **fields}
+            body = json.dumps(document, separators=(",", ":"))
+            return cards.MailMessage(mail_id, "bot-b", "CHAT: bot-b", body, "2026-11-02T10:05:00-05:00", False)
+
+        service = self.service(
+            ChatRowMarkerTests.chat("c1", "account-user", "bot-b", "Ready?"),
+            unread("b1", text=""),
+            unread("b2", text="x" * 200_001),
+            unread("b3", answers=["zz"]),
+        )
+        row = next(row for row in service.chat_list() if row["id"] == "bot-b")
+        thread = service.chat_thread("bot-b")
+        self.assertEqual((row["last"], row["preview"], row["unread"]), ("c1", "Ready?", False))
+        self.assertEqual(([shown["id"] for shown in thread["messages"]], thread["firstUnread"]), (["c1"], None))
+        for mail_id in ("b1", "b2", "b3"):
+            with self.subTest(mail_id=mail_id):
+                self.assertIsNone(service.chat_sent("bot-b", mail_id))
+                with self.assertRaises(cards.ChatReadRefusedError):
+                    service.check_chat_read("bot-b", mail_id)
+
+    def test_a_reply_may_answer_a_message_that_the_mail_lists_after_it(self) -> None:
+        reply = {"qd": "chat/1", "bot": "bot-b", "text": "On it", "answers": ["c1"]}
+        service = self.service(
+            ChatRowMarkerTests.chat("b1", "bot-b", "bot-b", body=reply),
+            ChatRowMarkerTests.chat("c1", "account-user", "bot-b", "Ready?"),
+        )
+        self.assertEqual(
+            [(event["id"], event.get("answers")) for event in service.chat("bot-b")["messages"]],
+            [("b1", ["c1"]), ("c1", None)],
+        )
+        self.assertEqual(service.chat_sent("bot-b", "b1")["text"], "On it")
+
+    def test_a_bot_mail_nested_too_deep_to_read_is_not_a_chat_message(self) -> None:
+        nested = '{"qd":"chat/1","bot":"bot-b","text":"Hi","quote":' + "[" * 200_000 + "]" * 200_000 + "}"
+        service = self.service(
+            ChatRowMarkerTests.chat("b1", "bot-b", "bot-b", "Ready"),
+            message("b2", "bot-b", "CHAT: bot-b", nested),
+        )
+        row = next(row for row in service.chat_list() if row["id"] == "bot-b")
+        self.assertEqual(row["last"], "b1")
+        self.assertEqual([shown["id"] for shown in service.chat_thread("bot-b")["messages"]], ["b1"])
+
+
 class RemovingChecker(FixtureChecker):
     def check(self, subject: str, body: str, **facts: Any) -> CheckResult:
         result = super().check(subject, body, **facts)

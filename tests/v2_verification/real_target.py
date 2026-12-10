@@ -53,16 +53,16 @@ def missing() -> list[str]:
     return [name for name, path in needed.items() if not path.exists()]
 
 
-def build_stack(mode: str) -> Stack:
+def build_stack(mode: str, patient: bool = False) -> Stack:
     if mode == "local":
-        return real_local.LocalStack()
+        return real_local.LocalStack(patient=patient)
     if mode == "hosted":
         return real_hosted.HostedStack()
     raise ValueError(f"unknown real mode {mode!r}: use {SPEC}")
 
 
 class RealTarget:
-    def __init__(self, mode: str, browser: str = "") -> None:
+    def __init__(self, mode: str, browser: str = "", patient: bool = False) -> None:
         if browser and browser not in BROWSERS:
             raise ValueError(f"unknown browser {browser!r}: use {SPEC}")
         absent = missing()
@@ -70,7 +70,7 @@ class RealTarget:
             raise RuntimeError("the real target needs " + " and ".join(absent))
         self._mode = mode
         self._browser = browser
-        self._stack = build_stack(mode)
+        self._stack = build_stack(mode, patient)
         self._wire: WireTarget | None = None
 
     @property

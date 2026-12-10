@@ -22,6 +22,7 @@ SEAT = "bot-a"
 DOMAIN = "example.test"
 LEDGER = "00000000-0000-4000-8000-00000000000a"
 BOT_TOKEN = "seat-token-for-tests"
+SOCK_TOKEN = "5ea7" * 16
 MAIL_KEY = "mail-pass-for-tests"
 METADATA = b"tEXtComment\x00taken on host-a"
 PNG = b"\x89PNG\r\n\x1a\n" + METADATA + bytes(range(64))
@@ -259,6 +260,7 @@ class FakeDesk:
     def __init__(self, seat_id: str = SEAT) -> None:
         self.seats = {seat_id}
         self.requests: list[Json] = []
+        self.tokens: list[object] = []
         self.uploads: list[bytes] = []
         self.blobs: dict[str, bytes] = {}
         self.messages: list[Json] = []
@@ -285,6 +287,7 @@ class FakeDesk:
         return [request for request in self.requests if request.get("op") == op]
 
     def __call__(self, request: Json, stream: BinaryIO) -> Json:
+        self.tokens.append(request.pop("token", None))
         self.requests.append(request)
         op = str(request.get("op", request.get("kind")))
         run = {
@@ -298,6 +301,8 @@ class FakeDesk:
             return {"error": "unknown_op", "ok": False}
         if request.get("seat_id") not in self.seats:
             return {"error": "unknown_seat", "ok": False}
+        if self.tokens[-1] != SOCK_TOKEN:
+            return {"error": "forbidden", "ok": False}
         if op in self.errors:
             return {"error": self.errors[op], "ok": False}
         if request.get("client_id") in self.client_errors:

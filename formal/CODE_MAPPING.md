@@ -522,8 +522,8 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `card.outcome` | SF | `sfleet/db.py:1217` | `_apply_card_resolve` | `result = cards.resolve_card_option(` | Performs the hold mutation. |
 | `card.outcome` | SF | `sfleet/db.py:1221` | `_apply_card_resolve` | `w.log_event(ask_id, "card_resolved", **marker)` | Records the resolution. |
 | `card.outcome` (read back) | SF | `sfleet/db.py:1113` | `_resolution_of` | `def _resolution_of` | Finds the prior resolver, for `already_resolved`. |
-| `card` (local token read) | QD | `apps/server/qd-local/fleetbridge.py:428` | `hold_token` | `def hold_token(fleet_dir` | Local desk reads the token for (raw_card_id, rev, offer_hash). |
-| `card` (local token read) | QD | `apps/server/qd-local/fleetbridge.py:431` | `hold_token` | `read_plain("hold-tokens.json"` | Reads `projection/hold-tokens.json` through a plain-file check. |
+| `card` (local token read) | QD | `apps/server/qd-local/fleetbridge.py:433` | `hold_token` | `def hold_token(fleet_dir` | Local desk reads the token for (raw_card_id, rev, offer_hash). |
+| `card` (local token read) | QD | `apps/server/qd-local/fleetbridge.py:436` | `hold_token` | `read_plain("hold-tokens.json"` | Reads `projection/hold-tokens.json` through a plain-file check. |
 | `card` (qd-web copy) | QD | `apps/server/qd-web/v2_store.py:182` | `PROJECTION_SCHEMA` (`fleet_cards`) | `rev INTEGER NOT NULL, offer_hash TEXT NOT NULL` | qd-web keeps rev and `offer_hash` only. It never holds a token. |
 | `now` (host) | SF | `sfleet/db.py:1249` | `_stale_command` | `now_utc, expires = time.time()` | Host clock for the expiry test. |
 | `now` (invalid clock is `-1`) | SF | `sfleet/db.py:1251` | `_stale_command` | `now_utc < MIN_HOST_CLOCK or expires <= now_utc` | A clock before 2020-09 or `expires <= now` returns `expired`. |
@@ -553,7 +553,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `request_receipts` (QD side) | none | none | none | none | No QD counterpart. qd-web's store is `answer_receipts`. |
 | `reply` | SF | `sfleet/writer.py:1261` | `_serve_locked` | `reply = db.wire_reply(reply)` | Every signed op gets a result word. |
 | `reply` (sent) | SF | `sfleet/writer.py:1263` | `_serve_locked` | `peer.sendall(client._encode(reply))` | Sends the reply after commit. A dead client loses it. |
-| `reply` (lost, local) | QD | `apps/server/qd-local/fleetbridge.py:416` | `sock_call` | `the fleet socket did not answer` | A lost reply becomes `SockFailedError`. |
+| `reply` (lost, local) | QD | `apps/server/qd-local/fleetbridge.py:421` | `sock_call` | `the fleet socket did not answer` | A lost reply becomes `SockFailedError`. |
 | `reply` (hosted carrier) | QD | `packages/qd-cli/qd_cli/uplink.py:744` | `Uplink.settle` | `reply = self.ask(fleet, socket_request(command, hold_token, note))` | The uplink reads the writer's result word off the fleet socket. |
 | `reply` (hosted carrier, receipt) | QD | `packages/qd-cli/qd_cli/uplink.py:1029` | `HttpUplinkServer.post_answer_receipt` | `self._post_json("/bot/fleet/answer-receipt", receipt)` | Posts the result to qd-web as the receipt that `answer_receipt` built (line 522). |
 | `answer_receipts` | QD | `apps/server/qd-web/v2_store.py:152` | `STATE_SCHEMA` (`answer_receipts`) | `"CREATE TABLE IF NOT EXISTS answer_receipts(` | Durable terminal answer per key. |
@@ -587,7 +587,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `Outage` (stream close) | QD | `apps/server/qd-web/v2_store.py:824` | `V2Store.stream_closed` | `def stream_closed(self, machine_uid` | Records the close time. |
 | `Outage` (stream close) | QD | `apps/server/qd-web/v2_live.py:158` | `CommandHub.frames` | `closed()` | Runs on stream end. |
 | `LoseReply` | SF | `sfleet/writer.py:1263` | `_serve_locked` | `peer.sendall(client._encode(reply))` | The receipt is committed before the send, so a lost reply leaves it intact. |
-| `LoseReply` | QD | `apps/server/qd-local/fleetbridge.py:416` | `sock_call` | `the fleet socket did not answer` | Local analogue. |
+| `LoseReply` | QD | `apps/server/qd-local/fleetbridge.py:421` | `sock_call` | `the fleet socket did not answer` | Local analogue. |
 | `LoseReply` (hosted) | QD | `packages/qd-cli/qd_cli/uplink.py:741` | `Uplink.ask` | `raise SocketDownError(type(error).__name__) from error` | A fleet socket that fails or stays silent loses the reply. `Uplink.execute` counts `socket_down` and posts no receipt. It keeps a fence for another try (line 787) and does not send a primary again. |
 | `Reconnect` | QD | `apps/server/qd-web/v2_store.py:816` | `V2Store.stream_opened` | `def stream_opened(self, machine_uid` | Opening the stream marks the machine reachable. |
 | `Reconnect` | QD | `apps/server/qd-web/v2_live.py:135` | `CommandHub.frames` | `opened()` | Runs on stream start. |
@@ -669,8 +669,8 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `Fence` (expiry dispatch) | QD | `apps/server/qd-web/bot_routes.py:385` | `BotRoutes.sweep` | `self.hub.publish(machine_uid, "fence", fence)` | Pushes the stored fence. |
 | `Fence` (reconnect) | QD | `apps/server/qd-web/v2_store.py:1047` | `_due_fences` | `def _due_fences(` | Returns fences in the snapshot ACK. |
 | `Fence` (reconnect) | QD | `apps/server/qd-web/v2_store.py:1062` | `_due_fences` | `"UPDATE pending_commands SET fence_dispatched_at = ?` | Marks the fence dispatched. |
-| `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:495` | `fence` | `def fence(transport` | Sends an unsigned `card_resolve_fence`. |
-| `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:492` | `command` | `return fence(transport, fleet_dir, str(request["request_key"]))` | A dead socket falls back to a fence. |
+| `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:500` | `fence` | `def fence(transport` | Sends an unsigned `card_resolve_fence`. |
+| `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:497` | `command` | `return fence(transport, fleet_dir, str(request["request_key"]))` | A dead socket falls back to a fence. |
 | `Fence` (uplink, from the stream) | QD | `packages/qd-cli/qd_cli/uplink.py:923` | `HANDLERS` | `FENCE: Uplink.forward,` | A fence frame is verified like any command and forwarded with no token and no note. |
 | `Fence` (uplink, from the snapshot ACK) | QD | `packages/qd-cli/qd_cli/uplink.py:649` | `Uplink.adopt_fences` | `command = verify_command(raw, self.keys, self.config.machine_uid)` | Each fence the ACK lists is verified, checked to be a fence for that fleet's ledger (line 650) and queued. |
 | `Fence` (uplink, void only) | QD | `packages/qd-cli/qd_cli/uplink.py:465` | `verify_command` | `raise CommandRejectedError("fence_not_void_only")` | A fence that is not `void_if_absent` is refused. |
@@ -949,7 +949,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | --- | --- | --- |
 | Replay of a primary the stream missed | `v2_live.py:107` drops a command when no stream is open. `packages/qd-cli/qd_cli/uplink.py` asks for no replay: `Uplink.handle` (`:793`) takes only what the stream sends. | ABSENT on both sides. The command stays `unknown` until its fence settles it. |
 | A durable uplink queue | `Fleet.pushed` and `Fleet.fences` are fields in memory (`packages/qd-cli/qd_cli/uplink.py:175`, `:177`). | ABSENT. A restart opens a new session: every snapshot goes out again and qd-web returns the due fences (`v2_store.py:1059`). |
-| `qd-local` "registered daemon" | `grep bridge_register|bridge_pid|whoami` over QD: none. `bridge_register` is SF `sfleet/writer.py:1195`. `qd-local/seatsock.py:120` `_register` is chat seat registration. | ABSENT. |
+| `qd-local` "registered daemon" | `grep bridge_register|bridge_pid|whoami` over QD: none. `bridge_register` is SF `sfleet/writer.py:1195`. `qd-local/seatsock.py:142` `_register` is chat seat registration. | ABSENT. |
 | `require_human_confirmation` in `qd-local` | `grep require_human_confirmation|human_tty` over `apps/server`: none. | ABSENT in QD. It is SF `sfleet/ops.py:284`. |
 | `CompleteHandoff` as "confirm final `moved_to`, rotate successor nonce" | `grep moved_to` in `apps/server/qd-web`: only `v2_store.py:68` (`SNAPSHOT_KEYS`) and test support. `moved_to` is never read. | ABSENT. The nearest code is the owner-change in `fence_machine` (`v2_store.py:862`). |
 | `handoff` state, `Retired` rule for the old machine after handoff | Same search. | ABSENT. Only revoked credentials retire a machine (`v2_store.py:851`). |
@@ -971,10 +971,10 @@ The models follow the Master Spec. The code at the two commits named in section 
 these places. Each item states what the models or the Master Spec say, then what the code does.
 
 1. **A `qd uplink` exists.** The Master Spec anchors `DeliverPrimary`, `Reconnect`, `RecordAnswer`, `Fence` and `OfferMatching` on it. The code agrees: `qd uplink run` (`packages/qd-cli/qd_cli/cli.py:347`, `cmd_uplink_run`) runs `Uplink.run` (`packages/qd-cli/qd_cli/uplink.py:889`). The item keeps its number so that the others keep theirs.
-2. **Hold token attached by the uplink from a local-only file.** The code agrees. The uplink reads that file (`uplink.py:754`, `read_hold_token`), as the local desk does (`fleetbridge.py:431`, `fleetdesk.py:458`). qd-web publishes `{"command", "note"}` with no token (`captain_v2.py:255`).
+2. **Hold token attached by the uplink from a local-only file.** The code agrees. The uplink reads that file (`uplink.py:754`, `read_hold_token`), as the local desk does (`fleetbridge.py:436`, `fleetdesk.py:458`). qd-web publishes `{"command", "note"}` with no token (`captain_v2.py:255`).
 3. **Uplink "always forwards `card_resolve`, including retry after token lookup misses".**
    - The uplink forwards a missing or stale token as `None` (`uplink.py:392`, `read_hold_token`). It makes one socket call for each delivered command (`uplink.py:744`) and does not look the token up again.
-   - The local desk forwards a missing token file as `local_hold_token = None`: `fleetbridge.py:432-433`, by line count.
+   - The local desk forwards a missing token file as `local_hold_token = None`: `fleetbridge.py:437-438`, by line count.
    - The local desk does not forward an unsafe token file on a one-way card (`fleetdesk.py:460-461`, `raise RefusedError(503, "unavailable")`).
 4. **Route `POST /captain/cards/{id}/answer` for hosted cards.** The hosted fleet route is `/captain/cards/fleet:{ledger}:{epoch}:{card}/answer` (`captain_v2.py:21`). The generic `{id}` route is the legacy seat-card route (`application.py:230`, `webapp.py:16`).
 5. **"The route checks `SocketApprovalGate` and `ledgerState`" as one action.** The gate (`auth_bridge.py:158`) checks session and CSRF. Freshness is `captain_v2.py:185`. The ledger-state check is separate (`captain_v2.py:224-230`).

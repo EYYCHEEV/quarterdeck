@@ -20,9 +20,9 @@ The Local mode home store for Quarterdeck. It serves the same Captain API as the
 
 | Path | What it is |
 |---|---|
-| `qd.db` | Seats, messages, cards, blob records, grants, stream events, preferences (SQLite, WAL, mode 0600) |
+| `qd.db` | Seats, the SHA-256 of each seat's token, messages, cards, blob records, grants, stream events, preferences (SQLite, WAL, mode 0600) |
 | `blobs/<sha256>` | Write-once media files |
-| `seat.sock` | The seat socket (`seat-sock/1`, mode 0600, same user only) |
+| `seat.sock` | The seat socket (`seat-sock/1`, mode 0600, same user only, one token per seat) |
 | `server.json` | Port, process id and boot epoch of the running server |
 | `bootstrap-token` | The one-time token made by `open` |
 | `machine.json` | The id of this machine |
@@ -38,8 +38,39 @@ The Local mode home store for Quarterdeck. It serves the same Captain API as the
 - Fleet state comes only from `fleets/*/projection/fleet-1.json` under the sfleet home. The sfleet database is never opened, and no route takes a file path.
 - A `projection` folder that is a link is not followed. A link, a FIFO or a folder in place of `fleet-1.json`, `hold-tokens.json` or a proof file is refused without waiting on it.
 - The hold token is read from `projection/hold-tokens.json` only to send it to the fleet socket. It is never stored, logged or returned. If that file is there but cannot be read safely, a one-way answer gets 503 `unavailable` and nothing is sent or stored.
+- A seat acts on the seat socket only with its own token. See "The seat socket" below.
+- Chat text, a seat card's body and the note on a card answer are refused with 400 `bad_request` when they hold a NUL character or half of a surrogate pair.
+- A `clientId` names one message. Sent again with the same text, quote, attachments, answers and forward origin it gets the stored message back. Sent again with any of them changed it gets 409 `key_conflict` and nothing is stored. This holds for `send`, `forward` and a seat's `reply`.
+- A seat's reply may answer only Captain messages of its own thread. A reply that names anything else in `answers` gets `bad_request` and nothing is stored.
+- `waiterDown` is shown on a ledger and on its commander's chat row only while that fleet is `running` and its projection says the commander's waiter is down. A fleet that is `down`, `paused`, `moved` or `restarting`, in its grace time or after it, shows none.
 
-Local mode trusts every process of your own user. It prevents mistakes and web attacks. It does not isolate a hostile program that already runs as you.
+Local mode trusts every process of your own user. It prevents mistakes and web attacks. The seat token keeps one seat from acting as another; it does not isolate a hostile program that already runs as you, which can read the token file and `qd.db`.
+
+## The seat socket
+
+One request per connection: one JSON object on one line, at most 1 MiB, then for `media` the file bytes. The answer is one JSON line, `{"ok": true, ...}` or `{"ok": false, "error": "<word>"}`. A peer of another user gets no answer.
+
+| `op` | Request keys beside `seat_id` and `token` | Answer |
+|---|---|---|
+| `register` | `name`, `kind` (`plain` or `commander`), `cli_kind`, `push_tier` (`A`, `B`, `C`), `fleet_ledger_id` (or none) | `seat_id`, `protocol`, and `token` the first time only |
+| `inbox` | none | `messages`: the unread Captain messages, oldest first |
+| `receipt` | a `chat-receipt/1` receipt | `msg_id`, `state` |
+| `reply` | a `chat-reply/1` reply, with `quote` and `attachments` if any | `id`, `fresh` |
+| `card` | `card_id`, `title`, `body`, `options`, `sent_at_unix` | `card_id` |
+| `media` | `name`, `size`, then `size` bytes | `sha256`, `mime`, `size` |
+
+A request with no `op` is routed by its `kind`, so a stored receipt or reply can be sent as it is.
+
+The first `register` for a seat makes its token, 64 hexadecimal characters, and answers it once. Only the token's SHA-256 is kept, in `qd.db`, so the token survives a restart and cannot be read back. Whoever registers the seat writes the token to a private file (mode 0600) and names that file in `QD_BOT_TOKEN_FILE` for `qd`. Every later request for the seat, a second `register` included, must carry it as `token`. A seat that was in `qd.db` before tokens existed has none until it registers once.
+
+Refusals are checked in this order, and a refused request changes nothing:
+
+1. `bad_request`: the line is not one JSON object.
+2. `unknown_op`: the `op` is not one of the six.
+3. `bad_request`: `seat_id` is not a seat name.
+4. `unknown_seat`: the seat is not registered (never for `register`).
+5. `forbidden`: `token` is missing, is not text, or is not the seat's token. For `register` this applies once the seat has a token; a first `register` that loses a race to another one also gets it.
+6. The request's own checks: `bad_request`, `not_addressed` (a receipt for a message that is not a Captain message to this seat), `quote`, `attachment`, `key_conflict`, and for `media` `too_large`, `short_body` and `picture_refused`.
 
 ## Modules
 

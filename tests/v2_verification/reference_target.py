@@ -1107,7 +1107,7 @@ class ReferenceTarget:
         answers = self._auto_answers(seat) if named is None else id_list(op, "answers")
         targets = [self._find(seat, msg_id) for msg_id in answers]
         if any(target is None or target.sender != vc.CAPTAIN for target in targets):
-            raise RefusalError(400, "unknown_answer")
+            raise RefusalError(400, "bad_request")
         if any((seat.realm, sha) not in self._grants for sha in shas):
             raise RefusalError(422, "attachment")
         quote = self._quote(seat, op, exact=False)
@@ -1193,7 +1193,7 @@ class ReferenceTarget:
         if seat.holder is None:
             raise RefusalError(409, "not_armed")
         fresh = self._unoffered(seat)
-        urgent = sum(1 for flag in seat.notices.values() if flag)
+        urgent = len(fresh) + sum(1 for flag in seat.notices.values() if flag)
         line = f"qd: {len(fresh) + len(seat.notices)} new ({urgent} urgent)"
         return Reply(200, "wake", {"line": line})
 

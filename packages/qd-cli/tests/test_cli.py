@@ -134,9 +134,11 @@ class SeatCommandsTest(CliCase):
         self.ok("seat", "init")
         made = self.ok("seat", "grace", "--seconds", "45")
         self.assertEqual(made["gen"], 1)
-        self.assertEqual(self.status()["waiter"], "restarting")
+        graced = self.status()
+        self.assertEqual((graced["waiter"], graced["recovery"]), ("restarting", None))
         self.assertEqual(self.ok("seat", "grace", "--clear"), {"gen": 1, "grace": None})
-        self.assertEqual(self.status()["waiter"], "down")
+        down = self.status()
+        self.assertEqual((down["waiter"], down["recovery"]), ("down", "qd seat arm --seat bot-a"))
 
     def test_contracts_verify(self) -> None:
         clean = self.qd("contracts", "verify")

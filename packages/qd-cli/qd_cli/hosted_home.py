@@ -467,4 +467,7 @@ def rich_home_from(env: Mapping[str, str], seat: SeatDir) -> RichHome | None:
         captain = required(env, CAPTAIN_ENV, JMAP_URL_ENV)
         return HostedHome(BotRoutes(url, token), JmapMail(session, key, captain, RefusedCopies(seat.unsent)))
     sock = env.get(HOME_SOCK_ENV, "")
-    return SeatSocketHome(pathlib.Path(sock), seat.seat_id) if sock else None
+    if not sock:
+        return None
+    token = read_secret(pathlib.Path(required(env, TOKEN_FILE_ENV, HOME_SOCK_ENV)))
+    return SeatSocketHome(pathlib.Path(sock), seat.seat_id, token)

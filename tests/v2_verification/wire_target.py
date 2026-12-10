@@ -271,6 +271,7 @@ class WireTarget:
             self._control = HttpControl(self._transport, config.control_token, owned)
         self._csrf: dict[str, list[str]] = {}
         self._blobs: dict[str, tuple[str, int]] = {}
+        self._realms: dict[str, str] = {}
         self._lock = threading.Lock()
         shown = config.credentials.get(vc.CAPTAIN, {})
         cookie = shown.get("browser_cookie") or shown.get("cookie", "")
@@ -303,15 +304,21 @@ class WireTarget:
         with self._lock:
             self._csrf.clear()
             self._blobs.clear()
+            self._realms.clear()
         if self._browser is not None:
             self._browser.close()
 
     def apply(self, op: Op) -> Reply:
+        reply = self._answer(op)
+        self._learn(op, reply)
+        return reply
+
+    def _answer(self, op: Op) -> Reply:
         kind = op.get("op")
         if not isinstance(kind, str) or kind not in self._known:
             return Reply(400, "unknown_op")
         if kind in self._browser_ops and self._browser is not None:
-            return self._browser.request(op)
+            return self._browser.request({**self._stored_in(op.get("sha256")), **op})
         answered = None if self._control is None else self._control.apply(op)
         if answered is not None:
             return answered
@@ -323,6 +330,33 @@ class WireTarget:
         if kind in self._cli_ops:
             return self._cli(op)
         return unsupported(f"{kind} has no HTTP route and no control plane answered it")
+
+    def _learn(self, op: Op, reply: Reply) -> None:
+        if not reply.accepted:
+            return
+        kind, actor = op.get("op"), vc.actor_of(op)
+        sha: JSON = None
+        realm = ""
+        if kind == "media_put" and actor != vc.CAPTAIN:
+            sha, ledger = reply.body.get("sha256"), op.get("ledger")
+            stated = reply.body.get("realm")
+            if isinstance(stated, str):
+                realm = stated
+            elif vc.machine_of(actor) is None:
+                realm = vc.realm_of(actor)
+            elif isinstance(ledger, str):
+                realm = vc.fleet_realm(ledger)
+        elif kind == "web_fetch_proof" and reply.code == "applied":
+            sha = op.get("proof_sha256")
+            realm = vc.fleet_realm(vc.as_str(op.get("ask_key")).split(":", 1)[0])
+        if isinstance(sha, str) and realm:
+            with self._lock:
+                self._realms.setdefault(sha, realm)
+
+    def _stored_in(self, sha: JSON) -> dict[str, str]:
+        with self._lock:
+            realm = self._realms.get(sha) if isinstance(sha, str) else None
+        return {} if realm is None else {"realm": realm}
 
     def observe(self) -> dict[str, JSON]:
         if self._config.settle_seconds > 0:
@@ -396,6 +430,9 @@ class WireTarget:
             known = self._blobs.get(item)
         if known is None:
             path = "/captain/media/" + urllib.parse.quote(item, safe="", errors="surrogatepass")
+            named = self._stored_in(item)
+            if named:
+                path += "?" + urllib.parse.urlencode(named)
             status, headers, _ = self._transport.exchange("HEAD", path, self._auth(actor), None)
             length = headers.get("content-length", "")
             known = (headers.get("content-type", vc.OCTETS), int(length) if length.isdigit() else 0)
@@ -434,6 +471,9 @@ class WireTarget:
 
         path = PLACEHOLDER.sub(fill, vc.as_str(route.get("path")))
         query = {wire: as_text(op[name]) for wire, name in text_map(route.get("query")).items() if name in op}
+        held = route.get("stored_realm")
+        if isinstance(held, str):
+            query.update(self._stored_in(op.get(held)))
         if query:
             path += "?" + urllib.parse.urlencode(query, errors="surrogatepass")
         headers = self._auth(actor)

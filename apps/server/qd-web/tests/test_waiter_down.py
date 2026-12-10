@@ -71,22 +71,35 @@ class StoreWaiterTests(unittest.TestCase):
         self.assertNotIn("waiterDown", self.ledgers()[LEDGER])
         self.assertEqual(self.store.waiters_down(), {})
 
-    def test_a_restart_inside_its_grace_shows_nothing_and_after_it_shows(self) -> None:
+    def test_a_restart_shows_nothing_inside_its_grace_or_after_it(self) -> None:
         until = hosted_case.zulu(self.clock.now + 60)
         self.take(5, lifecycle="restarting", grace_until=until, health=health())
-        self.clock.now += 59
-        ledger = self.ledgers()[LEDGER]
-        self.assertEqual(ledger["ledgerState"], "restarting")
-        self.assertNotIn("waiter", json.dumps(self.store.fleets()))
-        self.assertEqual(self.store.waiters_down(), {})
-        self.clock.now += 1
-        ledger = self.ledgers()[LEDGER]
-        self.assertEqual((ledger["ledgerState"], ledger["waiterDown"]), ("down", {"since": SINCE}))
+        for seconds, state in ((59, "restarting"), (1, "down")):
+            self.clock.now += seconds
+            with self.subTest(state):
+                self.assertEqual(self.ledgers()[LEDGER]["ledgerState"], state)
+                self.assertNotIn("waiter", json.dumps(self.store.fleets()))
+                self.assertEqual(self.store.waiters_down(), {})
+
+    def test_a_fleet_that_is_down_or_paused_shows_nothing_and_a_running_one_shows(self) -> None:
+        for seq, lifecycle in enumerate(("down", "paused", "moved", "restarting"), start=5):
+            with self.subTest(lifecycle):
+                self.assertEqual(self.take(seq, lifecycle=lifecycle, health=health()).ledger_state, "down")
+                self.assertNotIn("waiter", json.dumps(self.store.fleets()))
+                self.assertEqual(self.store.waiters_down(), {})
+        self.assertEqual(self.take(9, health=health()).ledger_state, "current")
+        self.assertEqual(self.ledgers()[LEDGER]["waiterDown"], {"since": SINCE})
         self.assertEqual(self.store.waiters_down(), {"bot-b": SINCE})
 
-    def test_a_restart_with_no_grace_shows_at_once(self) -> None:
-        self.take(5, lifecycle="restarting", health=health())
-        self.assertEqual(self.ledgers()[LEDGER]["waiterDown"], {"since": SINCE})
+    def test_the_rule_names_a_dead_waiter_only_for_a_running_fleet(self) -> None:
+        rule = support.v2_store.waiter_down_since
+        self.assertEqual(rule("running", health()), SINCE)
+        for lifecycle in (*sorted(support.v2_store.LIFECYCLES - {"running"}), None):
+            with self.subTest(lifecycle):
+                self.assertIsNone(rule(lifecycle, health()))
+        for stated in NOT_DOWN:
+            with self.subTest(health=stated):
+                self.assertIsNone(rule("running", stated))
 
     def test_each_ledger_answers_for_its_own_waiter(self) -> None:
         self.take(5, health=health())
@@ -167,13 +180,24 @@ class RouteWaiterTests(WaiterCase):
         self.sync(health=health("up"))
         self.assertEqual(self.row("bot-b"), calm)
 
-    def test_a_restart_grace_holds_the_alert_back_until_it_ends(self) -> None:
+    def test_a_restart_shows_no_alert_inside_its_grace_or_after_it(self) -> None:
         until = hosted_case.zulu(self.clock.now + 60)
         self.sync(lifecycle="restarting", grace_until=until, health=health())
-        self.clock.now += 59
-        for path in (CHATS_PATH, FLEETS_PATH):
-            self.assertNotIn(b"waiter", self.served(path))
-        self.clock.now += 1
+        for seconds, state in ((59, "restarting"), (1, "down")):
+            self.clock.now += seconds
+            with self.subTest(state):
+                self.assertEqual(self.ledger()["ledgerState"], state)
+                for path in (CHATS_PATH, FLEETS_PATH):
+                    self.assertNotIn(b"waiter", self.served(path))
+
+    def test_a_fleet_that_is_down_or_paused_shows_no_alert_until_it_runs_again(self) -> None:
+        for lifecycle in ("down", "paused"):
+            with self.subTest(lifecycle):
+                self.sync(lifecycle=lifecycle, health=health())
+                self.assertEqual(self.ledger()["ledgerState"], "down")
+                for path in (CHATS_PATH, FLEETS_PATH):
+                    self.assertNotIn(b"waiter", self.served(path))
+        self.sync(health=health())
         self.assertEqual(self.ledger()["waiterDown"], {"since": SINCE})
         self.assertEqual(self.row("bot-b")["waiterDown"], {"since": SINCE})
 

@@ -1,5 +1,4 @@
 import argparse
-import contextlib
 import hashlib
 import http.client
 import json
@@ -13,24 +12,25 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+import urllib.parse
 import zlib
 from collections.abc import Callable, Mapping
 
 import verification_contract as vc
 from real_fleet import FLEETS, SfleetHome, SfleetRefusedError
+from real_seat import SeatRuntime
 from verification_contract import JSON, Op, Reply
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 QD_LOCAL = REPO / "apps" / "server" / "qd-local" / "qd-local"
-QD = REPO / "packages" / "qd-cli" / "bin" / "qd"
 BUNDLE = REPO / "apps" / "quarterdeck" / "dist"
 SESSION_COOKIE = "qd-local-session"
 START_SECONDS = 20.0
 HTTP_SECONDS = 15.0
 SEAT_SECONDS = 15.0
 SEND_BYTES = 262144
+PATIENT_SECONDS = 120
 MACHINE_FLEETS = {vc.MACHINE_DEVBOX: "main", vc.MACHINE_LAPTOP: "side"}
 SEAT_FLEETS: dict[str, str | None] = {vc.SEAT_A: "main", vc.SEAT_B: "side", vc.SEAT_C: None}
 PLAYED_ACTORS = ("web", "commander", "worker", "uplink", "human_tty")
@@ -38,30 +38,32 @@ PLAIN_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
 WORD = re.compile(r"[a-z_]{1,60}")
 SETTLED_WORDS = {"hold_superseded": 409, "already_resolved": 409, "key_conflict": 409, "expired": 410, "voided": 410}
 BAD_WORDS = ("unknown_op", "command_mismatch", "command_kind_mismatch", "note_hash_mismatch")
-SEAT_STATUS = {"attachment": 422, "quote": 422, "unknown_seat": 404, "not_addressed": 404, "too_large": 413}
+SEAT_STATUS = {
+    "attachment": 422,
+    "quote": 422,
+    "unknown_seat": 404,
+    "not_addressed": 404,
+    "too_large": 413,
+    "forbidden": 403,
+    "key_conflict": 409,
+}
 SPOOL_WORDS = {"not an owned spool file": "rejected_symlink", "not a spoolable command": "rejected_not_spoolable"}
-NO_BRIDGE = (
-    "Stage 4A has no bridge between the qd-local seat.sock and a qd seat folder: qd speaks only the QD_HOME_DIR "
-    "directory store (packages/qd-cli/qd_cli/home.py:119) and nothing moves the seat.sock inbox, receipts and "
-    "replies to its to-seat/ and from-seat/ folders (qd uplink, Component 2, Stage 4B)"
+NO_CLOCK = (
+    "qd-local and sfleet read the host clock (time.time) and neither has a clock hook: only a story run waits "
+    f"the seconds out, never more than {PATIENT_SECONDS}, and not once a step of the story was unsupported"
+)
+NO_SEAT_IDENTITY = (
+    "Local mode gives only a seat a realm of its own (seat:<id>): qd-local has no /bot/media route and no machine "
+    "or Captain bearer to probe with"
 )
 UNSUPPORTED = {
-    "waiter_arm": "a waiter armed on a seat folder gets no Captain chat from this home: " + NO_BRIDGE,
-    "waiter_kill": "no waiter of this home can be armed: " + NO_BRIDGE,
-    "waiter_wake": "no waiter of this home can be armed: " + NO_BRIDGE,
-    "runtime_turn": (
-        "a turn needs an agent runtime (agy or stronk-omp in a Herdr pane) to run the qd seat hooks and write the "
-        "transcript, and " + NO_BRIDGE
-    ),
-    "clock_advance": "qd-local and sfleet read the host clock (time.time); neither has a clock hook",
-    "media_probe": "qd-local has no /bot/media route and seat-sock/1 has no probe op",
     "snapshot_push": (
         "qd-local reads the sfleet home on the same machine (apps/server/qd-local/fleetdesk.py:252); it has no "
-        "POST /machine/snapshot and no second machine (hosted uplink, Component 2, Stage 4B)"
+        "POST /machine/snapshot and no second machine"
     ),
     "uplink_capture": (
         "Local mode sends card_resolve straight to the fleet socket (apps/server/qd-local/fleetdesk.py:474); there "
-        "is no signed command to capture (qd uplink, Component 2, Stage 4B)"
+        "is no signed command to capture"
     ),
 }
 
@@ -140,7 +142,9 @@ def _sock_reply(reply: dict[str, JSON]) -> Reply:
 
 
 class LocalStack:
-    def __init__(self, bundle: pathlib.Path = BUNDLE) -> None:
+    def __init__(self, bundle: pathlib.Path = BUNDLE, patient: bool = False) -> None:
+        self._patient = patient
+        self._lost = False
         self._bundle = bundle
         self._base: pathlib.Path | None = None
         self._fleet: SfleetHome | None = None
@@ -153,9 +157,8 @@ class LocalStack:
         self._last: dict[str, dict[str, JSON]] = {}
         self._secrets: set[str] = set()
         self._names: dict[str, str] = {}
-        self._seat_dirs: dict[str, pathlib.Path] = {}
-        self._spools: dict[str, list[str]] = {}
-        self._spool_gate = threading.Lock()
+        self._tokens: dict[str, str] = {}
+        self._runtime: SeatRuntime | None = None
         self._handlers: dict[str, Callable[[Op], Reply]] = {
             "sock_call": self._sock_call,
             "spool_drop": self._spool_drop,
@@ -163,19 +166,21 @@ class LocalStack:
             "machine_link": self._machine_link,
             "seat_reply": self._seat_reply,
             "media_put": self._media_put,
-            "seat_spool_drop": self._seat_spool_drop,
-            "fs_symlink": self._fs_symlink,
+            "media_probe": self._media_probe,
+            "clock_advance": self._clock_advance,
         }
 
     def reset(self, seed: int) -> None:
         del seed
+        self._lost = False
         self._halt()
         if self._base is None:
             self._base = pathlib.Path(tempfile.mkdtemp(prefix="v3-", dir="/tmp"))
             self._fleet = SfleetHome(self._base / "sfleet")
         base, fleet = self._base, self._home()
-        for name in ("home", "seats", "outside"):
+        for name in ("home", "seats", "outside", "tokens"):
             shutil.rmtree(base / name, ignore_errors=True)
+        (base / "tokens").mkdir(mode=0o700)
         (base / "home").mkdir(mode=0o700)
         os.chmod(base / "home", 0o700)
         self._server = subprocess.Popen(
@@ -216,17 +221,33 @@ class LocalStack:
                         "fleet_ledger_id": None if held is None else fleet.ledger_id(held),
                     }
                 )
-                if made is None or made.get("ok") is not True:
-                    raise RuntimeError(f"seat.sock refused to register {seat}: {made}")
+                token = None if made is None else made.get("token")
+                if made is None or made.get("ok") is not True or not isinstance(token, str):
+                    raise RuntimeError(f"seat.sock refused to register {seat}")
+                self._tokens[seat] = token
+                descriptor = os.open(base / "tokens" / seat, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w", encoding="ascii") as out:
+                    out.write(token + "\n")
+            self._runtime = SeatRuntime(base / "seats", base / "outside", self._environment(), self._seat_env)
             self._settle()
         except BaseException:
             self._halt()
             raise
 
     def apply(self, op: Op) -> Reply | None:
+        reply = self._applied(op)
+        if reply is not None and reply.code == "unsupported":
+            self._lost = True
+        return reply
+
+    def _applied(self, op: Op) -> Reply | None:
         kind = vc.as_str(op.get("op"))
         if kind in UNSUPPORTED:
             return unsupported(UNSUPPORTED[kind])
+        runtime = self._seats()
+        runtime.note(op)
+        if runtime.owns(op):
+            return runtime.apply(op)
         handler = self._handlers.get(kind)
         return None if handler is None else handler(op)
 
@@ -248,10 +269,7 @@ class LocalStack:
             key, state = answer.get("requestKey"), answer.get("answerState")
             if isinstance(key, str):
                 pending[key] = None if state == "unknown" else state
-        seats: dict[str, JSON] = {
-            seat: {"holders": [], "spool": list(self._spools.get(seat, [])), "pty_writes": 0, "health": []}
-            for seat in vc.SEATS
-        }
+        seats = self._seats().observe()
         return {
             "clock": int(time.time()),
             "snapshots": {fleet.ledger_id(name): self._last[name] for name in FLEETS if name in self._last},
@@ -287,6 +305,15 @@ class LocalStack:
             raise RuntimeError("the local stack is not started")
         return self._fleet
 
+    def _seats(self) -> SeatRuntime:
+        if self._runtime is None:
+            raise RuntimeError("the local stack is not started")
+        return self._runtime
+
+    def _seat_env(self, seat: str) -> dict[str, str]:
+        folder = self._folder()
+        return {"QD_HOME_SOCK": str(folder / "home" / "seat.sock"), "QD_BOT_TOKEN_FILE": str(folder / "tokens" / seat)}
+
     def _folder(self) -> pathlib.Path:
         if self._base is None:
             raise RuntimeError("the local stack is not started")
@@ -303,6 +330,9 @@ class LocalStack:
         }
 
     def _halt(self) -> None:
+        runtime, self._runtime = self._runtime, None
+        if runtime is not None:
+            runtime.close()
         server, self._server = self._server, None
         if server is not None:
             if server.poll() is None:
@@ -316,8 +346,7 @@ class LocalStack:
         self._last.clear()
         self._secrets.clear()
         self._names.clear()
-        self._seat_dirs.clear()
-        self._spools.clear()
+        self._tokens.clear()
 
     def _announced(self) -> int:
         server = self._server
@@ -382,8 +411,9 @@ class LocalStack:
         finally:
             link.close()
 
-    def _seat_call(self, request: Mapping[str, JSON], payload: bytes = b"") -> dict[str, JSON] | None:
-        return _seat_exchange(self._folder() / "home" / "seat.sock", request, payload)
+    def _seat_call(self, request: Mapping[str, JSON], actor: str = "", payload: bytes = b"") -> dict[str, JSON] | None:
+        signed = {**request, "token": self._tokens[actor]} if actor in self._tokens else request
+        return _seat_exchange(self._folder() / "home" / "seat.sock", signed, payload)
 
     def _settle(self) -> None:
         fleet = self._home()
@@ -509,7 +539,7 @@ class LocalStack:
         return {"id": msg_id, "text": held}
 
     def _seat_reply(self, op: Op) -> Reply:
-        seat, client_id = op.get("seat"), op.get("client_id")
+        seat, client_id, actor = op.get("seat"), op.get("client_id"), vc.actor_of(op)
         if not isinstance(seat, str) or PLAIN_NAME.fullmatch(seat) is None:
             return refused(404, "not_found", "no such seat")
         named = op.get("answers")
@@ -537,7 +567,7 @@ class LocalStack:
             )
         if isinstance(op.get("headers"), dict):
             request["headers"] = op.get("headers")
-        reply = self._seat_call(request)
+        reply = self._seat_call(request, actor)
         if reply is None:
             return refused(502, "no_answer", "seat.sock closed the connection without an answer")
         if reply.get("ok") is not True:
@@ -555,7 +585,8 @@ class LocalStack:
                         "state": state,
                         "gen": 1,
                         "at_unix": now,
-                    }
+                    },
+                    actor,
                 )
         stored = self._message(seat, reply.get("id")).get("answers")
         return Reply(
@@ -582,7 +613,7 @@ class LocalStack:
         request: dict[str, JSON] = {"op": "media", "seat_id": actor, "size": len(data), "name": label}
         if "ledger" in op:
             request["fleet_ledger_id"] = op.get("ledger")
-        reply = self._seat_call(request, data)
+        reply = self._seat_call(request, actor, data)
         if reply is None:
             return refused(502, "no_answer", "seat.sock closed the connection without an answer")
         sha = reply.get("sha256")
@@ -593,74 +624,27 @@ class LocalStack:
         body: dict[str, JSON] = {"sha256": sha, "mime": reply.get("mime"), "bytes": reply.get("size")}
         return Reply(200, "stored", {**body, "realm": vc.realm_of(actor)})
 
-    def _qd(self, *arguments: str) -> tuple[int, dict[str, JSON]]:
-        done = subprocess.run(
-            [sys.executable, "-B", str(QD), *arguments],
-            env=self._environment(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=START_SECONDS,
-            check=False,
-        )
-        return done.returncode, _object(done.stdout)
+    def _media_probe(self, op: Op) -> Reply:
+        actor, sha = vc.actor_of(op), op.get("sha256")
+        if actor not in vc.SEATS:
+            return unsupported(NO_SEAT_IDENTITY)
+        named = urllib.parse.quote(sha if isinstance(sha, str) else json.dumps(sha), safe="", errors="surrogatepass")
+        realm = urllib.parse.quote(vc.realm_of(actor), safe="")
+        try:
+            status, headers, _raw = self._http("HEAD", f"/captain/media/{named}?realm={realm}")
+        except (ValueError, UnicodeError) as error:
+            return refused(400, "bad_request", type(error).__name__)
+        return Reply(200, "held", {}, headers) if status == 200 else Reply(status, f"http_{status}", {}, headers)
 
-    def _seat_dir(self, seat: JSON) -> pathlib.Path | None:
-        if not isinstance(seat, str) or seat not in vc.SEATS:
-            return None
-        if seat not in self._seat_dirs:
-            path = self._folder() / "seats" / seat
-            path.parent.mkdir(mode=0o700, exist_ok=True)
-            code, _made = self._qd("seat", "init", "--seat", seat, "--seat-dir", str(path))
-            if code != 0:
-                raise RuntimeError(f"qd seat init failed for {seat}")
-            self._seat_dirs[seat] = path
-        return self._seat_dirs[seat]
-
-    def _spool_counts(self, seat: str, path: pathlib.Path) -> dict[str, JSON]:
-        _code, status = self._qd("seat", "status", "--seat", seat, "--seat-dir", str(path))
-        return vc.as_dict(status.get("spool"))
-
-    def _fs_symlink(self, op: Op) -> Reply:
-        path, target = self._seat_dir(op.get("seat")), op.get("target")
-        if path is None:
-            return refused(404, "not_found", "no such seat")
-        if not isinstance(target, str) or PLAIN_NAME.fullmatch(target) is None:
-            return refused(400, "bad_request", "the target is not one plain file name")
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path / target)
-        os.symlink(str(self._folder() / "outside" / target), path / target)
-        return Reply(200, "planted")
-
-    def _seat_spool_drop(self, op: Op) -> Reply:
-        seat, name, target = vc.as_str(op.get("seat")), op.get("name"), op.get("symlink_to")
-        path = self._seat_dir(seat)
-        if path is None:
-            return refused(404, "not_found", "no such seat")
-        content = op.get("content")
-        data = json.dumps(content).encode("utf-8") if isinstance(content, dict) else vc.content_bytes(op)
-        planted = "symlink_to" in op
-        if not isinstance(name, str) or PLAIN_NAME.fullmatch(name) is None or (planted and not isinstance(target, str)):
-            return refused(400, "bad_request", "the name is not one plain file name inside the spool folder")
-        if not planted and data is None:
-            return refused(400, "bad_request", "the drop has no content")
-        with self._spool_gate:
-            before = self._spool_counts(seat, path)
-            entry = path / "spool" / name
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(entry)
-            if planted:
-                os.symlink(vc.as_str(target), entry)
-            else:
-                entry.write_bytes(data or b"")
-                os.chmod(entry, 0o600)
-            after = self._spool_counts(seat, path)
-            if vc.as_int(after.get("total")) > vc.as_int(before.get("total")):
-                message_id = vc.as_str(_object(data or b"").get("id"))
-                self._spools.setdefault(seat, []).append(message_id)
-                return Reply(200, "published", {"id": message_id, "spool": after})
-            if vc.as_int(after.get("invalid")) > vc.as_int(before.get("invalid")):
-                return Reply(422, "rejected_symlink" if planted else "rejected_malformed", {"spool": after})
-            return Reply(422, "rejected_ignored", {"spool": after})
+    def _clock_advance(self, op: Op) -> Reply:
+        seconds = op.get("seconds")
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 0:
+            return refused(400, "bad_request", "the seconds are not a whole number")
+        if not self._patient or self._lost or seconds > PATIENT_SECONDS:
+            return unsupported(NO_CLOCK)
+        time.sleep(seconds)
+        self._settle()
+        return Reply(200, "clock", {"now": int(time.time())})
 
 
 class SelfCheck:
@@ -776,19 +760,33 @@ class SelfCheck:
     def proof(self) -> None:
         card = self.card("a42")
         sha = vc.as_str(vc.as_dict(next(iter(vc.as_list(card.get("proof"))), None)).get("sha256"))
-        ask = f"{vc.dig(card, 'origin', 'ledgerId')}:{card.get('epoch')}:a42"
+        ledger = vc.as_str(vc.dig(card, "origin", "ledgerId"))
+        ask = f"{ledger}:{card.get('epoch')}:a42"
         body: dict[str, JSON] = {"proofSha256": sha, "requestKey": "self-check-proof"}
         status, fetched = self.call("POST", f"/captain/asks/{ask}/fetch-proof", body)
-        code, headers, raw = self.stack._http("GET", f"/captain/media/{sha}")
+        held = f"/captain/media/{sha}?realm={urllib.parse.quote(f'fleet:{ledger}', safe='')}"
+        code, headers, shown = self.stack._http("GET", held)
         problems = vc.inert_html_problems(headers)
+        kept, _headers, raw = self.stack._http("GET", held + "&download=1")
         source = self.stack._home().proof_path("main", "a42", sha)
         self.note(
             "proof",
-            (status, fetched.get("answerState"), code, hashlib.sha256(raw).hexdigest(), problems)
-            == (200, "applied", 200, sha, [])
+            (status, fetched.get("answerState"), code, problems) == (200, "applied", 200, [])
+            and (kept, hashlib.sha256(raw).hexdigest()) == (200, sha)
             and source is not None
-            and source.read_bytes() == raw,
-            [status, fetched, code, headers.get("content-security-policy"), vc.jlist(problems), str(source)],
+            and source.read_bytes() == raw
+            and len(shown) == len(raw),
+            [
+                status,
+                fetched,
+                code,
+                headers.get("content-security-policy"),
+                vc.jlist(problems),
+                kept,
+                hashlib.sha256(raw).hexdigest(),
+                [len(shown), len(raw)],
+                str(source),
+            ],
         )
 
     def browser(self) -> None:

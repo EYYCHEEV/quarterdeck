@@ -29,6 +29,13 @@ def no_body(_count: int) -> bytes:
     return b""
 
 
+def private(path: pathlib.Path, secret: str) -> str:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+        stream.write(secret + "\n")
+    return str(path)
+
+
 class LocalHome:
     def __init__(self, root: pathlib.Path) -> None:
         sys.path.insert(0, str(SERVER / "qd-local"))
@@ -47,10 +54,14 @@ class LocalHome:
             "push_tier": "A",
             "seat_id": SEAT,
         }
-        if self.desk.handle(json.dumps(enrolment).encode("utf-8"), no_body).get("ok") is not True:
+        enrolled = self.desk.handle(json.dumps(enrolment).encode("utf-8"), no_body)
+        if enrolled.get("ok") is not True:
             raise RuntimeError("the local home store did not register the seat")
         self.socket = self.listen()
-        self.environment = {"QD_HOME_SOCK": str(self.socket.path)}
+        self.environment = {
+            "QD_BOT_TOKEN_FILE": private(root / "seat-token", enrolled["token"]),
+            "QD_HOME_SOCK": str(self.socket.path),
+        }
 
     def listen(self) -> Any:
         listener = self.seatsock.SeatSocket(self.home, self.desk)
@@ -123,19 +134,12 @@ class HostedHome:
         self.served.start()
         origin = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.environment = {
-            "QD_BOT_TOKEN_FILE": self.private(root / "seat-token", token),
+            "QD_BOT_TOKEN_FILE": private(root / "seat-token", token),
             "QD_CAPTAIN": CAPTAIN,
             "QD_HOME_URL": origin,
-            "QD_JMAP_KEY_FILE": self.private(root / "mail-key", self.mail.key_of(SEAT)),
+            "QD_JMAP_KEY_FILE": private(root / "mail-key", self.mail.key_of(SEAT)),
             "QD_JMAP_SESSION_URL": f"{origin}/jmap/session",
         }
-
-    @staticmethod
-    def private(path: pathlib.Path, secret: str) -> str:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
-            stream.write(secret + "\n")
-        return str(path)
 
     def addressed(self, seat_id: str, msg_id: str) -> bool:
         with self.guard:

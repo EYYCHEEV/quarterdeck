@@ -258,6 +258,7 @@ class Home:
         self._bundle = bundle
         self.cookie = ""
         self.csrf = ""
+        self.tokens: dict[str, str] = {}
         self._build()
 
     def _build(self) -> None:
@@ -344,9 +345,17 @@ class Home:
         self.csrf = reply.json["csrf"]
         return reply
 
-    def seat(self, request: Json, payload: bytes = b"") -> Json:
+    def bare(self, request: Json, payload: bytes = b"") -> Json:
         line = json.dumps(request).encode("utf-8") + b"\n"
         return self.seats.handle(line, io.BytesIO(payload).read)
+
+    def seat(self, request: Json, payload: bytes = b"") -> Json:
+        seat_id = request.get("seat_id")
+        held = self.tokens.get(seat_id) if isinstance(seat_id, str) else None
+        reply = self.bare(request if held is None or "token" in request else {**request, "token": held}, payload)
+        if isinstance(seat_id, str) and isinstance(reply.get("token"), str):
+            self.tokens[seat_id] = reply["token"]
+        return reply
 
     def register(self, seat_id: str = "bot-a", tier: str = "A") -> None:
         reply = self.seat(

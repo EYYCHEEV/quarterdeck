@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Mapping
 
 import media_rules
-from localstore import Draft, LocalStore, Message, Seat, ThreadFacts
+from localstore import Draft, KeyConflictError, LocalStore, Message, Seat, ThreadFacts, UnknownAnswerError
 from localwire import (
     CARD_REF,
     CLIENT_ID,
@@ -15,6 +15,7 @@ from localwire import (
     RefusedError,
     iso,
     label,
+    prose,
     whole,
 )
 
@@ -128,6 +129,15 @@ def checked_attachments(store: LocalStore, raw: object, realm: str | None) -> li
             raise RefusedError(422, "attachment")
         kept.append({"sha256": sha256, "mime": blob.mime, "size": blob.size_bytes, "name": name})
     return kept
+
+
+def stored(store: LocalStore, draft: Draft) -> tuple[Message, bool]:
+    try:
+        return store.add_message(draft)
+    except KeyConflictError:
+        raise RefusedError(409, "key_conflict") from None
+    except UnknownAnswerError:
+        raise RefusedError(400, "bad_request") from None
 
 
 def _alerts(seat: Seat, facts: ThreadFacts, now: float, waiter_down: str | None) -> Json:
@@ -251,11 +261,8 @@ class ChatDesk:
 
     def send(self, seat_id: str, body: Json) -> Json:
         self._seat(seat_id)
-        client_id, text = self._client_id(body), body["text"]
-        held = self._store.find_message(seat_id, "captain", client_id)
-        if held is not None:
-            return message_view(held)
-        if not isinstance(text, str) or len(text) > TEXT_CHARS:
+        client_id, text = self._client_id(body), prose(body["text"], TEXT_CHARS)
+        if text is None:
             raise RefusedError(400, "bad_request")
         source = self._source(body["forwardedFrom"], text) if "forwardedFrom" in body else None
         attachments = checked_attachments(self._store, body["attachments"], None) if "attachments" in body else []
@@ -274,14 +281,11 @@ class ChatDesk:
             attachments=attachments,
             forwarded_from=None if source is None else envelope_of(source),
         )
-        return message_view(self._store.add_message(draft)[0])
+        return message_view(stored(self._store, draft)[0])
 
     def forward(self, seat_id: str, body: Json) -> Json:
         self._seat(seat_id)
         client_id = self._client_id(body)
-        held = self._store.find_message(seat_id, "captain", client_id)
-        if held is not None:
-            return message_view(held)
         from_seat, message_id = body["fromSeatId"], body["messageId"]
         if not isinstance(from_seat, str) or SEAT_ID.fullmatch(from_seat) is None:
             raise RefusedError(400, "bad_request")
@@ -298,4 +302,4 @@ class ChatDesk:
             attachments=source.attachments,
             forwarded_from=envelope_of(source),
         )
-        return message_view(self._store.add_message(draft)[0])
+        return message_view(stored(self._store, draft)[0])

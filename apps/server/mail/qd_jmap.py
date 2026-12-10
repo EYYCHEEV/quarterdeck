@@ -31,6 +31,10 @@ class Refused(Exception):
     pass
 
 
+class KeyConflict(Refused):
+    pass
+
+
 class MailFailed(Exception):
     pass
 
@@ -240,8 +244,8 @@ class Mailbox:
         if kept:
             [got] = self.jmap.call(("Email/get", {"ids": kept[:1], "properties": [f"header:{WORDS_HEADER}:asText"]}))
             if [m.get(f"header:{WORDS_HEADER}:asText", "").strip() for m in got.get("list", [])] != [words]:
-                raise Refused(f"{self.bot} already sent message {mail_id} with key {key!r} and other words; "
-                              "that message is kept")
+                raise KeyConflict(f"{self.bot} already sent message {mail_id} with key {key!r} and other words; "
+                                  "that message is kept")
             return mail_id
         made, submitted = self.jmap.call(
             ("Email/set", {"create": {"m": {

@@ -994,10 +994,26 @@ class FileAndOriginSendTests(MailCase):
                 source = JmapServer()
                 box = adapter(source)
                 self.send(box, self.body("Hi", **before))
-                with self.assertRaises(qd_jmap.Refused):
+                with self.assertRaises(qd_jmap.KeyConflict):
                     self.send(box, self.body("Hi", **after))
                 self.assertEqual(self.sent_bodies(source), [self.body("Hi", **before)])
                 self.assertEqual(len(source.emails), 1)
+
+    def test_a_refusal_for_another_reason_is_not_a_key_conflict(self) -> None:
+        source = JmapServer()
+        box = adapter(source)
+        self.send(box, self.body("Hi"))
+        cases = (
+            ("a subject of two lines", "bot-b", "CHAT: bot-b\nmore", self.KEY),
+            ("a recipient that is no bot name", "Bot B", "CHAT: bot-b", self.KEY),
+            ("an empty key", "bot-b", "CHAT: bot-b", ""),
+        )
+        for label, recipient, subject, key in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(qd_jmap.Refused) as refused:
+                    box.mailbox.send(recipient, subject, self.body("Other words"), key)
+                self.assertNotIsInstance(refused.exception, qd_jmap.KeyConflict)
+        self.assertEqual(self.sent_bodies(source), [self.body("Hi")])
 
     def test_a_bad_file_a_bad_origin_a_stray_key_or_an_empty_message_is_refused_and_creates_no_mail(self) -> None:
         file, origin = self.FILE, self.ORIGIN

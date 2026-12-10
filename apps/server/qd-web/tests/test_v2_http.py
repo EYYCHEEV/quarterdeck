@@ -63,6 +63,19 @@ def local_home(**options: Any) -> Any:
         sys.path[:] = kept
 
 
+def local_upload(home: Any, data: bytes) -> Any:
+    local = sys.modules[type(home).__module__]
+    headers = {
+        "Host": local.HOST,
+        "Origin": local.ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+        "Cookie": f"{local.localguard.SESSION_COOKIE}={home.cookie}",
+        "Content-Length": str(len(data)),
+        "X-Csrf-Token": home.csrf,
+    }
+    return home.raw("POST", "/captain/media", list(headers.items()), data)
+
+
 class Gate:
     def __init__(self, clock: Any) -> None:
         self.clock = clock
@@ -641,19 +654,36 @@ class ReceiptTests(HostedCase):
         self.say("bot-b", "bot-b", "a plain reply", "b1@example.test")
         self.assertEqual(self.thread()["seenUpTo"], None)
         self.clock.now += 5
-        self.say(
-            "bot-b",
-            "bot-b",
-            "about one",
-            "b2@example.test",
-            answers=[one, "unknown@example.test"],
-        )
+        self.say("bot-b", "bot-b", "about one", "b2@example.test", answers=[one])
         body = self.thread()
         states = {message["id"]: message.get("receipt", {}).get("state") for message in body["messages"]}
         self.assertEqual((states[one], states[two]), ("read", "sent"))
         self.assertEqual(body["seenUpTo"], one)
-        self.assertEqual(body["messages"][-1]["answers"], [one, "unknown@example.test"])
+        self.assertEqual(body["messages"][-1]["answers"], [one])
         self.assertIsNotNone(self.store.chat_marks("bot-b")[one].answered_at)
+
+    def test_a_reply_that_answers_a_message_the_thread_does_not_hold_is_refused_whole(self) -> None:
+        one = self.say(chat.ACCOUNT, "bot-b", "one", "c1@example.test")
+        other = self.say(chat.ACCOUNT, "bot-c", "elsewhere", "c2@example.test")
+        heard = self.say("bot-b", "bot-b", "a plain reply", "b1@example.test")
+        before = self.row()
+        self.clock.now += 5
+        refused = (
+            self.say("bot-b", "bot-b", "one and more", "b2@example.test", seen=False, answers=[one, "zz@example.test"]),
+            self.say("bot-b", "bot-b", "another thread", "b3@example.test", seen=False, answers=[other]),
+            self.say("bot-b", "bot-b", "my own words", "b4@example.test", seen=False, answers=[heard]),
+        )
+        body = self.thread()
+        self.assertEqual([message["id"] for message in body["messages"]], [one, heard])
+        self.assertEqual((body["messages"][0]["receipt"]["state"], body["firstUnread"]), ("sent", None))
+        self.assertEqual(self.store.chat_marks("bot-b"), {})
+        self.assertEqual(self.row(), before)
+        for source in refused:
+            with self.subTest(source=source):
+                request = {"fromSeatId": "bot-b", "messageId": source, "clientId": "client-9", "csrf": "t"}
+                reply = self.handle("POST", "/captain/api/chat/bot-c/forward", request)
+                self.assertEqual(reply, (422, {"error": "forward"}))
+        self.assertEqual(self.mail.send_calls, [])
 
     def test_a_seat_that_is_not_enrolled_keeps_the_old_quiet_rule(self) -> None:
         for entry in self.store.credentials():
@@ -862,12 +892,20 @@ class SeatChatRouteTests(HostedCase):
             [(sent["id"], "", [held], origin) for _, sent in (forwarded, claimed)],
         )
 
+    def test_a_text_that_cannot_be_stored_is_refused_and_nothing_is_mailed(self) -> None:
+        for text in ("before\x00after", "half a \ud83d pair"):
+            with self.subTest(text=text):
+                self.assertEqual(self.send("bot-c", text=text), (400, {"error": "text"}))
+        self.assertEqual(self.mail.send_calls, [])
+        self.assertEqual(self.thread("bot-c")["messages"], [])
+
     def test_a_message_with_no_text_and_no_file_is_refused(self) -> None:
         foreign = self.upload("bot-c", b"notes from bot-c\n")
         bare = self.say("bot-b", "bot-b", "", "b1@example.test")
         unheld = self.say("bot-b", "bot-b", "", "b2@example.test", attachments=[foreign])
         self.assertEqual(self.send("bot-c", text=""), (400, {"error": "text"}))
-        for source in (bare, unheld):
+        self.assertEqual([message["id"] for message in self.thread("bot-b")["messages"]], [unheld])
+        for source, refusal in ((bare, (422, {"error": "forward"})), (unheld, (400, {"error": "text"}))):
             with self.subTest(source=source):
                 request = {
                     "fromSeatId": "bot-b",
@@ -876,12 +914,25 @@ class SeatChatRouteTests(HostedCase):
                     "csrf": "t",
                 }
                 reply = self.handle("POST", "/captain/api/chat/bot-c/forward", request)
-                self.assertEqual(reply, (400, {"error": "text"}))
+                self.assertEqual(reply, refusal)
         self.assertEqual(self.mail.send_calls, [])
         self.assertEqual(self.thread("bot-c")["messages"], [])
 
+    def test_a_bot_mail_over_the_text_limit_or_with_nothing_in_it_is_not_a_chat_message(self) -> None:
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        before = self.row()
+        self.say("bot-b", "bot-b", "x" * 200_001, "b1@example.test", seen=False)
+        self.say("bot-b", "bot-b", "", "b2@example.test", seen=False)
+        self.say("bot-b", "bot-b", "", "b3@example.test", seen=False, attachments=[])
+        self.assertEqual((self.thread()["messages"], self.row()), ([], before))
+        longest = self.say("bot-b", "bot-b", "x" * 200_000, "b4@example.test")
+        file_only = self.say("bot-b", "bot-b", "", "b5@example.test", attachments=[held])
+        shown = self.thread()["messages"]
+        self.assertEqual([message["id"] for message in shown], [longest, file_only])
+        self.assertEqual((len(shown[0]["text"]), shown[1]["attachments"]), (200_000, [held]))
+
     def test_local_and_hosted_take_the_same_file_without_a_caption(self) -> None:
-        data = b"notes from bot-b\n"
+        data = b"notes from the captain\n"
         contract = {
             "sha256": hashlib.sha256(data).hexdigest(),
             "mime": "text/plain; charset=utf-8",
@@ -893,8 +944,12 @@ class SeatChatRouteTests(HostedCase):
         home.register("bot-b")
         home.register("bot-c")
         home.login()
-        self.assertEqual(home.upload("bot-b", data, "notes.txt")["sha256"], contract["sha256"])
-        self.assertEqual(self.upload("bot-b", data), contract)
+        kept = local_upload(home, data)
+        self.assertEqual(
+            (kept.status, kept.json["sha256"], kept.json["mime"], kept.json["size"]),
+            (200, contract["sha256"], contract["mime"], contract["size"]),
+        )
+        self.assertEqual(self.keep(data), contract)
         path = "/captain/api/chat/bot-c/send"
         request = {
             "text": "",
@@ -935,6 +990,15 @@ class SeatChatRouteTests(HostedCase):
         self.assertEqual(len(home.call("GET", "/captain/api/chat/bot-c").json["messages"]), 1)
         self.assertEqual(len(self.thread("bot-c")["messages"]), 1)
         self.assertEqual(len(self.mail.send_calls), 1)
+        self.assertEqual(
+            [home.store.has_grant(contract["sha256"], realm) for realm in ("seat:bot-c", "seat:bot-b")],
+            [True, False],
+        )
+        self.serve()
+        for bot, status in (("bot-c", 200), ("bot-b", 404)):
+            with self.subTest(bot=bot):
+                headers = support.bearer_headers(self.seats[bot])
+                self.assertEqual(self.call("HEAD", f"/bot/media/{contract['sha256']}", None, headers)[0], status)
 
     def test_a_forward_carries_where_the_message_came_from(self) -> None:
         held = self.upload("bot-b", b"notes from bot-b\n")
@@ -1161,9 +1225,32 @@ class CaptainMailboxRouteTests(HostedCase):
                 output, redirect = r3.captured()
                 with redirect:
                     reply = self.send(text="", **change)
-                self.assertEqual(reply, (502, {"error": "mail"}))
-                self.assertIn("route=send status=502 error=mail cause=Refused ", output.getvalue())
+                self.assertEqual(reply, (409, {"error": "key_conflict"}))
+                self.assertIn("route=send status=409 error=key_conflict cause=KeyConflict ", output.getvalue())
         self.settled(first, "", **fields)
+
+    def test_a_client_id_reused_with_other_words_is_a_key_conflict_and_mails_nothing(self) -> None:
+        status, first = self.send(text="f", clientId="dup-2")
+        self.assertEqual(status, 200, first)
+        quote = {"id": first["id"], "text": "f"}
+        for change in ({"text": "s"}, {"text": "f", "quote": quote}):
+            with self.subTest(change=sorted(change)):
+                self.assertEqual(self.send(clientId="dup-2", **change), (409, {"error": "key_conflict"}))
+        status, again = self.send(text="f", clientId="dup-2")
+        self.assertEqual((status, again["id"], again["text"]), (200, first["id"], "f"))
+        self.assertEqual([(words["clientId"], words["text"]) for _, _, words in self.mailed()], [("dup-2", "f")])
+        self.assertEqual([message["text"] for message in self.thread("bot-c")["messages"]], ["f"])
+
+    def test_a_forward_that_reuses_a_client_id_for_another_message_is_a_key_conflict(self) -> None:
+        one = self.hear("b1", "the first words")
+        two = self.hear("b2", "the second words")
+        status, first = self.forward(one)
+        self.assertEqual(status, 200, first)
+        self.assertEqual(self.forward(two), (409, {"error": "key_conflict"}))
+        self.assertEqual(self.send(text="the first words"), (409, {"error": "key_conflict"}))
+        status, again = self.forward(one)
+        self.assertEqual((status, again["id"]), (200, first["id"]))
+        self.assertEqual([words["text"] for _, _, words in self.mailed()], ["the first words"])
 
     def test_an_unknown_key_beside_a_file_or_an_origin_is_refused_and_mails_nothing(self) -> None:
         origin = self.hear("b1", "Hello", attachments=[self.held])

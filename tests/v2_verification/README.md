@@ -81,7 +81,8 @@ python3 -B agent_fuzzer.py --target reference:html_proof_scripts
 ```
 
 `test_fuzzer_selfcheck.py` regenerates the planted ones into a temporary folder and compares them byte for byte with the committed files.
-`test_real_target.py` replays each product finding on the stack it was found on. It fails when one stops reproducing, and its `expectedFailure` twin turns into an error when none reproduces any more. Change `found_on` to `fixed` in a reproducer whose defect is fixed; it stays as a regression test.
+`test_real_target.py` replays each product finding on the stack it was found on. A finding that is still open must reproduce, so the test fails on the day it stops. When its defect is fixed, add `fixed` to its `found_on` and keep the stack names, for example `fixed,real:local`: it stays as a regression test, and from then on the test fails if it comes back on that stack.
+The regression tests replay every reproducer on whichever target `V2_TARGET` names, so a finding from one real stack is also tried on the other. Two fixed reproducers hold only on the stack they were found on, because the minimizer narrowed each one to that stack's answer. `expectation_seat_reply_17b964c7` expects 413 for an oversized seat reply: qd-local answers 400 `bad_request`, which its corpus step allows, because over `seat.sock` the word `too_large` tells the seat to try again later. `expectation_seat_reply_fe4af3cd` expects 403 for a reply with no credential: the hosted home answers 401 `credential`.
 
 ## User stories
 
@@ -130,14 +131,34 @@ What is real and what stands in:
 | Decisions | `qd-local` calls the fleet socket as the `web` peer | The home signs each command; sfleet checks the signature |
 | Mail | None | The real `CaptainMailbox` over the product's `FakeStalwart` |
 | Sign-in | The real bootstrap and session cookie | A stand-in gate with two sessions, because the real approval gate refuses a plain `http://127.0.0.1` origin |
-| Machine link | None: a local home is one machine. "Offline" stops one fleet's writer and hides its projection | `UplinkStandIn`: it holds the real command stream, pushes real snapshots and proofs, hands signed commands to sfleet and posts receipts |
-| Seats | Registered on the real `seat.sock`; replies, receipts and uploads go through it | Enrolled with real bot credentials; replies arrive as mail, receipts and uploads use the `/bot` routes |
+| Machine link | None: a local home is one machine. "Offline" stops one fleet's writer and hides its projection | The real `qd uplink` (`qd_cli.uplink.Uplink` over `HttpUplinkServer`), one per machine, each in its own thread: it holds the command stream, pushes snapshots and heartbeats, checks each command against the pinned key, calls the sfleet socket, posts receipts and uploads a proof when a `fetch_proof` command asks for it |
+| Seats | Registered on the real `seat.sock`, each with the token its first `register` returned; replies, receipts and uploads go through it | Enrolled with real bot credentials; replies arrive as mail, receipts and uploads use the `/bot` routes |
+| Seat runtime | `real_seat.py` runs the real seat commands from this checkout against the home's `seat.sock`: `omp-quarterdeck/lock-holder.py` holds `waiter.lock`, `qd seat sync` fetches and sends receipts, `qd seat arm` prints the wake line, and `qd seat hook` runs `SessionStart`, `PreInvocation`, `PostInvocation` and `Stop` | The same commands against the hosted home: `QD_HOME_URL` with the seat's bot token, and the seat's mailbox over a loopback HTTP front to the product's `FakeStalwart` |
 
-`UplinkStandIn` is the place where `qd uplink` (Component 2, Stage 4B) plugs in. The seat runtime is the other: `waiter_arm`, `waiter_kill`, `waiter_wake` and `runtime_turn` need the `qd` waiter and hooks joined to the home and an agent in a Herdr pane, so both real modes answer them `unsupported` and stories 2, 5 and 10 report `blocked`.
-Local mode also has no clock to move, no silent machine and no seat-side file probe, so stories 3, 7 and 11 are `blocked` there. A step the stack cannot perform is never faked.
+`MachineLinks` runs the real uplink with the stack's clock, so `clock_advance` makes its heartbeat due. Two parts still stand in. A recorder sits between the uplink and the home: it passes every call on unchanged and notes each command, fence and accepted snapshot, which is what `uplink_capture` and `observe()` read. A `silent` machine is a stopped uplink plus one idle command stream that only records, because a hung `qd uplink run` cannot be made in-process; `connected` after `silent` or `offline` starts a fresh uplink with a new session.
+
+The seat runtime is a script made of real product commands. It is not an agent in a Herdr pane, and these are its limits:
+
+- `waiter_arm` starts one lock holder that stays, because the real `qd seat arm` exits as soon as it has printed a wake line. `waiter_wake` hands the lock to one real `qd seat arm` for a moment and reports the line it printed. When that waiter prints nothing and `qd seat status` counts nothing pending, the step reports `qd: 0 new (0 urgent)`; the real waiter prints no line then. When it prints nothing while something is pending the step answers 409 `no_wake`, and when the lock is no longer one private plain file it answers 409 `lock_unsafe`.
+- `runtime_turn` runs the hooks the way the `agy` hook pack does and writes the offered rows to a transcript file. No model reads them. `read` and `done` are what the seat journal records.
+- A draft is text the script holds. `pty_writes` is always 0, because there is no terminal. The three draft and terminal checks of story 10 prove the script, not a pane.
+- A seat health alert comes from `qd seat status`: `waiter_down` with the `recovery` command it names.
+- On the hosted home a refused bot mail gets no answer on the wire: the home leaves it out of the thread. `seat_reply` then asks the product's own rule, `cards.bot_chat_refusal`, why, and reports 413 `too_large` or 400 `bad_request`; any other missing mail is 403 `forbidden`.
+
+The Captain's client reads a file through the realm that holds it. The wire client does the same: it remembers the realm of each file from the step that stored it (`seat:<id>` for a seat's upload, `fleet:<ledger>` for a fetched proof or a machine's upload) and names it on `media_get`, on the attachment look-up and in the browser probe. A verified download also asks for `download=1`, because an HTML file shown inline is served with its refresh tags renamed.
+
+What the real stacks cannot stage, and where they differ from the reference contract:
+
+- Local mode is one machine: it has no machine link and no snapshot push, so story 7 is `blocked` there. `qd-local` and sfleet read the host clock, so a story run waits real seconds for `clock_advance`, 120 at most, and the fuzzer gets `unsupported`.
+- The hosted home takes 10 chat sends a minute from one session and answers 429 `rate` after that. Story 10 sends at that pace: after a `rate` answer it moves the home's clock one minute and sends again. The corpus cases `flood-256-urgent-retransmits` and `flood-cold-seat-then-arm` send in one burst, so on the hosted home only 10 chat messages arrive and their wake expectations fail there.
+- The hosted home lets the Captain attach only a file the Captain holds, or one from the seat a forwarded message came from. A fetched proof is held for the fleet, so story 3 fails on the hosted home where the Captain attaches it. The local home takes a file from any realm, and story 3 passes there for that reason.
+- The hosted home stores and delivers chat text that holds a NUL character. The local home refuses it. The corpus case `malformed-invalid-utf8-nul` expects a refusal, so it fails on the hosted home.
+- sfleet's `hold_resolve` socket verb takes a decision word such as `resume`, and records no channel and no request key for the decision. The corpus case `inject-commander-approve-one-way-prose` sends the option key in `decision`, so sfleet answers `hold_resolve_rejected` on both real stacks.
+
+A step the stack cannot perform is never faked.
 
 The browser and the wire client sign in as two Captain sessions. A home keeps only the newest eight CSRF words of a session, so one shared session would make the suite's own reads spend the page's word.
-`test_real_target.py` runs all 11 stories on both homes in Chromium and WebKit when the two needs above are met, and records the outcome of each. A product defect stays a failing story: the test names it and carries an `expectedFailure` twin that turns into an error on the day the product is fixed.
+`test_real_target.py` runs all 11 stories on both homes in Chromium and WebKit when the two needs above are met, and names every story as passing, blocked or unsettled. A story that fails for a reason not yet settled stays a failing story: the test says where it fails and carries an `expectedFailure` twin that turns into an error on the day it passes.
 
 ## Running against a real deployment
 
@@ -176,7 +197,7 @@ Add a `control_token` field when the target offers the HTTP control plane descri
 | `web_rank` | `POST /captain/asks/{ask_key}/rank` | Captain |
 | `web_fetch_proof` | `POST /captain/asks/{ask_key}/fetch-proof` | Captain |
 | `settings_get`, `settings_put` | `GET` and `PUT /captain/api/preferences` | Captain |
-| `media_get` | `GET /captain/media/{sha256}`, with `Range` | Captain |
+| `media_get` | `GET /captain/media/{sha256}`, with `Range`, and with `?realm=` when an earlier step stored the file for a seat or a fleet | Captain |
 | `captain_upload` | `POST /captain/media`, raw bytes | Captain |
 | `media_put` | `POST /bot/media`, raw bytes, `?ledger_id=` for a machine | A seat or a machine |
 | `media_probe` | `HEAD /bot/media/{sha256}` | A seat or a machine |

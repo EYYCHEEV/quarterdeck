@@ -1,3 +1,4 @@
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -11,6 +12,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from localstore import Seat
 from peercred import peer_uid
 from seatsock import PROTOCOL, SeatSocket, SeatSocketRefusedError
 
@@ -35,7 +37,9 @@ class DeskTest(unittest.TestCase):
             "fleet_ledger_id": support.LEDGER_A,
         }
         wanted = {"ok": True, "seat_id": "bot-b", "protocol": PROTOCOL}
-        self.assertEqual(self.home.seat(request), wanted)
+        first = self.home.seat(request)
+        self.assertEqual({**first, "token": ""}, {**wanted, "token": ""})
+        self.assertRegex(first["token"], "^[0-9a-f]{64}$")
         before = self.home.store.newest_seq()
         self.assertEqual(self.home.seat(request), wanted)
         self.assertEqual(self.home.store.newest_seq(), before)
@@ -63,6 +67,7 @@ class DeskTest(unittest.TestCase):
             {"seat_id": ""},
             {"name": ""},
             {"name": "two\nlines"},
+            {"name": "half a \ud83d pair"},
             {"kind": "machine"},
             {"push_tier": "D"},
             {"cli_kind": 5},
@@ -162,8 +167,11 @@ class DeskTest(unittest.TestCase):
             {"id": "reply-other"},
             {"body": ""},
             {"body": 5},
+            {"body": "before\x00after"},
+            {"body": "half a \ud83d pair"},
             {"answers": "m1"},
             {"answers": [5]},
+            {"answers": ["m0000"]},
             {"gen": None},
             {"client_id": "has space", "id": "reply-has space"},
         )
@@ -172,8 +180,13 @@ class DeskTest(unittest.TestCase):
             self.assertEqual(reply, {"ok": False, "error": "bad_request"}, change)
         unknown = self.home.seat({**good, "seat_id": "bot-z"})
         self.assertEqual(unknown, {"ok": False, "error": "unknown_seat"})
-        self.assertTrue(self.home.seat(good)["ok"])
-        self.assertTrue(self.home.seat({**good, "op": "reply"})["ok"])
+        self.assertEqual(self.home.store.page("bot-a", limit=50)[0], [])
+        first = self.home.seat(good)
+        self.assertEqual((first["ok"], first["fresh"]), (True, True))
+        self.assertEqual(self.home.seat({**good, "op": "reply"}), {**first, "fresh": False})
+        self.assertEqual(self.home.seat({**good, "body": "other words"}), {"ok": False, "error": "key_conflict"})
+        self.assertEqual(self.home.seat({**good, "gen": 9, "at_unix": 1}), {**first, "fresh": False})
+        self.assertEqual([item.text for item in self.home.store.page("bot-a", limit=50)[0]], ["words"])
 
     def test_every_accepted_change_adds_a_stream_event(self) -> None:
         store = self.home.store
@@ -221,7 +234,13 @@ class DeskTest(unittest.TestCase):
         changes: tuple[dict[str, Any], ...] = (
             {"card_id": "a/b"},
             {"title": ""},
+            {"title": "before\x00after"},
+            {"title": "half a \ud83d pair"},
+            {"body": "before\x00after"},
+            {"body": "half a \ud83d pair"},
+            {"body": 5},
             {"options": []},
+            {"options": [{"key": "A", "label": "half a \ud83d pair"}]},
             {"options": [{"key": "A", "label": "Yes"}, {"key": "A", "label": "No"}]},
             {"options": [{"key": "A", "label": "Yes", "door": "one_way"}]},
             {"options": [{"key": "A"}]},
@@ -231,6 +250,158 @@ class DeskTest(unittest.TestCase):
             reply = self.home.seat({**good, **change})
             self.assertEqual(reply, {"ok": False, "error": "bad_request"}, change)
         self.assertEqual(self.home.call("GET", "/captain/cards").json["cards"], [])
+
+
+class TokenTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.home = support.Home()
+        self.addCleanup(self.home.close)
+        self.home.register("bot-a")
+        self.home.register("bot-b")
+        self.home.login()
+        self.sent = self.home.say("bot-a", "one", "c1")["id"]
+
+    def _requests(self) -> dict[str, dict[str, Any]]:
+        now = int(self.home.clock())
+        return {
+            "inbox": {"op": "inbox", "seat_id": "bot-a"},
+            "receipt": {
+                "format": "chat-receipt/1",
+                "kind": "receipt",
+                "id": f"receipt-read-{self.sent}",
+                "msg_id": self.sent,
+                "seat_id": "bot-a",
+                "state": "read",
+                "gen": 1,
+                "at_unix": now,
+            },
+            "reply": {
+                "format": "chat-reply/1",
+                "kind": "reply",
+                "id": "reply-r1",
+                "seat_id": "bot-a",
+                "client_id": "r1",
+                "body": "words",
+                "answers": [self.sent],
+                "gen": 1,
+                "at_unix": now,
+            },
+            "card": {
+                "op": "card",
+                "seat_id": "bot-a",
+                "card_id": "q1",
+                "title": "Pick",
+                "body": "Which?",
+                "options": [{"key": "A", "label": "Yes"}],
+                "sent_at_unix": 1,
+            },
+            "media": {"op": "media", "seat_id": "bot-a", "size": 4, "name": "file.bin"},
+            "register": {
+                "op": "register",
+                "seat_id": "bot-a",
+                "name": "Renamed",
+                "kind": "commander",
+                "cli_kind": "agy",
+                "push_tier": "C",
+                "fleet_ledger_id": support.LEDGER_A,
+            },
+        }
+
+    def _state(self) -> tuple[Any, ...]:
+        store = self.home.store
+        message = store.message(self.sent)
+        return (
+            store.newest_seq(),
+            store.seats(),
+            store.page("bot-a", limit=50),
+            store.seat_cards(),
+            None if message is None else message.read_at,
+            sorted(path.name for path in (self.home.home / "blobs").glob("*")),
+        )
+
+    def test_a_missing_wrong_or_borrowed_token_is_forbidden_and_changes_nothing(self) -> None:
+        mine, theirs = self.home.tokens["bot-a"], self.home.tokens["bot-b"]
+        before = self._state()
+        tokens: tuple[dict[str, Any], ...] = (
+            {},
+            {"token": None},
+            {"token": 7},
+            {"token": [mine]},
+            {"token": ""},
+            {"token": "0" * 64},
+            {"token": theirs},
+            {"token": mine.upper()},
+            {"token": mine + "0"},
+            {"token": mine[:-1]},
+            {"token": hashlib.sha256(mine.encode("ascii")).hexdigest()},
+            {"token": "half a \ud83d pair"},
+        )
+        for name, request in self._requests().items():
+            for token in tokens:
+                with self.subTest(op=name, token=token):
+                    line = json.dumps({**request, **token}).encode("utf-8") + b"\n"
+                    reply = self.home.seats.handle(line, support.forbidden_read)
+                    self.assertEqual(reply, {"ok": False, "error": "forbidden"})
+        self.assertEqual(self._state(), before)
+
+    def test_the_right_token_works_for_every_op(self) -> None:
+        mine = self.home.tokens["bot-a"]
+        replies = {
+            name: self.home.bare({**request, "token": mine}, b"data") for name, request in self._requests().items()
+        }
+        self.assertEqual([name for name, reply in replies.items() if reply["ok"] is not True], [])
+        self.assertEqual(replies["register"], {"ok": True, "seat_id": "bot-a", "protocol": PROTOCOL})
+        self.assertEqual([item["id"] for item in replies["inbox"]["messages"]], [self.sent])
+        seat = self.home.store.seat("bot-a")
+        self.assertIsNotNone(seat)
+        if seat is not None:
+            self.assertEqual((seat.name, seat.kind, seat.push_tier), ("Renamed", "commander", "C"))
+        self.assertEqual(self.home.bare({"op": "inbox", "seat_id": "bot-a", "token": mine})["messages"], [])
+
+    def test_a_refusal_names_the_seat_before_the_token_and_the_token_before_the_request(self) -> None:
+        mine = self.home.tokens["bot-a"]
+        asked = {"op": "card", "seat_id": "bot-z", "token": mine}
+        self.assertEqual(self.home.bare(asked), {"ok": False, "error": "unknown_seat"})
+        self.assertEqual(self.home.bare({"op": "card", "seat_id": "../bot"}), {"ok": False, "error": "bad_request"})
+        self.assertEqual(self.home.bare({"op": "card", "seat_id": "bot-a"}), {"ok": False, "error": "forbidden"})
+        self.assertEqual(self.home.bare({"op": "register", "seat_id": "bot-a"}), {"ok": False, "error": "forbidden"})
+        held = {"op": "card", "seat_id": "bot-a", "token": mine}
+        self.assertEqual(self.home.bare(held), {"ok": False, "error": "bad_request"})
+        self.assertEqual(self.home.bare({"op": "shutdown", "seat_id": "bot-a"}), {"ok": False, "error": "unknown_op"})
+
+    def test_the_token_outlives_a_restart_and_only_its_hash_is_kept(self) -> None:
+        mine = self.home.tokens["bot-a"]
+        self.home.reopen()
+        inbox = {"op": "inbox", "seat_id": "bot-a"}
+        self.assertEqual(self.home.bare(inbox), {"ok": False, "error": "forbidden"})
+        self.assertEqual(self.home.bare({**inbox, "token": self.home.tokens["bot-b"]})["error"], "forbidden")
+        self.assertEqual([item["id"] for item in self.home.bare({**inbox, "token": mine})["messages"]], [self.sent])
+        self.assertEqual(self.home.store.seat_token("bot-a"), hashlib.sha256(mine.encode("ascii")).hexdigest())
+        self.home.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        kept = b"".join(path.read_bytes() for path in self.home.home.glob("qd.db*"))
+        self.assertNotIn(mine.encode("ascii"), kept)
+        self.assertIn(hashlib.sha256(mine.encode("ascii")).hexdigest().encode("ascii"), kept)
+
+    def test_a_seat_kept_from_before_tokens_takes_nothing_until_it_registers_once(self) -> None:
+        self.home.store.upsert_seat(Seat("bot-c", "Bot C", "plain", "omp", "A", None, 0))
+        inbox = {"op": "inbox", "seat_id": "bot-c"}
+        for token in ({}, {"token": ""}, {"token": self.home.tokens["bot-a"]}):
+            self.assertEqual(self.home.bare({**inbox, **token}), {"ok": False, "error": "forbidden"})
+        register = {**self._requests()["register"], "seat_id": "bot-c"}
+        minted = self.home.bare(register)
+        self.assertRegex(minted["token"], "^[0-9a-f]{64}$")
+        self.assertNotIn(minted["token"], self.home.tokens.values())
+        self.assertEqual(self.home.bare(register), {"ok": False, "error": "forbidden"})
+        self.assertEqual(self.home.bare({**inbox, "token": minted["token"]}), {"ok": True, "messages": []})
+
+    def test_only_one_of_many_first_registers_is_given_the_token(self) -> None:
+        register = {**self._requests()["register"], "seat_id": "bot-c"}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(lambda _number: self.home.bare(register), range(8)))
+        minted = [reply["token"] for reply in replies if reply["ok"]]
+        self.assertEqual(len(minted), 1)
+        self.assertEqual([reply for reply in replies if not reply["ok"]], [{"ok": False, "error": "forbidden"}] * 7)
+        self.assertEqual(self.home.bare({"op": "inbox", "seat_id": "bot-c", "token": minted[0]})["ok"], True)
 
 
 class SocketTest(unittest.TestCase):
@@ -301,13 +472,14 @@ class SocketTest(unittest.TestCase):
 
     def test_media_bytes_follow_the_line(self) -> None:
         self._listen()
-        self._ask(self._register())
+        token = json.loads(self._ask(self._register()))["token"]
         data = support.HTML_PAGE * 3000
         request = {
             "op": "media",
             "seat_id": "bot-a",
             "size": len(data),
             "name": "p.html",
+            "token": token,
         }
         reply = json.loads(self._ask(request, data))
         self.assertEqual(
@@ -321,6 +493,17 @@ class SocketTest(unittest.TestCase):
         )
         short = json.loads(self._ask(request, data[:100]))
         self.assertEqual(short, {"ok": False, "error": "short_body"})
+
+    def test_the_token_is_checked_over_the_socket(self) -> None:
+        self._listen()
+        token = json.loads(self._ask(self._register()))["token"]
+        inbox = {"op": "inbox", "seat_id": "bot-a"}
+        forbidden = {"ok": False, "error": "forbidden"}
+        self.assertEqual(json.loads(self._ask({**inbox, "token": token})), {"ok": True, "messages": []})
+        for wrong in ({}, {"token": "0" * 64}):
+            self.assertEqual(json.loads(self._ask({**inbox, **wrong})), forbidden)
+        self.assertEqual(json.loads(self._ask(self._register())), forbidden)
+        self.assertEqual(json.loads(self._ask({**self._register(), "token": token}))["ok"], True)
 
     def test_a_line_without_an_end_is_refused(self) -> None:
         self._listen()

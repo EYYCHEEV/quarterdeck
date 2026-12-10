@@ -2,9 +2,9 @@ import argparse
 import atexit
 import contextlib
 import functools
-import hashlib
 import hmac
 import http.client
+import http.server
 import importlib
 import importlib.util
 import json
@@ -25,14 +25,17 @@ from typing import Any
 
 import real_fleet
 import verification_contract as vc
+from real_seat import SeatRuntime
 from verification_contract import JSON, Op, Reply
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[1]
 DIST = REPOSITORY / "apps" / "quarterdeck" / "dist"
+QD_CLI = REPOSITORY / "packages" / "qd-cli"
 MODULES = (
     "application",
     "approval_security",
+    "cards",
     "checker_adapter",
     "mail_gateway",
     "qd_jmap",
@@ -50,11 +53,8 @@ BAD_WORDS = ("unknown_op", "command_mismatch", "command_kind_mismatch", "note_ha
 SPOOL_WORDS = {"not an owned spool file": "rejected_symlink", "not a spoolable command": "rejected_not_spoolable"}
 FLEET_MACHINES = {vc.FLEET_MAIN: vc.MACHINE_DEVBOX, vc.FLEET_SIDE: vc.MACHINE_LAPTOP}
 LINK_STATES = ("connected", "silent", "offline")
-RUNTIME_OPS = frozenset({"waiter_arm", "waiter_kill", "waiter_wake", "runtime_turn", "seat_spool_drop", "fs_symlink"})
-RUNTIME_REASON = (
-    "a hosted seat has no seat runtime in Stage 4A: the qd waiter and hooks speak only the local seat directory, "
-    "and the hosted transport for them is qd uplink (Component 2, Stage 4B) with a Herdr pane"
-)
+MAIL_LIMIT = 16 * 1024 * 1024
+REFUSAL_STATUS = {"too_large": 413, "bad_request": 400}
 ACTOR_REASON = (
     "sfleet stamps this peer class from kernel facts the hosted stack cannot offer: web needs a bridge pid "
     "(hosted commands arrive signed through the uplink) and human_tty needs a real login terminal"
@@ -71,8 +71,9 @@ CSRF_SECONDS = 300
 CSRF_POOL = 8
 FRESH_SECONDS = 600
 CLOCK_LIMIT = 172800
-HEARTBEAT_SECONDS = 15.0
-POLL_SECONDS = 0.1
+TICK_SECONDS = 0.05
+KEEPALIVE = b": keepalive\n\n"
+INSTALLING = ("bind", "advance", "refresh")
 BOTS_SECONDS = 20.0
 SETTLE_SECONDS = 3.0
 HTTP_SECONDS = 20.0
@@ -83,6 +84,7 @@ QUIET = (OSError, RuntimeError, ValueError, http.client.HTTPException)
 class Product:
     application: Any
     approval_security: Any
+    cards: Any
     checker_adapter: Any
     mail_gateway: Any
     qd_jmap: Any
@@ -174,6 +176,9 @@ class Clock:
     def advance(self, seconds: int) -> None:
         self._offset += seconds
 
+    def monotonic(self) -> float:
+        return time.monotonic() + self._offset
+
     def stamp(self) -> str:
         micro = max(self._last + 1, int(self() * 1_000_000))
         self._last = micro
@@ -259,20 +264,131 @@ class LoopbackGateStandIn:
         return self._clock() + FRESH_SECONDS
 
 
+@dataclass(frozen=True)
+class MachineSide:
+    httpwire: Any
+    uplink: Any
+
+
+@functools.cache
+def machine_side() -> MachineSide:
+    sys.path.insert(0, str(QD_CLI))
+    return MachineSide(importlib.import_module("qd_cli.httpwire"), importlib.import_module("qd_cli.uplink"))
+
+
+class Tape:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: dict[str, dict[str, JSON]] = {}
+        self._fences: dict[str, dict[str, JSON]] = {}
+        self._installed: dict[str, JSON] = {}
+        self._position = (-1, -1)
+
+    def note(self, raw: JSON) -> None:
+        record = vc.as_dict(raw)
+        envelope = record if "header" in record else vc.as_dict(record.get("command"))
+        kind = vc.as_str(vc.dig(envelope, "header", "command_kind"))
+        with self._lock:
+            if kind.endswith("_fence"):
+                self._fences[vc.as_str(vc.dig(envelope, "payload", "target_request_key"))] = envelope
+            elif kind:
+                self._seen[vc.as_str(vc.dig(envelope, "header", "request_key"))] = envelope
+
+    def pushed(self, snapshot: dict[str, JSON], ack: Mapping[str, JSON]) -> None:
+        with self._lock:
+            self._position = (vc.as_int(snapshot.get("epoch")), vc.as_int(snapshot.get("seq")))
+            if ack.get("outcome") in INSTALLING:
+                self._installed[vc.as_str(snapshot.get("ledger_id"))] = snapshot
+        for fence in vc.as_list(ack.get("fences")):
+            self.note(fence)
+
+    def reached(self, position: tuple[int, int]) -> bool:
+        with self._lock:
+            return self._position >= position
+
+    def installed(self) -> dict[str, JSON]:
+        with self._lock:
+            return dict(self._installed)
+
+    def captured(self, request_key: str) -> dict[str, JSON] | None:
+        with self._lock:
+            envelope, fence = self._seen.get(request_key), self._fences.get(request_key)
+        return None if envelope is None else {"envelope": vc.clone(envelope), "fence": vc.clone(fence)}
+
+    def fenced(self, request_key: str) -> bool:
+        with self._lock:
+            return request_key in self._fences
+
+    def request_keys(self) -> set[str]:
+        with self._lock:
+            return {*self._seen, *self._fences}
+
+
+class RecordedStream:
+    def __init__(self, stream: Any, tape: Tape) -> None:
+        self._stream = stream
+        self._tape = tape
+        self.ended = threading.Event()
+
+    def __iter__(self) -> Iterator[JSON]:
+        try:
+            for raw in self._stream:
+                self._tape.note(raw)
+                yield raw
+        finally:
+            self.ended.set()
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class Recorder:
+    def __init__(self, server: Any, tape: Tape, refused: type[Exception]) -> None:
+        self._server = server
+        self._tape = tape
+        self._refused = refused
+        self._streams: list[RecordedStream] = []
+
+    def seam(self) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            open_commands=self.open_commands,
+            post_snapshot=self.post_snapshot,
+            post_answer_receipt=self._server.post_answer_receipt,
+            post_media=self._server.post_media,
+        )
+
+    def open_commands(self) -> RecordedStream:
+        stream = RecordedStream(self._server.open_commands(), self._tape)
+        self._streams.append(stream)
+        return stream
+
+    def post_snapshot(self, session_nonce: str, snapshot: dict[str, JSON]) -> dict[str, JSON]:
+        try:
+            ack: dict[str, JSON] = self._server.post_snapshot(session_nonce, snapshot)
+        except self._refused:
+            self._tape.pushed(snapshot, {})
+            raise
+        self._tape.pushed(snapshot, ack)
+        return ack
+
+    def drain(self) -> None:
+        for stream in self._streams:
+            stream.ended.wait(SETTLE_SECONDS)
+
+
 @dataclass
 class Link:
     uid: str
     fleet: str
     bearer: str
+    tape: Tape = field(default_factory=Tape)
     state: str = "offline"
-    nonce: str = ""
-    opened: int = 0
-    pushed: str = ""
-    pushed_at: float = 0.0
-    installed: dict[str, JSON] | None = None
-    uploaded: set[str] = field(default_factory=set)
-    stream: http.client.HTTPConnection | None = None
-    lock: threading.RLock = field(default_factory=threading.RLock)
+    uplink: Any = None
+    recorder: Recorder | None = None
+    halt: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+    idle: socket.socket | None = None
+    listener: threading.Thread | None = None
 
 
 def frames(response: http.client.HTTPResponse) -> Iterator[tuple[str, JSON]]:
@@ -292,205 +408,207 @@ def frames(response: http.client.HTTPResponse) -> Iterator[tuple[str, JSON]]:
             kind, data = "", ""
 
 
-def receipt_of(envelope: Mapping[str, JSON], about: Mapping[str, JSON], reply: Mapping[str, JSON], at: int) -> JSON:
-    header, payload = vc.as_dict(envelope.get("header")), vc.as_dict(envelope.get("payload"))
-    kind = vc.as_str(header.get("command_kind"))
-    result = reply.get("result")
-    detail: dict[str, JSON] = {}
-    if result == "hold_superseded":
-        state = "superseded"
-        detail = {"current_rev": reply.get("current_rev")}
-    elif result == "already_resolved":
-        state = "already_resolved"
-        detail = {name: reply.get(name) for name in ("by", "option", "at")}
-    elif isinstance(result, str) and result in ("applied", "expired", "voided"):
-        state = result
-    elif isinstance(result, str) and result in ("rejected", "key_conflict"):
-        state = "rejected"
-        detail = {"reason": vc.as_str(reply.get("error"), result)}
-    else:
-        return None
-    return {
-        "request_key": payload.get("target_request_key") if kind.endswith("_fence") else header.get("request_key"),
-        "command_kind": kind.removesuffix("_fence"),
-        "ledger_id": header.get("ledger_id"),
-        "epoch": header.get("epoch"),
-        "ask_id": about.get("ask_id"),
-        "raw_card_id": about.get("raw_card_id"),
-        "answer_state": state,
-        "detail": detail,
-        "recorded_at_unix": at,
-    }
-
-
-class UplinkStandIn:
+class MachineLinks:
     def __init__(
         self,
         port: int,
         home: real_fleet.SfleetHome,
+        fleets_root: pathlib.Path,
+        keys: pathlib.Path,
+        state: pathlib.Path,
         bearers: Mapping[str, str],
-        seed: int,
         clock: Clock,
     ) -> None:
         self._port = port
         self._home = home
-        self._seed = seed
+        self._fleets_root = fleets_root
+        self._keys = keys
+        self._state = state
         self._clock = clock
-        self._links = {uid: Link(uid, fleet, bearers[uid]) for fleet, uid in FLEET_MACHINES.items()}
-        self._lock = threading.Lock()
-        self._seen: dict[tuple[str, str], dict[str, JSON]] = {}
-        self._fences: dict[tuple[str, str], dict[str, JSON]] = {}
-        self._poller: Ticker | None = None
+        self._links = {uid: Link(uid, fleet, bearers[f"machine:{uid}"]) for fleet, uid in FLEET_MACHINES.items()}
 
     def start(self) -> None:
-        for uid in self._links:
-            self.link(uid, "connected")
-        self._poller = Ticker(POLL_SECONDS, self.sync)
+        for link in self._links.values():
+            link.state = "connected"
+            self._launch(link)
+        self.sync()
 
     def stop(self) -> None:
-        if self._poller is not None:
-            self._poller.stop()
+        for link in self._links.values():
+            link.halt.set()
         for uid in self._links:
             self.link(uid, "offline")
 
-    def states(self) -> dict[str, str]:
-        return {uid: link.state for uid, link in self._links.items()}
-
     def sessions(self) -> dict[str, JSON]:
-        return {uid: link.nonce for uid, link in self._links.items()}
+        return {uid: "" if link.uplink is None else link.uplink.session_nonce for uid, link in self._links.items()}
 
     def installed(self) -> dict[str, JSON]:
-        held = [link.installed for link in self._links.values() if link.installed is not None]
-        return {vc.as_str(document.get("ledger_id")): document for document in held}
+        held: dict[str, JSON] = {}
+        for link in self._links.values():
+            held.update(link.tape.installed())
+        return held
 
     def captured(self, uid: str, request_key: str) -> dict[str, JSON] | None:
-        with self._lock:
-            envelope = self._seen.get((uid, request_key))
-            fence = self._fences.get((uid, request_key))
-        return None if envelope is None else {"envelope": vc.clone(envelope), "fence": vc.clone(fence)}
+        link = self._links.get(uid)
+        return None if link is None else link.tape.captured(request_key)
 
     def keys(self) -> set[str]:
-        with self._lock:
-            return {key for _, key in (*self._seen, *self._fences)}
+        return {key for link in self._links.values() for key in link.tape.request_keys()}
 
     def waits_for(self, uid: str, request_key: str) -> bool:
         link = self._links.get(uid)
-        if link is None or link.stream is None:
+        if link is None:
             return False
-        with self._lock:
-            return link.state == "connected" or (uid, request_key) not in self._fences
+        return link.thread is not None or (link.idle is not None and not link.tape.fenced(request_key))
 
     def link(self, uid: str, state: str) -> None:
         link = self._links[uid]
-        closing: http.client.HTTPConnection | None = None
-        with link.lock:
-            before, link.state = link.state, state
-            if state == "offline":
-                closing, link.stream = link.stream, None
-            elif link.stream is None:
-                self._open(link)
-            if state == "connected" and before != "connected":
-                link.opened += 1
-                text = f"{self._seed}:{uid}:{link.opened}"
-                link.nonce = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
-                self._push(link, self._home.snapshot(link.fleet))
-        if closing is not None and closing.sock is not None:
-            with contextlib.suppress(OSError):
-                closing.sock.shutdown(socket.SHUT_RDWR)
-            closing.close()
+        before, link.state = link.state, state
+        if state == "silent" and link.idle is None:
+            self._hold(link)
+        if state != "connected":
+            self._retire(link)
+        if state != "silent":
+            self._release(link)
+        if state == "connected" and before != "connected":
+            self._launch(link)
+            self.sync()
 
-    def sync(self, force: bool = False) -> None:
+    def sync(self) -> None:
+        deadline = time.monotonic() + SETTLE_SECONDS
         for link in self._links.values():
-            with link.lock, contextlib.suppress(real_fleet.SfleetRefusedError, TimeoutError):
-                if link.state == "connected":
-                    self._catch_up(link, force)
+            with contextlib.suppress(real_fleet.SfleetRefusedError, TimeoutError):
+                self._await(link, deadline)
 
-    def _catch_up(self, link: Link, force: bool = False) -> None:
+    def _await(self, link: Link, deadline: float) -> None:
+        if link.thread is None:
+            return
         document = self._home.snapshot(link.fleet)
-        due = force or time.monotonic() - link.pushed_at >= HEARTBEAT_SECONDS
-        if due or document.get("digest") != link.pushed:
-            self._push(link, document)
+        position = (vc.as_int(document.get("epoch")), vc.as_int(document.get("seq")))
+        while not self._caught_up(link, position) and time.monotonic() < deadline:
+            time.sleep(0.005)
 
-    def _open(self, link: Link) -> None:
+    def _caught_up(self, link: Link, position: tuple[int, int]) -> bool:
+        fleet = link.uplink.fleets.get(link.fleet)
+        if fleet is None:
+            return False
+        if fleet.retry_at > self._clock():
+            return True
+        return link.tape.reached(position) and not link.uplink.heartbeat_due(fleet)
+
+    def _launch(self, link: Link) -> None:
+        side = machine_side()
+        config = side.uplink.UplinkConfig(
+            machine_uid=link.uid,
+            fleets_root=self._fleets_root,
+            fleets=(link.fleet,),
+            state_dir=self._state / f"uplink-{link.uid}",
+            tick_seconds=TICK_SECONDS,
+        )
+        server = side.uplink.HttpUplinkServer(f"http://127.0.0.1:{self._port}", side.httpwire.Secret(link.bearer))
+        link.recorder = Recorder(server, link.tape, side.uplink.ServerRefusedError)
+        link.uplink = side.uplink.Uplink(
+            config,
+            link.recorder.seam(),
+            side.uplink.KeyRing(self._keys),
+            clock=self._clock,
+            monotonic=self._clock.monotonic,
+        )
+        link.halt = threading.Event()
+        link.thread = threading.Thread(
+            target=link.uplink.run, args=(link.halt,), name=f"v3-uplink-{link.uid}", daemon=True
+        )
+        link.thread.start()
+
+    def _retire(self, link: Link) -> None:
+        thread, link.thread = link.thread, None
+        if thread is None or link.recorder is None:
+            return
+        link.halt.set()
+        thread.join()
+        link.recorder.drain()
+
+    def _hold(self, link: Link) -> None:
         connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=HTTP_SECONDS)
         connection.request("GET", "/bot/fleet/commands", headers={"Authorization": f"Bearer {link.bearer}"})
+        held = connection.sock
         response = connection.getresponse()
-        if response.status != 200 or response.fp.readline() != b": keepalive\n" or response.fp.readline() != b"\n":
+        if held is None or response.status != 200 or response.fp.read(len(KEEPALIVE)) != KEEPALIVE:
+            response.close()
             connection.close()
             return
-        if connection.sock is not None:
-            connection.sock.settimeout(None)
-        link.stream = connection
-        threading.Thread(target=self._listen, args=(link, response), name="v3-uplink", daemon=True).start()
+        held.settimeout(None)
+        link.idle = held
+        link.listener = threading.Thread(
+            target=self._listen, args=(link.tape, response), name=f"v3-silent-{link.uid}", daemon=True
+        )
+        link.listener.start()
 
-    def _listen(self, link: Link, response: http.client.HTTPResponse) -> None:
-        with contextlib.suppress(*QUIET):
-            for kind, data in frames(response):
-                record = vc.as_dict(data)
-                envelope = vc.as_dict(record.get("command")) if kind == "command" else record
-                with link.lock:
-                    self._note(link, envelope)
-                    if link.state == "connected":
-                        self._deliver(link, envelope, vc.as_str(record.get("note")))
+    def _listen(self, tape: Tape, response: http.client.HTTPResponse) -> None:
+        with contextlib.closing(response), contextlib.suppress(*QUIET):
+            for _, data in frames(response):
+                tape.note(data)
 
-    def _note(self, link: Link, envelope: dict[str, JSON]) -> None:
-        kind = vc.as_str(vc.dig(envelope, "header", "command_kind"))
-        with self._lock:
-            if kind.endswith("_fence"):
-                self._fences[link.uid, vc.as_str(vc.dig(envelope, "payload", "target_request_key"))] = envelope
-            else:
-                self._seen[link.uid, vc.as_str(vc.dig(envelope, "header", "request_key"))] = envelope
-
-    def _token(self, link: Link, payload: Mapping[str, JSON]) -> str | None:
-        shown = (payload.get("raw_card_id"), payload.get("rev"), payload.get("offer_hash"))
-        for ask in vc.as_list(self._home.snapshot(link.fleet).get("asks")):
-            card = vc.as_dict(vc.as_dict(ask).get("card"))
-            live = (card.get("raw_card_id"), card.get("rev"), card.get("offer_hash"))
-            if vc.as_dict(ask).get("id") == payload.get("ask_id") and live == shown:
-                return self._home.hold_tokens(link.fleet).get(vc.as_str(payload.get("ask_id")))
-        return None
-
-    def _deliver(self, link: Link, envelope: dict[str, JSON], note: str) -> None:
-        header, payload = vc.as_dict(envelope.get("header")), vc.as_dict(envelope.get("payload"))
-        kind = vc.as_str(header.get("command_kind"))
-        if self._home.fleet_of(vc.as_str(header.get("ledger_id"))) != link.fleet:
+    def _release(self, link: Link) -> None:
+        idle, listener = link.idle, link.listener
+        link.idle, link.listener = None, None
+        if idle is None or listener is None:
             return
-        request: dict[str, JSON] = {"op": kind, "command": envelope}
-        if kind == "card_resolve":
-            request.update(local_hold_token=self._token(link, payload), note=note)
-        reply = self._home.call(link.fleet, request, "uplink")
-        self._catch_up(link)
-        key = vc.as_str(payload.get("target_request_key") if kind.endswith("_fence") else header.get("request_key"))
-        if kind == "fetch_proof" and reply.get("result") == "applied":
-            self._upload(link, f"request_key={key}", pathlib.Path(vc.as_str(reply.get("proof_path"))))
+        with contextlib.suppress(OSError):
+            idle.shutdown(socket.SHUT_RDWR)
+        listener.join()
+        idle.close()
+
+
+class MailFrontServer(http.server.ThreadingHTTPServer):
+    def __init__(self) -> None:
+        self.transport: Callable[..., Any] | None = None
+        super().__init__(("127.0.0.1", 0), MailHandler)
+
+
+class MailHandler(http.server.BaseHTTPRequestHandler):
+    server: MailFrontServer
+
+    def route(self) -> None:
+        transport = self.server.transport
+        declared = self.headers.get("Content-Length") or "0"
+        length = int(declared) if declared.isdigit() else 0
+        if transport is None or not self.path.startswith("/jmap") or length > MAIL_LIMIT:
+            self.send_error(413 if length > MAIL_LIMIT else 404)
             return
-        with self._lock:
-            about = vc.as_dict(self._seen.get((link.uid, key), envelope).get("payload"))
-        receipt = receipt_of(envelope, about, reply, int(self._clock()))
-        if receipt is not None:
-            bearer_call(self._port, link.bearer, "POST", "/bot/fleet/answer-receipt", receipt)
+        body = self.rfile.read(length) if length else None
+        try:
+            status, answer = transport(
+                self.command, self.path, {"Authorization": self.headers.get("Authorization", "")}, body
+            )
+        except OSError:
+            self.send_error(503)
+            return
+        data = bytes(answer)
+        self.send_response(int(status))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
-    def _upload(self, link: Link, query: str, path: pathlib.Path) -> bool:
-        status, _ = bearer_call(self._port, link.bearer, "POST", f"/bot/media?{query}", data=path.read_bytes())
-        return status == 200
 
-    def _push(self, link: Link, document: dict[str, JSON]) -> None:
-        body: JSON = {"session_nonce": link.nonce, "snapshot": document}
-        status, ack = bearer_call(self._port, link.bearer, "POST", "/bot/fleet/snapshot", body)
-        link.pushed, link.pushed_at = vc.as_str(document.get("digest")), time.monotonic()
-        if status == 200 and ack.get("outcome") in ("bind", "advance", "refresh"):
-            link.installed = document
-            ledger_id = vc.as_str(document.get("ledger_id"))
-            for ask in vc.as_list(document.get("asks")):
-                ask_id = vc.as_str(vc.as_dict(ask).get("id"))
-                for proof in vc.as_list(vc.dig(ask, "card", "proof")):
-                    sha = vc.as_str(vc.as_dict(proof).get("sha256"))
-                    path = None if sha in link.uploaded else self._home.proof_path(link.fleet, ask_id, sha)
-                    if path is not None and self._upload(link, f"ledger_id={ledger_id}", path):
-                        link.uploaded.add(sha)
-        for fence in vc.as_list(ack.get("fences")):
-            self._note(link, vc.as_dict(fence))
-            self._deliver(link, vc.as_dict(fence), "")
+def quiet(*_args: object) -> None:
+    return
+
+
+TRAITS: tuple[tuple[type, str, object], ...] = (
+    (MailHandler, "do_GET", MailHandler.route),
+    (MailHandler, "do_POST", MailHandler.route),
+    (MailHandler, "log_message", quiet),
+    (MailFrontServer, "daemon_threads", True),
+)
+for kind, trait, value in TRAITS:
+    setattr(kind, trait, value)
+
+
+def private(path: pathlib.Path, text: str) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as held:
+        held.write(text + "\n")
 
 
 @dataclass
@@ -501,8 +619,9 @@ class Run:
     mailbox: Any
     boxes: dict[str, Any]
     home: real_fleet.SfleetHome
-    uplink: UplinkStandIn
+    links: MachineLinks
     bots: Ticker
+    seats: SeatRuntime
     keys: set[str] = field(default_factory=set)
 
 
@@ -522,6 +641,11 @@ class HostedStack:
         self._signing.write_bytes(seed.hex().encode("ascii") + b"\n")
         os.chmod(self._signing, 0o400)
         self._key = (KEY_ID, str(self._shop.signer.public_key(seed).hex()))
+        self._keys = self._root / "keys"
+        self._keys.mkdir(mode=0o700)
+        pinned = self._keys / f"{KEY_ID}.pub"
+        pinned.write_text(f"{self._key[1]}\n", encoding="ascii")
+        os.chmod(pinned, 0o444)
         self._template = self._root / "template"
         self._template.mkdir(mode=0o700)
         self._bearers = self._enrol()
@@ -533,6 +657,12 @@ class HostedStack:
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, name="v3-hosted", daemon=True
         )
         self._server.start()
+        self._mail = MailFrontServer()
+        self._mail_url = f"http://127.0.0.1:{int(self._mail.server_address[1])}/jmap/session"
+        self._mail_server = threading.Thread(
+            target=self._mail.serve_forever, kwargs={"poll_interval": 0.05}, name="v3-hosted-mail", daemon=True
+        )
+        self._mail_server.start()
         atexit.register(self.close)
 
     def _enrol(self) -> dict[str, str]:
@@ -568,6 +698,7 @@ class HostedStack:
         return f"{self._origin}/"
 
     def reset(self, seed: int) -> None:
+        del seed
         self._halt()
         shop = self._shop
         self._count += 1
@@ -582,6 +713,13 @@ class HostedStack:
         def transport(method: str, url: str, headers: Any, body: bytes | None = None) -> Any:
             with guard:
                 return stalwart(method, url, headers, body)
+
+        self._mail.transport = transport
+        keys = folder / "seat-keys"
+        keys.mkdir(mode=0o700)
+        for seat in SEATS:
+            private(keys / f"{seat}.token", self._bearers[seat])
+            private(keys / f"{seat}.mail", str(stalwart.key_of(seat)))
 
         def box(name: str) -> tuple[Any, Any]:
             credential = shop.qd_jmap.Credential(bytearray(stalwart.key_of(name).encode("ascii")))
@@ -614,14 +752,11 @@ class HostedStack:
         self._handler.application = app
         app.v2.start()
         updates.start()
-        home = real_fleet.SfleetHome(folder / "f")
-        machines = {name: bearer for name, bearer in self._bearers.items() if name.startswith("machine:")}
-        uplink = UplinkStandIn(
-            self._port,
-            home,
-            {name.removeprefix("machine:"): bearer for name, bearer in machines.items()},
-            seed,
-            self._clock,
+        fleets = folder / "f"
+        home = real_fleet.SfleetHome(fleets)
+        links = MachineLinks(self._port, home, fleets / "fleets", self._keys, folder, self._bearers, self._clock)
+        runtime = SeatRuntime(
+            folder / "seats", folder / "outside", self._environment(folder), functools.partial(self._seat_env, keys)
         )
         self._run = Run(
             folder,
@@ -630,11 +765,28 @@ class HostedStack:
             mailbox,
             {seat: box(seat)[0] for seat in SEATS},
             home,
-            uplink,
+            links,
             Ticker(BOTS_SECONDS, functools.partial(self._write_bots, bots)),
+            runtime,
         )
         home.start(bridge_pid=None, command_key=self._key, machines=FLEET_MACHINES, commander_home="hosted")
-        uplink.start()
+        links.start()
+
+    def _environment(self, folder: pathlib.Path) -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(folder),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    def _seat_env(self, keys: pathlib.Path, seat: str) -> dict[str, str]:
+        return {
+            "QD_HOME_URL": self._origin,
+            "QD_BOT_TOKEN_FILE": str(keys / f"{seat}.token"),
+            "QD_JMAP_SESSION_URL": self._mail_url,
+            "QD_JMAP_KEY_FILE": str(keys / f"{seat}.mail"),
+            "QD_CAPTAIN": ACCOUNT,
+        }
 
     def _write_bots(self, path: pathlib.Path) -> None:
         document = {"v": 1, "at": int(time.time()), "bots": list(SEATS)}
@@ -647,8 +799,10 @@ class HostedStack:
         run, self._run = self._run, None
         if run is None:
             return
+        self._mail.transport = None
         steps = (
-            run.uplink.stop,
+            run.seats.close,
+            run.links.stop,
             run.bots.stop,
             run.updates.stop,
             run.app.v2.stop,
@@ -666,6 +820,9 @@ class HostedStack:
             self._httpd.shutdown()
             self._httpd.server_close()
             self._server.join()
+            self._mail.shutdown()
+            self._mail.server_close()
+            self._mail_server.join()
             atexit.unregister(self.close)
             shutil.rmtree(self._root, ignore_errors=True)
 
@@ -676,8 +833,10 @@ class HostedStack:
 
     def apply(self, op: Op) -> Reply | None:
         kind = op.get("op")
-        if isinstance(kind, str) and kind in RUNTIME_OPS:
-            return Reply(0, "unsupported", {"reason": RUNTIME_REASON})
+        runtime = self._live().seats
+        runtime.note(op)
+        if runtime.owns(op):
+            return runtime.apply(op)
         owned: dict[str, Callable[[Run, Op], Reply]] = {
             "uplink_capture": self._capture,
             "sock_call": self._sock_call,
@@ -707,7 +866,7 @@ class HostedStack:
         bearer = self._bearers.get(actor, "")
         if not actor.startswith("machine:") or not bearer:
             return self._stream_refusal(bearer)
-        found = run.uplink.captured(actor.removeprefix("machine:"), key)
+        found = run.links.captured(actor.removeprefix("machine:"), key)
         return Reply(404, "no_command") if found is None else Reply(200, "command", found)
 
     def _stream_refusal(self, bearer: str) -> Reply:
@@ -739,7 +898,7 @@ class HostedStack:
         if declared:
             request["caller_ask_id"] = declared
         reply = run.home.call(fleet, request, actor if actor in SOCK_PEERS else "unknown")
-        run.uplink.sync()
+        run.links.sync()
         result, word = vc.as_str(reply.get("result")), vc.as_str(reply.get("error"), "rejected")
         if reply.get("ok") is True:
             return Reply(200, result or "ok", reply)
@@ -768,7 +927,7 @@ class HostedStack:
             raise RefusedError(400, "bad_request")
         if reply.get("ok") is not True:
             return Reply(409, vc.as_str(reply.get("error"), "rejected"), reply)
-        run.uplink.sync()
+        run.links.sync()
         faults = [vc.as_dict(item) for item in vc.as_list(reply.get("errors"))]
         fault = next((item for item in faults if item.get("file") == name), None)
         if fault is not None:
@@ -790,7 +949,7 @@ class HostedStack:
             if word == "unknown_ask" or "CARD_UNKNOWN_TASK" in codes:
                 return Reply(404, "unknown_ask", refused.reply)
             return Reply(422 if word == "card_lint_failed" else 409, word, refused.reply)
-        run.uplink.sync()
+        run.links.sync()
         return Reply(200, "rotated", {"rev": rev})
 
     def _clock_advance(self, run: Run, op: Op) -> Reply:
@@ -800,7 +959,7 @@ class HostedStack:
         if op.get("same_sweep") is not True:
             run.app.v2.bots.sweep()
         self._clock.advance(seconds)
-        run.uplink.sync(force=True)
+        run.links.sync()
         run.app.v2.bots.sweep()
         self._settle(run)
         with self._refresh:
@@ -813,7 +972,7 @@ class HostedStack:
             raise RefusedError(400, "bad_request")
         if state == "offline":
             self._clock.advance(1)
-        run.uplink.link(uid, vc.as_str(state))
+        run.links.link(uid, vc.as_str(state))
         if state == "offline":
             run.app.v2.hub.close(uid)
             deadline = time.monotonic() + SETTLE_SECONDS
@@ -835,7 +994,7 @@ class HostedStack:
                 for held in run.app.v2.store.pending_commands()
                 if held.fence is not None
                 and held.expires_at_unix <= now
-                and run.uplink.waits_for(held.machine_uid, held.request_key)
+                and run.links.waits_for(held.machine_uid, held.request_key)
             ]
             if not late:
                 return
@@ -894,6 +1053,10 @@ class HostedStack:
             run.updates.check_once()
         shown = next((message for message in self._thread(seat) if message.get("id") == msg_id), None)
         if shown is None or shown.get("from") != "bot":
+            known = [vc.as_str(message.get("id")) for message in self._thread(seat) if message.get("from") == ACCOUNT]
+            word = self._shop.cards.bot_chat_refusal(document, known)
+            if isinstance(word, str) and word in REFUSAL_STATUS:
+                return Reply(REFUSAL_STATUS[word], word, {"msg_id": msg_id, "reason": "the home refuses this mail"})
             return Reply(403, "forbidden", {"msg_id": msg_id, "reason": "the home does not show this mail"})
         held = [vc.as_dict(item).get("sha256") for item in vc.as_list(shown.get("attachments"))]
         return Reply(
@@ -927,12 +1090,12 @@ class HostedStack:
     def observe(self) -> dict[str, JSON]:
         run = self._live()
         with contextlib.suppress(*QUIET):
-            run.uplink.sync()
+            run.links.sync()
         self._settle(run)
         store = run.app.v2.store
         pending: dict[str, JSON] = {}
         run.keys.update(held.request_key for held in store.pending_commands())
-        run.keys.update(run.uplink.keys())
+        run.keys.update(run.links.keys())
         for key in sorted(run.keys):
             receipt = store.receipt(key)
             pending[key] = None if receipt is None else receipt.answer_state
@@ -946,16 +1109,16 @@ class HostedStack:
             tokens[run.home.ledger_id(fleet)] = dict(held)
             secret.extend(held.values())
             decisions.extend(run.home.decisions(fleet))
-        seats: dict[str, JSON] = {seat: {"holders": [], "spool": [], "pty_writes": 0, "health": []} for seat in SEATS}
+        seats = run.seats.observe()
         return {
             "clock": int(self._clock()),
-            "snapshots": run.uplink.installed(),
+            "snapshots": run.links.installed(),
             "local": {
                 "seats": seats,
                 "pending": pending,
                 "hold_tokens": tokens,
                 "secrets": secret,
-                "sessions": run.uplink.sessions(),
+                "sessions": run.links.sessions(),
                 "decisions": decisions,
             },
         }
@@ -1077,7 +1240,11 @@ def run_checks(stack: HostedStack, checks: dict[str, JSON]) -> None:
     ) == ("rotated", 409, "hold_superseded", rotated.body.get("rev"), rotated.body.get("rev"))
 
     proof = "".join(vc.as_str(vc.as_dict(row).get("sha256")) for row in vc.as_list(fresh.get("proof"))[:1])
-    status, _, headers = captain.get(f"/captain/media/{proof}")
+    ask_key = vc.global_ask_key(ledger, vc.as_int(fresh.get("epoch")), "a42")
+    fetch: dict[str, JSON] = {"proofSha256": proof, "requestKey": "self-check-proof-1"}
+    status, reply = captain.post(f"/captain/asks/{ask_key}/fetch-proof", fetch)
+    checks["proof_fetched_by_uplink"] = (status, reply.get("answerState")) == (200, "applied")
+    status, _, headers = captain.get(f"/captain/media/{proof}?realm={vc.fleet_realm(ledger)}")
     checks["html_proof_inert"] = (
         status,
         headers.get("content-security-policy"),
@@ -1131,8 +1298,19 @@ def run_checks(stack: HostedStack, checks: dict[str, JSON]) -> None:
         ("bot", "the release", None, [sent_id]),
     ]
 
-    runtime = stack.apply({"op": "waiter_arm", "seat": "bot-a", "pid": 1}) or unowned
-    checks["runtime_ops_unsupported"] = runtime.code == "unsupported" and stack.apply({"op": "meta"}) is None
+    armed = stack.apply({"op": "waiter_arm", "seat": "bot-c", "pid": 7001}) or unowned
+    status, sent = captain.post("/captain/api/chat/bot-c/send", {"text": "Are you there?", "clientId": "self-check-2"})
+    asked = vc.as_str(sent.get("id"))
+    wake = stack.apply({"op": "waiter_wake", "seat": "bot-c"}) or unowned
+    turn = stack.apply({"op": "runtime_turn", "seat": "bot-c"}) or unowned
+    rows = [vc.as_dict(row) for row in vc.as_list(captain.get("/captain/api/chat/bot-c")[1].get("messages"))]
+    states = [vc.dig(row, "receipt", "state") for row in rows if row.get("id") == asked]
+    checks["seat_runtime_wakes_and_reads"] = (
+        status == 200
+        and (armed.code, wake.body.get("line"), turn.body.get("read"), states)
+        == ("armed", "qd: 1 new (1 urgent)", [asked], ["read"])
+        and stack.apply({"op": "meta"}) is None
+    )
 
 
 def self_check() -> dict[str, JSON]:

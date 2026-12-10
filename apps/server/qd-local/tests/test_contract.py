@@ -98,12 +98,14 @@ class StaticTest(ContractCase):
 
     def test_error_codes_carry_the_contract_status(self) -> None:
         errors = self.contract["errors"]
+        self.home.say("bot-a", "one", "k1")
         seen = {
             "session": self.home.call("GET", "/captain/api/meta", session=False),
             "not_found": self.home.call("GET", "/captain/media/" + "0" * 64),
             "misdirected": self.home.raw("GET", "/", [("Host", "example.test")]),
             "forbidden": self.home.call("GET", "/captain/api/meta", headers={"Sec-Fetch-Site": "cross-site"}),
             "bad_request": self.home.call("PUT", "/captain/api/preferences", {"theme": "blue"}),
+            "key_conflict": self.home.call("POST", "/captain/api/chat/bot-a/send", {"text": "two", "clientId": "k1"}),
             "too_large": self.home.call(
                 "PUT",
                 "/captain/api/preferences",

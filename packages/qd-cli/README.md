@@ -28,7 +28,7 @@ More folders appear beside these the first time a seat talks to a home store tha
 | `refused/` | Items the home store refused for good. A refused reply answers nothing: the Captain message stays owed |
 | `unsent/` | Hosted store only: one empty marker per mail copy the mail server took into Sent and then refused to deliver. A marked copy never counts as delivered; the next send moves it out of Sent and mails the reply again |
 
-A reply in `queue/` writes its `reply` and `answer` journal lines only when the home store accepts it. A reply saved with no such home store goes to `outbox/` and is journaled at once, as before.
+A reply in `queue/` writes its `reply` and `answer` journal lines only when the home store accepts it. A reply saved with no such home store goes to `outbox/` and is journaled at once, as before. The local home store refuses a client id it already holds for a different reply (`key_conflict`), and a reply whose `answers` names anything but a Captain message of the seat's own thread; both move to `refused/`. A token the local home store does not take (`forbidden`) is a setup fault, not a refusal: the item stays queued and the pass ends as if the store did not answer.
 
 ## Choosing the seat
 
@@ -41,7 +41,7 @@ Every command takes `--seat <id>` and `--seat-dir <path>`. Without them it reads
 | `QD_SEATS_DIR` | The folder that holds seat directories; default `~/.quarterdeck/seats` |
 | `QD_HOME_DIR` | A folder that stands in for the home store: `to-seat/` and `from-seat/` |
 | `QD_OWNER_PID`, `QD_OWNER_START` | The runtime process, when the hook cannot find it by walking up from its own process |
-| `QD_HOME_SOCK` | The local home store's `seat.sock` |
+| `QD_HOME_SOCK`, `QD_BOT_TOKEN_FILE` | The local home store's `seat.sock` and the private file (mode 0600) with the seat's token. The store answers that token once, when the seat is first registered on the socket, and `qd` sends it with every request. `QD_HOME_SOCK` without `QD_BOT_TOKEN_FILE` is refused with exit `2` |
 | `QD_HOME_URL`, `QD_BOT_TOKEN_FILE` | The hosted home store's origin and the private file with the seat's token |
 | `QD_JMAP_SESSION_URL`, `QD_JMAP_KEY_FILE`, `QD_CAPTAIN` | The hosted mail session, the private file with its key, and the Captain's account name or address. All three are needed with `QD_HOME_URL`; there is no default Captain |
 | `QD_PUSH_TIER` | The wake tier for `qd inbox`: `A`, `B` or `C` |
@@ -55,7 +55,7 @@ The home store is picked in this order: `--home-dir` or `QD_HOME_DIR`, then `QD_
 | `qd seat init` | Creates the seat directory |
 | `qd seat arm` | The waiter. Prints `qd: N new (U urgent)` and exits when something waits. Prints `ALREADY_ARMED` when a waiter for this `gen` holds the lock. Exits `75` when it cannot take the lock in 1.5 s. At startup, when the process in `owner` is gone, it takes the live runtime it runs under as the new owner and bumps `gen`; with no live runtime it prints `OWNER_STALE` on standard error and exits `2` |
 | `qd seat hook <Event>` | Runs one hook: `SessionStart`, `PreInvocation`, `PostInvocation` or `Stop`. Reads the payload on standard input and prints the reply as JSON |
-| `qd seat status` | Prints seat health as JSON: `up`, `down`, `unconfirmed` or `restarting` |
+| `qd seat status` | Prints seat health as JSON: `up`, `down`, `unconfirmed` or `restarting`. While the waiter is `down` it also names the command that brings it back, in `recovery`: `qd seat arm --seat <seat id>`; otherwise `recovery` is `null` |
 | `qd seat enqueue` | Publishes one message into `spool/`; the local bridge for `sfleet` and for tests |
 | `qd seat grace` | Starts a planned restart window and bumps `gen`; `--clear` ends it |
 | `qd seat flush` | Sends what waits in `queue/` to the local seat socket or the hosted store and leaves `outbox/` alone. It takes the same turn lock as every other delivery pass, so an item goes out once. Exits `1` while something still waits or the home store does not answer |

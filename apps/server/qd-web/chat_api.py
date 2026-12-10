@@ -19,6 +19,7 @@ import application
 import approval_app
 import approval_security
 import cards
+import qd_jmap
 
 ET = ZoneInfo("America/New_York")
 COOKIE = "__Host-qd-approval"
@@ -92,7 +93,7 @@ class MailBoundary:
         _trace: TracebackType | None,
     ) -> None:
         if isinstance(error, Exception) and not isinstance(
-            error, (cards.CardRefusedError, approval_security.ApprovalRefusedError)
+            error, (cards.CardRefusedError, approval_security.ApprovalRefusedError, qd_jmap.KeyConflict)
         ):
             raise ChatMailFailedError(self._message) from None
 
@@ -137,6 +138,8 @@ class ChatApi:
             return ChatApi._response(422, {"error": "forward"})
         if isinstance(error, cards.ChatAttachmentRefusedError):
             return ChatApi._response(422, {"error": "attachment"})
+        if isinstance(error, qd_jmap.KeyConflict):
+            return ChatApi._response(409, {"error": "key_conflict"})
         if isinstance(error, ChatMailFailedError):
             return ChatApi._response(502, {"error": "mail"})
         return application.CardApplication._failure(error)
