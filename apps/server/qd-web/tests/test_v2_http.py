@@ -70,6 +70,8 @@ class Gate:
 class HostedCase(unittest.TestCase):
     signing = True
 
+    bots: tuple[str, ...] = ("bot-b", "bot-c")
+
     def new_gate(self) -> Any:
         return Gate(self.clock)
 
@@ -81,7 +83,7 @@ class HostedCase(unittest.TestCase):
         for name, data in chat.FILES.items():
             (site / name).write_bytes(data)
         self.bots_path = self.root / "chat-bots.json"
-        chat.write_bots(self.bots_path, ("bot-b", "bot-c"), at=int(self.clock.now))
+        chat.write_bots(self.bots_path, self.bots, at=int(self.clock.now))
         self.mail = r3.R3Mail()
         self.gate = self.new_gate()
         environment: dict[str, str] = {}
@@ -709,6 +711,18 @@ class SeatChatRouteTests(HostedCase):
             self.assertEqual((status, body), (422, {"error": "attachment"}))
         self.assertEqual(len(self.mail.send_calls), 1)
 
+    def test_the_attachment_shape_of_the_contract_is_taken_as_it_is(self) -> None:
+        data = b"notes from bot-b\n"
+        contract = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "mime": "text/plain; charset=utf-8",
+            "size": len(data),
+            "name": "notes.txt",
+        }
+        self.assertEqual(self.upload("bot-b", data), contract)
+        status, sent = self.send("bot-c", attachments=[contract])
+        self.assertEqual((status, sent["attachments"]), (200, [contract]))
+
     def test_a_forward_carries_where_the_message_came_from(self) -> None:
         held = self.upload("bot-b", b"notes from bot-b\n")
         source = self.say(
@@ -794,6 +808,65 @@ class SeatChatRouteTests(HostedCase):
             reply = self.send("bot-c", clientId="client-2", **fields)
             self.assertEqual(reply, (422, {"error": "forward"}))
         self.assertEqual(len(self.mail.send_calls), 1)
+
+
+class FleetQuoteTests(HostedCase):
+    bots = ("bot-a", "bot-b", "bot-c")
+
+    def setUp(self) -> None:
+        super().setUp()
+        support.enrol(self.store, "m-1")
+        self.store.ingest_snapshot("m-1", "nonce-one", support.snapshot(5))
+
+    def send(self, client: str, card_id: str, version: Any) -> Any:
+        body = {
+            "text": "About this hold",
+            "clientId": client,
+            "csrf": "t",
+            "quote": {"cardId": card_id, "version": version},
+        }
+        return self.handle("POST", "/captain/api/chat/bot-a/send", body)
+
+    def shown(self) -> Any:
+        return [message["quote"] for message in self.thread("bot-a")["messages"]]
+
+    def test_a_fleet_card_is_quoted_to_its_commander_and_the_quote_is_kept(self) -> None:
+        quote = {"cardId": support.CARD_ID, "version": 3}
+        self.assertEqual(self.store.card(support.CARD_ID)["rev"], 3)
+        status, sent = self.send("client-1", support.CARD_ID, 3)
+        self.assertEqual((status, sent["text"]), (200, "About this hold"), sent)
+        recipient, _, body, _ = self.mail.send_calls[0]
+        self.assertEqual((recipient, json.loads(body)["quote"]), ("bot-a", quote))
+        self.assertEqual(self.shown(), [quote])
+        self.store.ingest_snapshot("m-1", "nonce-one", support.snapshot(6, asks=[]))
+        self.assertIsNone(self.store.card(support.CARD_ID))
+        self.assertEqual(self.shown(), [quote])
+        self.store.drop_projection()
+        self.assertEqual(self.shown(), [quote])
+        self.assertEqual(self.send("client-2", support.CARD_ID, 3), (422, {"error": "quote"}))
+
+    def test_an_earlier_revision_of_a_fleet_card_can_be_quoted(self) -> None:
+        status, _ = self.send("client-1", support.CARD_ID, 2)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.shown(), [{"cardId": support.CARD_ID, "version": 2}])
+
+    def test_a_later_revision_or_an_unknown_fleet_card_is_not_quoted(self) -> None:
+        unknown = support.CARD_ID.replace("card-a42-3", "card-a99-1")
+        other_epoch = support.CARD_ID.replace(":3:", ":4:")
+        cases = (
+            (support.CARD_ID, 4),
+            (support.CARD_ID, 0),
+            (support.CARD_ID, True),
+            (unknown, 1),
+            (other_epoch, 3),
+            ("fleet:not-a-ledger:3:card-a42-3", 3),
+        )
+        for number, (card_id, version) in enumerate(cases):
+            with self.subTest(card_id=card_id, version=version):
+                reply = self.send(f"client-{number}", card_id, version)
+                self.assertEqual(reply, (422, {"error": "quote"}))
+        self.assertEqual(self.mail.send_calls, [])
+        self.assertEqual(self.shown(), [])
 
 
 if __name__ == "__main__":

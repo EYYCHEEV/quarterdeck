@@ -30,6 +30,7 @@ LEDGER_STATES = (
 )
 TERMINAL_STATES = frozenset({"applied", "superseded", "already_resolved", "expired", "voided", "rejected"})
 SETTLING_STATES = TERMINAL_STATES | {"unverifiable"}
+RESOLVING_STATES = frozenset({"applied", "already_resolved"})
 FENCED_KINDS = frozenset({"card_resolve", "rank_edit"})
 FETCH_KIND = "fetch_proof"
 COMMAND_KINDS = FENCED_KINDS | {FETCH_KIND}
@@ -159,8 +160,8 @@ STATE_SCHEMA = (
         "CREATE TABLE IF NOT EXISTS answer_receipts("
         "request_key TEXT PRIMARY KEY, command_kind TEXT NOT NULL, "
         "ledger_id TEXT NOT NULL, epoch INTEGER NOT NULL, ask_id TEXT NOT NULL, "
-        "raw_card_id TEXT, payload_sha256 TEXT NOT NULL, answer_state TEXT NOT NULL, "
-        "detail_json TEXT NOT NULL, recorded_at_unix INTEGER NOT NULL) STRICT"
+        "raw_card_id TEXT, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL, "
+        "answer_state TEXT NOT NULL, detail_json TEXT NOT NULL, recorded_at_unix INTEGER NOT NULL) STRICT"
     ),
     (
         "CREATE TABLE IF NOT EXISTS preferences("
@@ -204,6 +205,7 @@ PENDING_SELECT = (
 )
 
 Notify = Callable[[str, dict[str, object]], None]
+AnswerKey = tuple[str, int, str, int, str]
 
 
 class StoreRefusedError(ValueError):
@@ -806,7 +808,7 @@ class V2Store:
 
     def fence_machine(self, machine_uid: str) -> dict[str, object]:
         now = self._now()
-        voided: list[str] = []
+        disowned: list[str] = []
         with self._write_state() as state:
             known = state.execute("SELECT 1 FROM machines WHERE machine_uid = ?", (machine_uid,)).fetchone()
             if known is None:
@@ -835,7 +837,7 @@ class V2Store:
                     "DELETE FROM ledger_claimers WHERE ledger_id = ? AND machine_uid = ?",
                     (ledger_id, heir),
                 )
-                voided.extend(self._void_commands(state, ledger_id, now))
+                disowned.extend(self._disown_commands(state, ledger_id, now))
             released = state.execute(
                 "SELECT COUNT(*) FROM ledger_claimers c WHERE c.machine_uid = ?1 "
                 "AND NOT EXISTS (SELECT 1 FROM ledger_claimers o "
@@ -843,8 +845,8 @@ class V2Store:
                 (machine_uid,),
             ).fetchone()[0]
             state.execute("DELETE FROM ledger_claimers WHERE machine_uid = ?", (machine_uid,))
-        for request_key in voided:
-            self._emit("answer", {"requestKey": request_key, "answerState": "voided"})
+        for request_key in disowned:
+            self._emit("answer", {"requestKey": request_key, "answerState": "unverifiable"})
         self._emit("fleets", {})
         return {
             "machineUid": machine_uid,
@@ -983,7 +985,7 @@ class V2Store:
             if decision.outcome in ("bind", "refresh", "advance"):
                 fences = self._due_fences(state, ledger_id, now, new_session)
         installing = decision.outcome in ("bind", "advance") or (
-            decision.outcome == "refresh" and self._installed(ledger_id) != (epoch, seq, digest)
+            decision.outcome == "refresh" and self._installed(ledger_id) != (machine_uid, epoch, seq, digest)
         )
         if installing:
             self._install(machine_uid, snapshot, now)
@@ -1031,14 +1033,14 @@ class V2Store:
             )
         return tuple(_loaded(row[1]) for row in due)
 
-    def _installed(self, ledger_id: str) -> tuple[int, int, str] | None:
+    def _installed(self, ledger_id: str) -> tuple[str, int, int, str] | None:
         rows = self._projection_rows(
-            "SELECT epoch, seq, digest FROM fleet_snapshots WHERE ledger_id = ?",
+            "SELECT machine_uid, epoch, seq, digest FROM fleet_snapshots WHERE ledger_id = ?",
             ledger_id,
         )
         if not rows:
             return None
-        return int(str(rows[0][0])), int(str(rows[0][1])), str(rows[0][2])
+        return str(rows[0][0]), int(str(rows[0][1])), int(str(rows[0][2])), str(rows[0][3])
 
     def _install(self, machine_uid: str, snapshot: Mapping[str, object], now: int) -> None:
         ledger_id = as_text(snapshot["ledger_id"])
@@ -1112,7 +1114,7 @@ class V2Store:
     def _ledger_facts(self, binding: Binding, machine: str, now: float) -> tuple[str, dict[str, object] | None]:
         rows = self._projection_rows(
             "SELECT epoch, seq, digest, fleet, lifecycle, grace_until, "
-            "commander_json FROM fleet_snapshots WHERE ledger_id = ?",
+            "commander_json, machine_uid FROM fleet_snapshots WHERE ledger_id = ?",
             binding.ledger_id,
         )
         installed: dict[str, object] | None = None
@@ -1129,11 +1131,12 @@ class V2Store:
                 "fleet": str(row[3]),
                 "commander": _loaded(row[6]),
             }
-            current = (int(str(row[0])), int(str(row[1])), str(row[2])) == (
-                binding.epoch,
-                binding.seq,
-                binding.digest,
-            )
+            current = binding.session_nonce is not None and (
+                str(row[7]),
+                int(str(row[0])),
+                int(str(row[1])),
+                str(row[2]),
+            ) == (binding.machine_uid, binding.epoch, binding.seq, binding.digest)
         fences = self._state_rows(
             "SELECT 1 FROM pending_commands WHERE ledger_id = ? AND fence_dispatched_at IS NOT NULL LIMIT 1",
             binding.ledger_id,
@@ -1172,26 +1175,30 @@ class V2Store:
         )
         return [str(row[0]) for row in rows]
 
-    def _answers(self) -> dict[tuple[str, int, str], dict[str, object]]:
-        found: dict[tuple[str, int, str], dict[str, object]] = {}
+    def _answers(self) -> dict[AnswerKey, dict[str, object]]:
+        found: dict[AnswerKey, dict[str, object]] = {}
+        ranks: dict[AnswerKey, tuple[bool, int, int, str]] = {}
         for row in self._state_rows(
-            "SELECT ledger_id, epoch, raw_card_id, request_key, command_kind, "
-            "created_at FROM pending_commands WHERE command_kind = 'card_resolve' "
-            "ORDER BY created_at"
+            "SELECT ledger_id, epoch, payload_json, request_key, command_kind, "
+            "'unknown', '{}', created_at, 1 FROM pending_commands "
+            "WHERE command_kind = 'card_resolve' UNION ALL "
+            "SELECT ledger_id, epoch, payload_json, request_key, command_kind, "
+            "answer_state, detail_json, recorded_at_unix, 0 FROM answer_receipts "
+            "WHERE command_kind = 'card_resolve'"
         ):
-            found[(str(row[0]), int(str(row[1])), str(row[2]))] = {
-                "requestKey": row[3],
-                "commandKind": row[4],
-                "answerState": "unknown",
-                "detail": {},
-                "at": row[5],
-            }
-        for row in self._state_rows(
-            "SELECT ledger_id, epoch, raw_card_id, request_key, command_kind, "
-            "answer_state, detail_json, recorded_at_unix FROM answer_receipts "
-            "WHERE command_kind = 'card_resolve' ORDER BY recorded_at_unix"
-        ):
-            found[(str(row[0]), int(str(row[1])), str(row[2]))] = {
+            payload = _loaded(row[2])
+            key = (
+                str(row[0]),
+                int(str(row[1])),
+                as_text(payload["raw_card_id"]),
+                as_int(payload["rev"]),
+                as_text(payload["offer_hash"]),
+            )
+            rank = (row[5] in RESOLVING_STATES, int(str(row[7])), int(str(row[8])), str(row[3]))
+            if key in ranks and rank < ranks[key]:
+                continue
+            ranks[key] = rank
+            found[key] = {
                 "requestKey": row[3],
                 "commandKind": row[4],
                 "answerState": row[5],
@@ -1280,7 +1287,7 @@ class V2Store:
         label: str,
         state: str,
         installed: dict[str, object],
-        answers: dict[tuple[str, int, str], dict[str, object]],
+        answers: dict[AnswerKey, dict[str, object]],
         granted: set[tuple[str, str]],
         asks: list[dict[str, object]],
         cards: list[dict[str, object]],
@@ -1350,7 +1357,7 @@ class V2Store:
             if card is None or card_id is None:
                 continue
             raw_card_id = as_text(card["raw_card_id"])
-            answer = answers.get((ledger_id, epoch, raw_card_id))
+            answer = answers.get((ledger_id, epoch, raw_card_id, as_int(card["rev"]), as_text(card["offer_hash"])))
             proofs = card["proof"]
             realm = f"fleet:{ledger_id}"
             cards.append(
@@ -1386,7 +1393,7 @@ class V2Store:
                     "answer": answer,
                 }
             )
-            if ask["waiting_on"] == "captain" and answer is None:
+            if ask["waiting_on"] == "captain" and (answer is None or answer["answerState"] not in RESOLVING_STATES):
                 actionable += 1
                 queue.append(
                     {
@@ -1537,7 +1544,7 @@ class V2Store:
         at: int,
     ) -> None:
         state.execute(
-            "INSERT OR IGNORE INTO answer_receipts VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO answer_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
                 pending.request_key,
                 pending.command_kind,
@@ -1546,6 +1553,7 @@ class V2Store:
                 pending.ask_id,
                 pending.raw_card_id,
                 pending.payload_sha256,
+                canonical_json(pending.payload),
                 answer_state,
                 canonical_json(dict(detail)),
                 at,
@@ -1556,14 +1564,14 @@ class V2Store:
             (pending.request_key,),
         )
 
-    def _void_commands(self, state: sqlite3.Connection, ledger_id: str, now: int) -> list[str]:
+    def _disown_commands(self, state: sqlite3.Connection, ledger_id: str, now: int) -> list[str]:
         rows = state.execute(
             PENDING_SELECT + " WHERE ledger_id = ? AND fence_json IS NOT NULL ORDER BY created_at",
             (ledger_id,),
         ).fetchall()
         detail = {"reason": "owner_fenced"}
         for row in rows:
-            self._settle(state, self._pending(row), "voided", detail, now)
+            self._settle(state, self._pending(row), "unverifiable", detail, now)
         return [str(row[0]) for row in rows]
 
     def record_receipt(self, machine_uid: str, document: Mapping[str, object]) -> Receipt:
@@ -1596,6 +1604,24 @@ class V2Store:
                     raise StoreRefusedError("answer receipt is not for this machine")
                 self._settle(state, pending, answer_state, detail, self._now())
                 settled = True
+            else:
+                unverified = state.execute(
+                    "SELECT r.ledger_id FROM answer_receipts r JOIN ledger_bindings b "
+                    "ON b.ledger_id = r.ledger_id WHERE r.request_key = ? "
+                    "AND r.answer_state = 'unverifiable' AND b.machine_uid = ?",
+                    (request_key, machine_uid),
+                ).fetchone()
+                if (
+                    unverified is not None
+                    and answer_state in TERMINAL_STATES
+                    and document.get("ledger_id") == unverified[0]
+                ):
+                    state.execute(
+                        "UPDATE answer_receipts SET answer_state = ?, detail_json = ?, "
+                        "recorded_at_unix = ? WHERE request_key = ?",
+                        (answer_state, canonical_json(detail), self._now(), request_key),
+                    )
+                    settled = True
         receipt = self.receipt(request_key)
         if receipt is None:
             raise StoreRefusedError("answer receipt names no known command")

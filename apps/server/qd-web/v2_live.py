@@ -129,7 +129,6 @@ class CommandHub:
         *,
         opened: Callable[[], None],
         closed: Callable[[], None],
-        beat: Callable[[], None],
         keepalive: float = KEEPALIVE_SECONDS,
     ) -> Iterator[str]:
         stream: queue.SimpleQueue[str | None] = queue.SimpleQueue()
@@ -143,7 +142,6 @@ class CommandHub:
                 try:
                     text = stream.get(timeout=keepalive)
                 except queue.Empty:
-                    beat()
                     yield KEEPALIVE_FRAME
                     continue
                 if text is None:

@@ -25,6 +25,7 @@ QUIET_SECONDS = 3600
 TEXT_CHARS = 200_000
 ATTACHMENTS = 10
 NAME_CHARS = 255
+ATTACHMENT_SHAPES = ({"sha256", "name"}, {"sha256", "mime", "size", "name"})
 ENVELOPE_KEYS = {"seatId", "messageId", "from", "at", "textSha256"}
 
 
@@ -111,7 +112,7 @@ def checked_attachments(store: LocalStore, raw: object, realm: str | None) -> li
         raise RefusedError(400, "bad_request")
     kept: list[Json] = []
     for item in raw:
-        if not isinstance(item, dict) or set(item) != {"sha256", "name"}:
+        if not isinstance(item, dict) or set(item) not in ATTACHMENT_SHAPES:
             raise RefusedError(400, "bad_request")
         sha256, name = item["sha256"], label(item["name"], NAME_CHARS)
         if not isinstance(sha256, str) or media_rules.SHA256.fullmatch(sha256) is None:
@@ -120,6 +121,10 @@ def checked_attachments(store: LocalStore, raw: object, realm: str | None) -> li
             raise RefusedError(400, "bad_request")
         blob = store.blob(sha256)
         if blob is None or not store.has_grant(sha256, realm):
+            raise RefusedError(422, "attachment")
+        held = (blob.mime, blob.size_bytes)
+        claimed = (item["mime"], item["size"]) if "mime" in item else held
+        if claimed != held or type(claimed[1]) is not int:
             raise RefusedError(422, "attachment")
         kept.append({"sha256": sha256, "mime": blob.mime, "size": blob.size_bytes, "name": name})
     return kept

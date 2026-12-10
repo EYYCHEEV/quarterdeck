@@ -101,7 +101,7 @@ class ClaimedTwiceTests(StoreCase):
         self.store.fence_machine("m-2")
         self.assertEqual(self.store.ledger_status(LEDGER), "current")
 
-    def test_fencing_the_owner_hands_the_ledger_on_and_voids_its_open_commands(
+    def test_fencing_the_owner_hands_the_ledger_on_and_cannot_verify_its_open_commands(
         self,
     ) -> None:
         self.take(5)
@@ -113,9 +113,9 @@ class ClaimedTwiceTests(StoreCase):
         self.assertEqual((fenced["movedLedgers"], fenced["releasedLedgers"]), (1, 0))
         self.assertEqual(self.store.owner(LEDGER), "m-2")
         self.assertEqual(self.store.pending_commands(), [])
-        voided = self.store.receipt("req-0001")
-        self.assertEqual((voided.answer_state, voided.detail), ("voided", {"reason": "owner_fenced"}))
-        self.assertIn(("answer", {"requestKey": "req-0001", "answerState": "voided"}), self.heard)
+        held = self.store.receipt("req-0001")
+        self.assertEqual((held.answer_state, held.detail), ("unverifiable", {"reason": "owner_fenced"}))
+        self.assertIn(("answer", {"requestKey": "req-0001", "answerState": "unverifiable"}), self.heard)
         refreshed = self.take(5, machine="m-2", nonce="nonce-two")
         self.assertEqual(
             (refreshed.outcome, refreshed.fences, refreshed.ledger_state),
@@ -512,6 +512,167 @@ class QueueTests(StoreCase):
         self.assertEqual(
             [(entry["kind"], entry["cardId"].rsplit(":", 1)[-1]) for entry in queue],
             [("fleet", "card-a42-3"), ("seat", "card-bot-b-7"), ("fleet", "card-a7-3")],
+        )
+
+
+class HandoverTests(StoreCase):
+    def hand_over(self) -> None:
+        self.take(5)
+        support.record(self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30)
+        self.take(5, machine="m-2", nonce="nonce-two")
+        self.store.fence_machine("m-1")
+
+    def said(self, state: str) -> bool:
+        return ("answer", {"requestKey": "req-0001", "answerState": state}) in self.heard
+
+    def test_a_command_sent_to_the_fenced_owner_is_never_called_voided_by_the_fence(self) -> None:
+        self.hand_over()
+        self.assertEqual(self.store.receipt("req-0001").answer_state, "unverifiable")
+        self.assertEqual(self.store.fleets()["cards"][0]["answerState"], "unverifiable")
+        self.assertFalse(self.said("voided"))
+        with self.assertRaises(v2_store.StoreRefusedError):
+            self.store.record_receipt("m-1", support.answer_receipt("req-0001", "voided"))
+        self.assertEqual(self.store.receipt("req-0001").answer_state, "unverifiable")
+
+    def test_a_voided_receipt_from_the_ledger_settles_it_as_voided_for_good(self) -> None:
+        self.hand_over()
+        self.take(5, machine="m-2", nonce="nonce-two")
+        self.clock.now += 5
+        wrong = support.answer_receipt("req-0001", "voided", ledger_id=SIBLING)
+        self.assertEqual(self.store.record_receipt("m-2", wrong).answer_state, "unverifiable")
+        tombstone = self.store.record_receipt("m-2", support.answer_receipt("req-0001", "voided"))
+        self.assertEqual((tombstone.answer_state, tombstone.detail), ("voided", {}))
+        self.assertTrue(self.said("voided"))
+        card = self.store.fleets()["cards"][0]
+        self.assertEqual((card["answerState"], card["answer"]["at"]), ("voided", NOW + 5))
+        delayed = self.store.record_receipt("m-2", support.answer_receipt("req-0001", "applied"))
+        self.assertEqual(delayed.answer_state, "voided")
+
+    def test_a_receipt_the_new_owner_still_holds_replaces_cannot_verify(self) -> None:
+        self.hand_over()
+        kept = self.store.record_receipt("m-2", support.answer_receipt("req-0001", "applied"))
+        self.assertEqual(kept.answer_state, "applied")
+        again = self.store.record_receipt("m-2", support.answer_receipt("req-0001", "unverifiable"))
+        self.assertEqual(again.answer_state, "applied")
+
+    def test_a_fenced_owner_with_no_claimer_keeps_its_sent_command_unknown(self) -> None:
+        self.take(5)
+        support.record(self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30)
+        self.store.fence_machine("m-1")
+        self.assertIsNone(self.store.receipt("req-0001"))
+        self.assertEqual([held.request_key for held in self.store.pending_commands()], ["req-0001"])
+        self.assertEqual(self.store.fleets()["cards"][0]["answerState"], "unknown")
+        self.assertFalse(self.said("voided") or self.said("unverifiable"))
+
+    def test_a_handed_on_ledger_is_syncing_until_its_new_owner_sends_a_snapshot(self) -> None:
+        self.take(5)
+        self.take(5, machine="m-2", nonce="nonce-two")
+        self.store.fence_machine("m-1")
+        self.assertEqual(self.store.owner(LEDGER), "m-2")
+        self.assertEqual(self.store.ledger_status(LEDGER), "syncing")
+        fleets = self.store.fleets()
+        ledger = fleets["machines"][1]["ledgers"][0]
+        self.assertEqual((ledger["ledgerState"], ledger["actionableCount"]), ("syncing", 0))
+        self.assertFalse(fleets["queue"][0]["actionable"])
+        same = self.take(5, machine="m-2", nonce="nonce-two")
+        self.assertEqual((same.outcome, same.ledger_state), ("refresh", "current"))
+        ledger = self.store.fleets()["machines"][1]["ledgers"][0]
+        self.assertEqual((ledger["ledgerState"], ledger["actionableCount"]), ("current", 1))
+
+    def test_a_ledger_handed_back_waits_for_a_new_snapshot_from_its_first_owner(self) -> None:
+        self.take(5)
+        self.take(5, machine="m-2", nonce="nonce-two")
+        self.store.fence_machine("m-1")
+        support.enrol(self.store, "m-1")
+        self.take(5)
+        self.store.fence_machine("m-2")
+        self.assertEqual(self.store.owner(LEDGER), "m-1")
+        self.assertEqual(self.store.ledger_status(LEDGER), "syncing")
+        self.assertEqual(self.take(5).ledger_state, "current")
+
+
+class AnswerStateTests(StoreCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.take(5, asks=[support.ask("a42"), support.ask("a7", sort=(2, 1, 0, 10))])
+
+    def send(self, key: str, ask_id: str = "a42") -> None:
+        payload = dict(support.resolve_payload(), ask_id=ask_id, raw_card_id=f"card-{ask_id}-3")
+        support.record(self.store, "card_resolve", key, payload, int(self.clock.now) + 30)
+
+    def settle(self, key: str, state: str, ask_id: str = "a42", **detail: Any) -> None:
+        self.send(key, ask_id)
+        receipt = support.answer_receipt(key, state, ask_id=ask_id, raw_card_id=f"card-{ask_id}-3", detail=detail)
+        self.store.record_receipt("m-1", receipt)
+
+    def shown(self, ask_id: str = "a42") -> tuple[Any, bool, int]:
+        fleets = self.store.fleets()
+        card_id = f"fleet:{LEDGER}:3:card-{ask_id}-3"
+        card = next(card for card in fleets["cards"] if card["id"] == card_id)
+        queued = card_id in [entry["cardId"] for entry in fleets["queue"]]
+        return card, queued, fleets["machines"][0]["ledgers"][0]["actionableCount"]
+
+    def test_a_superseded_answer_does_not_follow_the_card_to_its_next_revision(self) -> None:
+        self.settle("req-0001", "superseded", current_rev=4)
+        card, queued, count = self.shown()
+        self.assertEqual((card["rev"], card["answerState"], queued, count), (3, "superseded", True, 2))
+        revised = dict(support.ask("a42"), card=dict(support.card("a42"), rev=4))
+        self.take(6, asks=[revised, support.ask("a7", sort=(2, 1, 0, 10))])
+        card, queued, count = self.shown()
+        self.assertEqual(
+            (card["rev"], card["answerState"], card["answer"], queued, count),
+            (4, "pending", None, True, 2),
+        )
+
+    def test_an_answer_to_another_offer_of_the_same_revision_does_not_show(self) -> None:
+        self.settle("req-0001", "voided")
+        offer = "e" * 64
+        revised = dict(support.ask("a42"), card=dict(support.card("a42"), offer_hash=offer))
+        self.take(6, asks=[revised, support.ask("a7", sort=(2, 1, 0, 10))])
+        card, queued, _ = self.shown()
+        self.assertEqual((card["offerHash"], card["answerState"], queued), (offer, "pending", True))
+
+    def test_an_open_card_stays_in_the_queue_until_an_answer_resolves_it(self) -> None:
+        for number, state in enumerate(("voided", "unverifiable", "expired", "rejected", "superseded")):
+            with self.subTest(state):
+                self.clock.now += 1
+                self.settle(f"req-10{number:02d}", state, "a7")
+                card, queued, count = self.shown("a7")
+                self.assertEqual((card["answerState"], queued, count), (state, True, 2))
+        for number, state in enumerate(("applied", "already_resolved")):
+            with self.subTest(state):
+                self.setUp()
+                self.settle(f"req-20{number:02d}", state, "a7")
+                card, queued, count = self.shown("a7")
+                self.assertEqual((card["answerState"], queued, count), (state, False, 1))
+
+    def test_a_newer_retry_in_flight_is_not_hidden_by_an_older_receipt(self) -> None:
+        self.settle("req-0001", "voided")
+        self.clock.now += 10
+        self.send("req-0002")
+        card, queued, count = self.shown()
+        self.assertEqual(
+            (card["answerState"], card["answer"]["requestKey"], card["answer"]["at"], queued, count),
+            ("unknown", "req-0002", NOW + 10, True, 2),
+        )
+        receipt = support.answer_receipt("req-0002", "applied")
+        self.store.record_receipt("m-1", receipt)
+        card, queued, count = self.shown()
+        self.assertEqual(
+            (card["answerState"], card["answer"]["requestKey"], queued, count),
+            ("applied", "req-0002", False, 1),
+        )
+
+    def test_an_answer_that_resolved_the_card_is_not_hidden_by_a_later_attempt(self) -> None:
+        self.settle("req-0001", "applied")
+        self.clock.now += 10
+        self.send("req-0002")
+        self.clock.now += 10
+        self.settle("req-0003", "voided")
+        card, queued, count = self.shown()
+        self.assertEqual(
+            (card["answerState"], card["answer"]["requestKey"], queued, count),
+            ("applied", "req-0001", False, 1),
         )
 
 

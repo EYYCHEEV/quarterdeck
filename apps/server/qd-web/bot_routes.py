@@ -303,7 +303,6 @@ class BotRoutes:
             machine_uid,
             opened=lambda: store.stream_opened(machine_uid),
             closed=lambda: store.stream_closed(machine_uid),
-            beat=lambda: store.heard(machine_uid),
         )
 
     def sweep(self) -> None:

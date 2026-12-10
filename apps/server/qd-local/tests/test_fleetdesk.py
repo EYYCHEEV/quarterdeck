@@ -186,6 +186,18 @@ class ViewTest(DeskCase):
         counts = fleets["projects"][0]["counts"]
         self.assertEqual(counts, {"active": 1, "waiting": 6, "stalled": 0, "done": 0})
 
+    def test_asks_that_tie_on_the_tuple_are_ordered_by_their_own_id_before_the_ledger(
+        self,
+    ) -> None:
+        tied = [1, 1, -2, 1796847000]
+        self._project(asks=[support.ask("a42", held=self.card, sort=tied)], seq=11)
+        other = support.ask("a12", held=support.card("card-a12-1"), sort=tied)
+        document = support.snapshot(support.LEDGER_B, fleet="other", asks=[other])
+        support.write_projection(self.home.sfleet, "other", document)
+        self.home.fleet.tick()
+        order = [(entry["askId"].rsplit(":", 1)[-1], entry["ledgerId"]) for entry in self._fleets()["queue"]]
+        self.assertEqual(order, [("a12", support.LEDGER_B), ("a42", support.LEDGER_A)])
+
     def test_a_ledger_that_is_not_current_has_nothing_actionable(self) -> None:
         self._project(lifecycle="paused", seq=11)
         fleets = self._fleets()
@@ -429,12 +441,33 @@ class AnswerTest(DeskCase):
         reply = self._answer()
         self.assertEqual((reply.status, reply.json["answerState"]), (200, "unknown"))
         self.assertEqual(self._fleets()["cards"][0]["answerState"], "unknown")
-        self.assertEqual(self._fleets()["queue"], [])
+        self.assertEqual([entry["cardId"] for entry in self._fleets()["queue"]], [CARD_ID])
         self._plan({"result": "applied"})
         settled = self._answer()
         self.assertEqual(settled.json["answerState"], "applied")
         self.assertEqual(self.home.transport.calls[-1]["op"], "card_resolve_fence")
         self.assertEqual([call["op"] for call in self.home.transport.calls].count("card_resolve"), 1)
+
+    def test_an_open_card_stays_in_the_queue_until_an_answer_resolves_it(self) -> None:
+        results = (
+            ("voided", "voided"),
+            ("expired", "expired"),
+            ("refused_by_policy", "rejected"),
+        )
+        for number, (result, state) in enumerate(results):
+            with self.subTest(state):
+                self._plan({"result": result})
+                self._answer(key=f"request-key-3{number:03d}")
+                fleets = self._fleets()
+                ledger = fleets["machines"][0]["ledgers"][0]
+                self.assertEqual(fleets["cards"][0]["answerState"], state)
+                self.assertEqual([entry["cardId"] for entry in fleets["queue"]], [CARD_ID])
+                self.assertEqual((fleets["queue"][0]["actionable"], ledger["actionableCount"]), (True, 1))
+        self._plan({"result": "applied"})
+        self._answer(key="request-key-3999")
+        fleets = self._fleets()
+        self.assertEqual(fleets["queue"], [])
+        self.assertEqual(fleets["machines"][0]["ledgers"][0]["actionableCount"], 0)
 
     def test_a_pick_that_is_no_option_or_a_bad_field_is_refused(self) -> None:
         self.assertEqual(self._answer("Z").status, 400)

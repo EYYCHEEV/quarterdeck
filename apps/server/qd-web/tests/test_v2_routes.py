@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import importlib
 import io
@@ -6,6 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -632,17 +634,61 @@ class CaptainCommandTests(RouteCase):
     def test_after_the_owner_is_fenced_the_new_owner_takes_answers(self) -> None:
         self.verdict = None
         self.assertEqual(self.answer().payload["answerState"], "unknown")
-        support.enrol(self.store, "m-2")
+        other = support.enrol(self.store, "m-2")
         self.store.ingest_snapshot("m-2", "nonce-two", support.snapshot(5))
         fenced = self.ask("POST", "/captain/api/machines/m-1/fence", {"csrf": "t"})
         self.assertEqual(fenced.payload["movedLedgers"], 1)
         refreshed = self.store.ingest_snapshot("m-2", "nonce-two", support.snapshot(5))
         self.assertEqual((refreshed.fences, refreshed.ledger_state), ((), "current"))
+        self.assertEqual(self.answer().payload["answerState"], "unverifiable")
+        tombstone = support.answer_receipt("req-0001", "voided")
+        self.assertEqual(
+            self.bot("POST", "/bot/fleet/answer-receipt", other, tombstone).payload,
+            {"ok": True, "answerState": "voided"},
+        )
         self.assertEqual(self.answer().payload["answerState"], "voided")
         self.verdict = "applied"
         again = self.answer("req-0002")
         self.assertEqual(again.payload["answerState"], "applied")
         self.assertEqual([machine for machine, _ in self.sent], ["m-1", "m-2"])
+
+    def test_a_handed_on_ledger_takes_no_answer_until_its_new_owner_reports(self) -> None:
+        support.enrol(self.store, "m-2")
+        self.store.ingest_snapshot("m-2", "nonce-two", support.snapshot(5))
+        self.ask("POST", "/captain/api/machines/m-1/fence", {"csrf": "t"})
+        reply = self.refused(self.answer)
+        self.assertEqual(
+            (reply.status, reply.payload),
+            (409, {"error": "ledger_not_current", "ledgerState": "syncing"}),
+        )
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.store.pending_commands(), [])
+        same = self.store.ingest_snapshot("m-2", "nonce-two", support.snapshot(5))
+        self.assertEqual((same.outcome, same.ledger_state), ("refresh", "current"))
+        self.assertEqual(self.answer().payload["answerState"], "applied")
+        self.assertEqual([machine for machine, _ in self.sent], ["m-2"])
+
+
+class SilentMachineTests(RouteCase):
+    def state(self) -> tuple[str, str]:
+        machine = self.store.fleets()["machines"][0]
+        return machine["machineState"], machine["ledgers"][0]["ledgerState"]
+
+    def test_the_keepalives_the_server_sends_are_not_word_from_the_machine(self) -> None:
+        self.sync()
+        ticking = functools.partial(self.hub.frames, keepalive=0.01)
+        with mock.patch.object(self.hub, "frames", ticking):
+            frames = self.bots.commands(support.bearer_headers(self.machine))
+        self.addCleanup(frames.close)
+        self.assertEqual(next(frames), ": keepalive\n\n")
+        seen = [self.state()]
+        for seconds in (50, 150):
+            self.clock.now += seconds
+            self.assertEqual([next(frames), next(frames)], [": keepalive\n\n"] * 2)
+            seen.append(self.state())
+        self.assertEqual(seen, [("connected", "current"), ("stale", "stale"), ("offline", "offline")])
+        self.assertEqual(self.sync().payload["ledgerState"], "current")
+        self.assertEqual(self.state(), ("connected", "current"))
 
 
 class ReadOnlyTests(RouteCase):

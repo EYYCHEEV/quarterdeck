@@ -198,7 +198,7 @@ class FleetDesk:
                     continue
                 card_view = self._card_view(ask_view, snapshot, ask["card"])
                 cards.append(card_view)
-                if card_view["answerState"] != "pending":
+                if card_view["answerState"] in SETTLED:
                     continue
                 if ask["waiting_on"] != "captain":
                     continue
@@ -229,7 +229,7 @@ class FleetDesk:
         queue.sort(
             key=lambda entry: (
                 entry["sort"],
-                entry["askId"] or "",
+                (entry["askId"] or entry["cardId"]).rsplit(":", 1)[-1],
                 entry["ledgerId"] or "",
             )
         )

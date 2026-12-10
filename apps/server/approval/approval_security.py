@@ -424,6 +424,13 @@ _POST_ACTIVITY = frozenset(
 )
 _FRESH_POSTS = _POST_ACTIVITY - {"/captain/api/chat", DEVICE_SIGNOUT_PATH}
 _CARD_ACTION = re.compile(r"/captain/cards/[A-Za-z0-9][A-Za-z0-9-]{0,63}/(answer|comments)")
+_HOME_ACTION = re.compile(
+    r"/captain/(?:api/preferences"
+    r"|api/chat/[a-z][a-z0-9-]{0,31}/(?:send|forward)"
+    r"|api/machines/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/fence"
+    r"|cards/fleet:[0-9a-f-]{36}:[0-9]{1,9}:[A-Za-z0-9._-]{1,80}/answer"
+    r"|asks/[0-9a-f-]{36}:[0-9]{1,9}:[a-z0-9][a-z0-9_-]{0,28}/(?:rank|fetch-proof))"
+)
 _READ_METHODS = frozenset({"GET", "HEAD"})
 
 
@@ -444,7 +451,9 @@ def activity_allowed(method: str, path: str, headers: dict[str, str]) -> bool:
     if parsed.scheme or parsed.netloc or parsed.fragment:
         return False
     if method == "POST":
-        return parsed.path in _POST_ACTIVITY or _CARD_ACTION.fullmatch(parsed.path) is not None
+        return parsed.path in _POST_ACTIVITY or any(
+            action.fullmatch(parsed.path) is not None for action in (_CARD_ACTION, _HOME_ACTION)
+        )
     lowered = {name.lower(): value for name, value in headers.items()}
     return (
         method == "GET"

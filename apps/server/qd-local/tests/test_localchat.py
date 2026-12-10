@@ -400,6 +400,28 @@ class AttachmentTest(ChatCase):
             body = {"text": "x", "clientId": f"a{number}", "attachments": files}
             self.assertEqual(self._post("bot-b", "send", body).status, status)
 
+    def test_the_attachment_shape_of_the_contract_is_taken_when_it_matches_the_blob(self) -> None:
+        data = b"notes from bot-b\n"
+        contract = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "mime": "text/plain; charset=utf-8",
+            "size": len(data),
+            "name": "notes.txt",
+        }
+        self.assertEqual(self.home.upload("bot-a", data, "notes.txt")["sha256"], contract["sha256"])
+        body = {"text": "Hello", "clientId": "client-1", "attachments": [contract]}
+        reply = self._post("bot-b", "send", body)
+        self.assertEqual((reply.status, reply.json["attachments"]), (200, [contract]))
+        wrong: tuple[dict[str, Any], ...] = (
+            dict(contract, size=len(data) + 1),
+            dict(contract, size=float(len(data))),
+            dict(contract, mime="text/html"),
+        )
+        for number, attachment in enumerate(wrong):
+            body = {"text": "Hello", "clientId": f"client-9{number}", "attachments": [attachment]}
+            refused = self._post("bot-b", "send", body)
+            self.assertEqual((refused.status, refused.json), (422, {"error": "attachment"}))
+
     def test_a_bot_may_attach_only_what_its_own_realm_holds(self) -> None:
         blob = self.home.upload("bot-a", b"notes\n", "notes.txt")["sha256"]
         files = [{"sha256": blob, "name": "notes.txt"}]

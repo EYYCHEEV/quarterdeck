@@ -52,6 +52,9 @@ MAX_ATTACHMENTS = 8
 ATTACHMENT_KEYS = frozenset({"sha256", "mime", "size", "name"})
 ORIGIN_KEYS = frozenset({"seatId", "messageId", "from", "at", "textSha256"})
 DIGEST = re.compile(r"[0-9a-f]{64}")
+FLEET_CARD = re.compile(
+    r"fleet:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,9}:[A-Za-z0-9._-]{1,80}"
+)
 MIME = re.compile(r"[a-z0-9][a-z0-9.+-]{0,40}/[a-z0-9][a-z0-9.+-]{0,40}(?:; charset=utf-8)?")
 LIST_NUMBER = re.compile(r"^[ \t]*\d{1,9}[.)](?=\s|$)", re.MULTILINE)
 
@@ -1239,6 +1242,8 @@ class CardService:
         events: list[dict[str, Any]],
         index: dict[str, int],
         limit: int,
+        *,
+        stored: bool = False,
     ) -> tuple[str, dict[str, Any] | None] | None:
         if not isinstance(quote, dict):
             return None
@@ -1257,10 +1262,17 @@ class CardService:
             return "message", events[index[target]]
         if keys == {"cardId", "version"}:
             card, version = quote["cardId"], quote["version"]
-            entry = self._cards.get(card) if isinstance(card, str) else None
-            if entry is None or type(version) is not int or not 1 <= version <= entry["latest_rev"]:
+            if not isinstance(card, str) or type(version) is not int or version < 1:
                 return None
-            return "card", None
+            entry = self._cards.get(card)
+            if entry is not None:
+                return ("card", None) if version <= entry["latest_rev"] else None
+            if FLEET_CARD.fullmatch(card) is None:
+                return None
+            if stored:
+                return "card", None
+            held = None if self.receipts is None else self.receipts.card(card)
+            return ("card", None) if held is not None and version <= held["rev"] else None
         return None
 
     def _quote_shown(
@@ -1269,7 +1281,7 @@ class CardService:
         events: list[dict[str, Any]],
         index: dict[str, int],
     ) -> dict[str, Any] | None:
-        resolved = self._quote_resolve(quote, events, index, QUOTE_SHOWN)
+        resolved = self._quote_resolve(quote, events, index, QUOTE_SHOWN, stored=True)
         if resolved is None:
             return None
         kind, target = resolved
