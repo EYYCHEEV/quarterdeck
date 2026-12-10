@@ -245,22 +245,22 @@ class Handler(BaseHTTPRequestHandler):
                 request,
                 last_event_id=self.headers.get("Last-Event-ID"),
             )
-        except application.AuthenticationRequired:
+        except application.AuthenticationRequiredError:
             failure = application.CardApplication._response(
                 401,
                 {"error": "sign in required"},
             )
-        except approval_security.ApprovalRateLimited:
+        except approval_security.ApprovalRateLimitedError:
             failure = application.CardApplication._response(
                 429,
                 {"error": "request refused"},
             )
-        except approval_security.ApprovalRefused:
+        except approval_security.ApprovalRefusedError:
             failure = application.CardApplication._response(
                 403,
                 {"error": "request refused"},
             )
-        except cards.CardRefused:
+        except cards.CardRefusedError:
             failure = application.CardApplication._response(
                 400,
                 {"error": "request refused"},

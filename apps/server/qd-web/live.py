@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
@@ -20,7 +21,7 @@ class StateReader(Protocol):
 
 
 class LiveUpdates:
-    interval_seconds = 5
+    interval_seconds: float = 5
 
     def __init__(
         self,
@@ -43,6 +44,7 @@ class LiveUpdates:
         self._condition = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._publishing = threading.Lock()
 
     def check_once(self) -> bool:
         if self._gate is None:
@@ -55,9 +57,13 @@ class LiveUpdates:
         return False
 
     def _publish(self, payload: dict[str, Any]) -> bool:
+        with self._publishing:
+            return self._publish_now(payload)
+
+    def _publish_now(self, payload: dict[str, Any]) -> bool:
         if self._due is not None:
             self._due_at = self._due()
-        state = {
+        state: dict[str, Any] = {
             "cards": payload,
             "chats": self.service.chat_list(),
         }
@@ -91,6 +97,15 @@ class LiveUpdates:
         with self._condition:
             return self._payload
 
+    def bump(self) -> int:
+        with self._condition:
+            self.version += 1
+            self._condition.notify_all()
+            return self.version
+
+    def republish(self) -> bool:
+        with self._publishing:
+            return self._publish_now(self._payload)
 
     def events(self, *, after: int) -> Iterator[str]:
         if not isinstance(after, int) or isinstance(after, bool) or after < 0:
@@ -104,19 +119,15 @@ class LiveUpdates:
                     return
                 changed = self._chats_version > cursor
                 cursor = self.version
-                data = '{"cards":true,"chats":%s,"mail":true}' % (
-                    "true" if changed else "false"
-                )
+                data = '{"cards":true,"chats":%s,"mail":true}' % ("true" if changed else "false")
             yield f"id: {cursor}\nevent: refresh\ndata: {data}\n\n"
 
     def _run(self, wait_first: bool = False) -> None:
         if wait_first:
             self._stop.wait(self.interval_seconds)
         while not self._stop.is_set():
-            try:
+            with contextlib.suppress(Exception):
                 self.check_once()
-            except Exception:
-                pass
             self._stop.wait(self.interval_seconds)
 
     def start(self) -> None:
@@ -124,10 +135,8 @@ class LiveUpdates:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
-        try:
+        with contextlib.suppress(Exception):
             self.check_once()
-        except Exception:
-            pass
         with self._condition:
             self._thread = threading.Thread(
                 target=self._run,

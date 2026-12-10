@@ -264,7 +264,7 @@ class CardInboxTests(unittest.TestCase):
                 ("ANSWER: repo-lead-1 A", "account-user"),
             ],
         )
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.answer("repo-lead-1", 1, "C", "", now=now)
 
     def test_one_card_returns_latest_revision_and_its_whole_thread(self):
@@ -402,7 +402,7 @@ class CardInboxTests(unittest.TestCase):
         self.assertEqual(len(mail.sent), 3)
         for text in ("", None, 5):
             with self.subTest(text=text):
-                with self.assertRaises(cards.CardRefused):
+                with self.assertRaises(cards.CardRefusedError):
                     service.send_chat("bot-a", text, "request-empty")
         self.assertEqual(len(mail.sent), 3)
 
@@ -510,7 +510,7 @@ class CardInboxTests(unittest.TestCase):
             json.loads(mail.sent[-1][2])["clientId"],
             "request-4",
         )
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("unknown-bot")
 
     def test_first_screen_listing_is_bounded_and_marks_omitted_mail(self):
@@ -689,11 +689,11 @@ class ChatSetTests(unittest.TestCase):
             chat_bots=(("fern", None),),
         )
 
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("stranger")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("stranger", "Hi", "request-1")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("dale", "Hi", "request-1")
 
     def test_without_a_fresh_source_only_the_oversight_bot_is_allowed(self):
@@ -702,7 +702,7 @@ class ChatSetTests(unittest.TestCase):
         ids = [row["id"] for row in service.chat_list()]
 
         self.assertEqual(ids, ["bot-a"])
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("fern")
 
     def test_the_note_is_returned_only_for_the_bot_that_has_one(self):
@@ -718,7 +718,7 @@ class ChatSetTests(unittest.TestCase):
         self.assertEqual(service.chat("bot-a")["bot"], {"id": "bot-a"})
 
     def test_the_captains_own_account_name_cannot_be_a_chat_bot(self):
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             cards.CardService(
                 FakeMail(),
                 FixtureChecker(),
@@ -830,9 +830,9 @@ class ChatSourceTests(unittest.TestCase):
 
         source.names.discard("fern")
 
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("fern", "Hi", "request-2")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("fern")
         self.assertNotIn("fern", [row["id"] for row in service.chat_list()])
         service.send_chat("dale", "Hi", "request-3")
@@ -849,9 +849,9 @@ class ChatSourceTests(unittest.TestCase):
 
         self.assertNotIn("account-user", ids)
         self.assertIn("fern", ids)
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("account-user")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("account-user", "Hi", "request-1")
 
     def test_the_oversight_bot_is_allowed_when_the_source_is_empty(self):

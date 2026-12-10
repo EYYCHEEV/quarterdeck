@@ -23,7 +23,7 @@ class OriginPinFixTests(fixtures.RuntimeQdTests):
                 document = self.document()
                 document['publicOrigin'] = origin
                 self.config.write_text(json.dumps(document))
-                with self.assertRaises(fixtures.approval_security.ApprovalRefused):
+                with self.assertRaises(fixtures.approval_security.ApprovalRefusedError):
                     fixtures.server.load_runtime_config(self.config)
                 self.assertEqual(self.start(document), (2, []))
 
@@ -48,7 +48,7 @@ class OriginPinFixTests(fixtures.RuntimeQdTests):
             completed = application.handle(fixtures.approval_app.Request('GET', callback, headers, bytearray(), 'proxy.internal'))
             observed.append((started.status, query.get('redirect_uri'), completed.status, [call.get('redirect_uri') for call in transport.calls]))
 
-        with mock.patch.object(fixtures.server.sys, 'argv', ['server.py', '--config', str(self.config)]), mock.patch.object(fixtures.server.oidc, 'load_config', return_value=private), mock.patch.object(fixtures.server.oidc, 'GoogleTokenTransport', return_value=transport), mock.patch.object(fixtures.server.captain_auth, '_authority', None), mock.patch.object(fixtures.server, 'serve', side_effect=capture):
+        with mock.patch.object(fixtures.server.sys, 'argv', ['server.py', '--config', str(self.config)]), mock.patch.object(fixtures.server.oidc, 'load_config', return_value=private), mock.patch.object(fixtures.server.oidc, 'GoogleTokenTransport', return_value=transport), mock.patch.object(fixtures.server.captain_auth._Installed, "authority", None), mock.patch.object(fixtures.server, 'serve', side_effect=capture):
             status = fixtures.server.main()
         self.assertEqual(private.redirect_uri, private_callback)
         return status, observed

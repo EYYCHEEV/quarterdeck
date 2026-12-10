@@ -424,3 +424,585 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
     `qd_cli/seat_dir.py`: `SeatDir.list_outbox` lists only the envelopes whose `seat_id` is this
     seat's, so a reply or a receipt of another seat left in `outbox/` counts as invalid and is
     never recovered or flushed.
+
+# Hosted ledgers and hold tokens: TLA+ models to code mapping
+
+Two more models sit in this directory. They cover the hosted side that Component 4 added to this
+repository (`apps/server/qd-web`, `apps/server/qd-local`) and the `sfleet` writer it talks to.
+
+| File | Purpose |
+| --- | --- |
+| `HoldTokensAndOffline.tla` | One `one_way` ask, two card revisions, one Hosted request key and one competing local key: hold tokens, signed commands, void-only fences and receipts across an outage. |
+| `HoldTokensAndOffline.cfg` | 4 invariants (`NoOneWayWithoutFreshAuthorizedClick`, `NoApplyAfterVoidFence`, `IdempotentReceiptReplay`, `NoOfflineApprovalQueued`) and 1 liveness property (`EveryInFlightCommandEventuallySettles`). Deadlock checking is off. |
+| `HoldTokensAndOfflineBroken.tla` | Extends the model with one deliberate bug: an absent-key fence replies `voided` without committing the tombstone. |
+| `HoldTokensAndOfflineBroken.cfg` | Checks `NoApplyAfterVoidFence` only. TLC must fail on it. |
+| `CrossMachineLedger.tla` | Two sibling ledgers on one machine: which machine owns a ledger, snapshot ordering, projection rebuild, restart grace and one handoff. |
+| `CrossMachineLedger.cfg` | 5 invariants (`ExclusiveOwnerOrClaimedTwice`, `NoSilentRewindAccepted`, `NoDivergentDigestAccepted`, `ProjectionRebuildPreservesTerminalReceipts`, `SiblingLedgerIndependence`) and 1 liveness property (`HealthyProjectionEventuallyCatchesUp`). Deadlock checking is off. |
+| `CrossMachineLedgerBroken.tla` | Extends the model with one deliberate bug: the older-position fast path runs before the owner check. |
+| `CrossMachineLedgerBroken.cfg` | Checks `ExclusiveOwnerOrClaimedTwice` only. TLC must fail on it. |
+
+## 9. How to read the anchors
+
+The models follow the Master Spec (`quarterdeck-sfleet-spec.md`, Consolidation Rule 5 and Sections 5.1
+to 5.4, 8.1 and 8.2), which is not in this repository. Neither model runs the production code. Both
+broken modules inherit the base module's state, actions and fairness, and each changes one branch.
+
+Every row below cites `path:line`, the symbol on that line, and a substring quoted from that exact
+line. The substring is there so that an anchor can be found again after the file is reformatted.
+
+| Mark | Repository | Paths are relative to | Line numbers are those of |
+| --- | --- | --- | --- |
+| QD | Quarterdeck, this repository | the repository root | the commit that added this section |
+| SF | `sfleet` | the `sfleet` repository root | commit `f6ae8794f6516063ed0caad06451e5040f7f339f` (branch `feat/comp3-engine-signing-holds`) |
+
+Three names differ from the Master Spec text. The Quarterdeck refusal classes end in `Error`
+(`StoreRefusedError`, `RouteRefusedError`, `RefusedError`). The `sfleet` receipt logic is in
+`sfleet/db.py`; `sfleet/writer.py` only authenticates and dispatches. The hosted uplink, the client
+that would carry snapshots, commands and receipts between `sfleet` and `qd-web`, is not implemented
+in either repository, so every row that the Master Spec gives to `qd uplink` is marked ABSENT here
+(section 13).
+
+## 10. Model notes
+
+The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace them.
+
+`HoldTokensAndOffline`:
+
+- A signature value denotes successful verification of the intact typed bytes, not possession of a
+  private key. The hold token is attached outside those bytes.
+- `Resolve` and `Fence` each abstract one single-writer `BEGIN IMMEDIATE` transaction.
+- `ObserveResolve` reads the proposed commit and the pre-state. It does not authorize the commit. An
+  old `applied` receipt returned to a replay is not a commit.
+- `Fence`: a reconnect sends the stored fence even before the primary expires. Live-link recovery
+  sends it at expiry. No fence branch can apply a decision.
+- `HoldTokensAndOfflineBroken` has a single fault: an absent-key fence replies `voided` without
+  committing the tombstone, so a delayed signed primary can still see an absent key.
+
+`CrossMachineLedger`:
+
+- Ledgers A and B both start on machine `m1`. A exercises the snapshot faults and one handoff,
+  including a fenced same-UID restore. B is the healthy sibling. Stamps stand for canonical `fleet/1`
+  bytes with validated digests.
+- `Retired`: sender authentication supplies `machine_uid`. Fenced losing machines, and copies from
+  the acknowledged predecessor of a completed move, are retired.
+- `Receive`: `checkOwnerFirst` is `FALSE` only in the mutation control. Even there the independent
+  incident observer sees the authenticated competing claim.
+- `AdvanceA`: a normal stream update can install at once, or crash after the durable high-water
+  commit, which leaves exactly the previous projection until a resync.
+- `ProbeSnapshots`: one representative input from each ordered compare case. The lower owner packet
+  is either late in the active nonce or the first after a rotation.
+- `UpdateLink`: server-clock phases abstract the 45 s and 180 s limits and the SSE grace tests. Faults
+  affect the shared `m1`; `m2` also opens a fresh SSE link when it takes ownership.
+- `CrossMachineLedgerBroken` has a single fault: the older-position fast path runs before the owner
+  check and drops a bound ledger's lower-sequence claim from a second machine.
+
+## 11. `HoldTokensAndOffline`
+
+### 11.1 Variables
+
+| TLA+ name | Repo | `path:line` | Symbol | Unique substring | What it does |
+| --- | --- | --- | --- | --- | --- |
+| `card` (hold token) | SF | `sfleet/db.py:48` | `asks` table column | `hold_token TEXT,` | Stores the live hold token per ask. |
+| `card` (mint) | SF | `sfleet/engine.py:87` | `mint_hold_token` | `def mint_hold_token` | Issues `"ht_" + 48 hex`. |
+| `card` (mint) | SF | `sfleet/engine.py:107` | `hold` | `a.state, a.worker_state, a.hold_token = "blocked"` | Mints a fresh token each time an ask is held. |
+| `card` (rev, offer_hash, token) | SF | `sfleet/projection.py:614` | `current_offer` | `def current_offer(conn` | Builds the live offer: card rev, `offer_hash` and token. |
+| `card.hold_token` | SF | `sfleet/projection.py:630` | `current_offer` | `hold_token = ask["hold_token"]` | Reads the live token from the ask row. |
+| `card.offer_hash` | SF | `sfleet/projection.py:581` | `offer_hash` | `def offer_hash(public_card` | Hashes effect, options, proof, risk and what_changed. |
+| `card` (public/private split) | SF | `sfleet/projection.py:884` | `publish` | `_write_private(directory, TOKENS_FILE` | Writes the private 0600 `hold-tokens.json`. |
+| `card` (public/private split) | SF | `sfleet/projection.py:885` | `publish` | `_write_private(directory, PUBLIC_FILE` | Writes the public `fleet-1.json` (no token). |
+| `card` (moved) | SF | `sfleet/projection.py:881` | `publish` | `"tokens": [] if public["lifecycle"] == "moved"` | Blanks all tokens once the ledger is `moved`. |
+| `card.outcome` | SF | `sfleet/db.py:1217` | `_apply_card_resolve` | `result = cards.resolve_card_option(` | Performs the hold mutation. |
+| `card.outcome` | SF | `sfleet/db.py:1221` | `_apply_card_resolve` | `w.log_event(ask_id, "card_resolved", **marker)` | Records the resolution. |
+| `card.outcome` (read back) | SF | `sfleet/db.py:1113` | `_resolution_of` | `def _resolution_of` | Finds the prior resolver, for `already_resolved`. |
+| `card` (local token read) | QD | `apps/server/qd-local/fleetbridge.py:406` | `hold_token` | `def hold_token(fleet_dir` | Local desk reads the token for (raw_card_id, rev, offer_hash). |
+| `card` (local token read) | QD | `apps/server/qd-local/fleetbridge.py:409` | `hold_token` | `read_plain("hold-tokens.json"` | Reads `projection/hold-tokens.json` through a plain-file check. |
+| `card` (qd-web copy) | QD | `apps/server/qd-web/v2_store.py:189` | `PROJECTION_SCHEMA` (`fleet_cards`) | `rev INTEGER NOT NULL, offer_hash TEXT NOT NULL` | qd-web keeps rev and `offer_hash` only. It never holds a token. |
+| `now` (host) | SF | `sfleet/db.py:1249` | `_stale_command` | `now_utc, expires = time.time()` | Host clock for the expiry test. |
+| `now` (invalid clock is `-1`) | SF | `sfleet/db.py:1251` | `_stale_command` | `now_utc < MIN_HOST_CLOCK or expires <= now_utc` | A clock before 2020-09 or `expires <= now` returns `expired`. |
+| `now` (constant) | SF | `sfleet/db.py:925` | `MIN_HOST_CLOCK` | `MIN_HOST_CLOCK = 1_600_000_000` | Floor for a valid host clock. |
+| `now` (local TTL) | SF | `sfleet/cli.py:776` | `_resolve_option` | `expires_at_unix=int(time.time()) + 30` | Local resolve signs a 30 s expiry. |
+| `now` (hosted TTL) | QD | `apps/server/qd-web/captain_v2.py:251` | `CaptainRoutes._send` | `int(self._clock()) + v2_store.COMMAND_TTL` | Hosted expiry is server time plus 30 s. |
+| `now` (hosted TTL) | QD | `apps/server/qd-web/v2_store.py:43` | `COMMAND_TTL` | `COMMAND_TTL = 30` | The TTL constant. |
+| `now` (server clock) | QD | `apps/server/qd-web/v2_store.py:608` | `V2Store._now` | `def _now(self) -> int:` | Server clock used by all store writes. |
+| `now` (expiry bound) | SF | `sfleet/projection.py:52` | `MAX_EXPIRY_AHEAD_SECONDS` | `MAX_EXPIRY_AHEAD_SECONDS = 3600` | Envelopes expiring more than 1 h ahead are refused. |
+| `ledgerState` | QD | `apps/server/qd-web/v2_store.py:21` | `LEDGER_STATES` | `LEDGER_STATES = (` | The state vocabulary. |
+| `ledgerState` | QD | `apps/server/qd-web/v2_store.py:392` | `ledger_state` | `def ledger_state(` | Computes the state with a fixed precedence. |
+| `ledgerState` | QD | `apps/server/qd-web/v2_store.py:1153` | `V2Store.ledger_status` | `def ledger_status(self, ledger_id` | Reads the binding, machine state and projection, then calls `ledger_state`. |
+| `ledgerState` (machine) | QD | `apps/server/qd-web/v2_store.py:368` | `machine_state` | `def machine_state(` | Gives connected, syncing, stale or offline. |
+| `ledgerState` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:142` | `ledger_state` | `def ledger_state(facts` | Local desk's own, smaller state function. |
+| `pending` | QD | `apps/server/qd-web/v2_store.py:150` | `STATE_SCHEMA` (`pending_commands`) | `"CREATE TABLE IF NOT EXISTS pending_commands(` | Durable row per request key. |
+| `pending.fence_sig` | QD | `apps/server/qd-web/v2_store.py:155` | `pending_commands` | `"fence_sig TEXT, expires_at_unix INTEGER NOT NULL` | Stores the fence signature and the primary's expiry. |
+| `pending` (written) | QD | `apps/server/qd-web/v2_store.py:1508` | `V2Store.record_command` | `"INSERT INTO pending_commands VALUES(` | Commits primary and fence in one transaction. |
+| `pending.fence_sig` (written) | QD | `apps/server/qd-web/v2_store.py:1504` | `V2Store.record_command` | `fence_sig = None if fence is None else as_text(fence["signature_hex"])` | Splits the fence signature out of its envelope. |
+| `pending` (signing) | QD | `apps/server/qd-web/signer.py:355` | `CommandSigner.sign_pair` | `def sign_pair(` | Signs the primary and a void-only fence together. |
+| `pending` (fence has no expiry) | QD | `apps/server/qd-web/signer.py:385` | `CommandSigner.sign_pair` | `None,` | Fence header `expires_at_unix` is `None`. |
+| `pending` (fence key) | QD | `apps/server/qd-web/signer.py:189` | `fence_request_key` | `def fence_request_key(` | Fence header key is `fence-<target key>`. |
+| `pending.mintedFrom` | none | none | none | none | Proof-only (section 13). |
+| `request_receipts` | SF | `sfleet/db.py:108` | `_SCHEMA` (`request_receipts`) | `CREATE TABLE IF NOT EXISTS request_receipts (` | Durable per-key outcome. Columns are `payload_sha256`, `outcome` and `detail_json`. |
+| `request_receipts` (key) | SF | `sfleet/db.py:109` | `request_receipts` | `request_key TEXT PRIMARY KEY,` | One row per key. |
+| `request_receipts` (read) | SF | `sfleet/db.py:1267` | `_run_receipt_command` | `SELECT * FROM request_receipts WHERE request_key = ?` | Looks up the key first. |
+| `request_receipts` (write) | SF | `sfleet/db.py:1290` | `_run_receipt_command` | `"INSERT INTO request_receipts(request_key` | Inserts the receipt in the same transaction as the hold change. |
+| `request_receipts` (QD side) | none | none | none | none | No QD counterpart. qd-web's store is `answer_receipts`. |
+| `reply` | SF | `sfleet/writer.py:1261` | `_serve_locked` | `reply = db.wire_reply(reply)` | Every signed op gets a result word. |
+| `reply` (sent) | SF | `sfleet/writer.py:1263` | `_serve_locked` | `peer.sendall(client._encode(reply))` | Sends the reply after commit. A dead client loses it. |
+| `reply` (lost, local) | QD | `apps/server/qd-local/fleetbridge.py:394` | `sock_call` | `the fleet socket did not answer` | A lost reply becomes `SockFailedError`. |
+| `reply` (hosted carrier) | none | none | none | none | ABSENT. The hosted reply carrier is the missing uplink. |
+| `answer_receipts` | QD | `apps/server/qd-web/v2_store.py:159` | `STATE_SCHEMA` (`answer_receipts`) | `"CREATE TABLE IF NOT EXISTS answer_receipts(` | Durable terminal answer per key. |
+| `answer_receipts` (first wins) | QD | `apps/server/qd-web/v2_store.py:1540` | `V2Store._settle` | `"INSERT OR IGNORE INTO answer_receipts` | A later receipt cannot replace the first. |
+| `answer_receipts` (read) | QD | `apps/server/qd-web/v2_store.py:1454` | `V2Store.receipt` | `def receipt(self, request_key` | Reads a receipt by key. |
+| `Unknown` / `answerState` | QD | `apps/server/qd-web/captain_v2.py:220` | `CaptainRoutes._outcome` | `"answerState": "unknown",` | A pending row with no receipt reports `unknown`. |
+| `voidedFences` | none | none | none | none | Proof-only (section 13). |
+| `applyCount` | none | none | none | none | Proof-only (section 13). |
+| `auditFailures` | none | none | none | none | Proof-only (section 13). |
+
+### 11.2 Actions and invariants
+
+| TLA+ name | Repo | `path:line` | Symbol | Unique substring | What it does |
+| --- | --- | --- | --- | --- | --- |
+| `Init` | none | none | none | none | Initial condition only. QD's empty `pending_commands` and `answer_receipts` come from `_open` (`v2_store.py:552`). |
+| `MintRemote` | QD | `apps/server/qd-web/captain_v2.py:21` | `CARD_ANSWER` | `CARD_ANSWER = re.compile(` | Hosted route is `/captain/cards/fleet:{ledger}:{epoch}:{card}/answer`. |
+| `MintRemote` (auth) | QD | `apps/server/qd-web/captain_v2.py:413` | `CaptainRoutes._post` | `owner = self._authorized(request, document, fresh=True)` | Needs a session, CSRF and fresh sign-in. |
+| `MintRemote` (auth) | QD | `apps/server/qd-web/captain_v2.py:185` | `CaptainRoutes._authorized` | `fresh_until(owner) <= self._clock()` | A stale sign-in raises the step-up error. |
+| `MintRemote` (gate) | QD | `apps/server/captain-app/auth_bridge.py:158` | `SocketApprovalGate.authorize_post` | `def authorize_post(` | Session and CSRF check over the auth socket. |
+| `MintRemote` (gate) | QD | `apps/server/captain-app/auth_bridge.py:165` | `SocketApprovalGate.authorize_post` | `"operation": "authorize-post",` | The socket call. |
+| `MintRemote` (gate) | QD | `apps/server/qd-web/server.py:392` | `main` | `gate = auth_bridge.SocketApprovalGate(` | Builds the gate and passes it to qd-web. |
+| `MintRemote` (needs `current`) | QD | `apps/server/qd-web/captain_v2.py:224` | `CaptainRoutes._current` | `def _current(self, ledger_id` | Refuses unless the ledger is `current`. |
+| `MintRemote` (needs `current`) | QD | `apps/server/qd-web/captain_v2.py:229` | `_current` | `if state != "current":` | The writable test. Every non-current state refuses. |
+| `MintRemote` (sign and store) | QD | `apps/server/qd-web/captain_v2.py:245` | `CaptainRoutes._send` | `primary, fence = self._signer.sign_pair(` | Signs the pair. |
+| `MintRemote` (sign and store) | QD | `apps/server/qd-web/captain_v2.py:254` | `_send` | `pending = self.store.record_command(` | Stores both envelopes. |
+| `MintRemote` (push) | QD | `apps/server/qd-web/captain_v2.py:255` | `_send` | `self._dispatch(machine_uid, {"command": primary.envelope()` | Pushes the primary on the SSE hub. |
+| `MintRemote` (rev check) | QD | `apps/server/qd-web/captain_v2.py:324` | `CaptainRoutes._answer` | `if rev != card["rev"] or offer != card["offer_hash"]:` | A stale rev or offer returns `409 hold_superseded` before signing. |
+| `MintRemote` (read-only) | QD | `apps/server/qd-web/captain_v2.py:243` | `_send` | `read_only_decisions` | Without a signing key, `403 read_only_decisions`. |
+| `Outage` | QD | `apps/server/qd-web/v2_store.py:385` | `machine_state` | `now - stream_closed_at > STREAM_GRACE` | Stream closed for 10 s means `offline`. |
+| `Outage` | QD | `apps/server/qd-web/v2_store.py:383` | `machine_state` | `if silent > OFFLINE_AFTER:` | 180 s of silence means `offline`. |
+| `Outage` (stream close) | QD | `apps/server/qd-web/v2_store.py:792` | `V2Store.stream_closed` | `def stream_closed(self, machine_uid` | Records the close time. |
+| `Outage` (stream close) | QD | `apps/server/qd-web/v2_live.py:160` | `CommandHub.frames` | `closed()` | Runs on stream end. |
+| `LoseReply` | SF | `sfleet/writer.py:1263` | `_serve_locked` | `peer.sendall(client._encode(reply))` | The receipt is committed before the send, so a lost reply leaves it intact. |
+| `LoseReply` | QD | `apps/server/qd-local/fleetbridge.py:394` | `sock_call` | `the fleet socket did not answer` | Local analogue. The hosted analogue is ABSENT. |
+| `Reconnect` | QD | `apps/server/qd-web/v2_store.py:784` | `V2Store.stream_opened` | `def stream_opened(self, machine_uid` | Opening the stream marks the machine reachable. |
+| `Reconnect` | QD | `apps/server/qd-web/v2_live.py:136` | `CommandHub.frames` | `opened()` | Runs on stream start. |
+| `Reconnect` | QD | `apps/server/qd-web/v2_store.py:381` | `machine_state` | `if not stream_open and session_active and silent < STALE_AFTER:` | A live session without a stream is `syncing`. |
+| `Reconnect` (fences back) | QD | `apps/server/qd-web/v2_store.py:984` | `ingest_snapshot` | `fences = self._due_fences(state, ledger_id, now, new_session)` | The snapshot ACK returns due fences. |
+| `Reconnect` (fences back) | QD | `apps/server/qd-web/v2_store.py:1026` | `_due_fences` | `due = [row for row in rows if new_session` | On a new session every stored fence is due. |
+| `FinishSync` | QD | `apps/server/qd-web/v2_store.py:415` | `ledger_state` | `if not installed or fences_pending:` | `syncing` lasts while a fence is outstanding. |
+| `FinishSync` | QD | `apps/server/qd-web/v2_store.py:1138` | `_ledger_facts` | `SELECT 1 FROM pending_commands WHERE ledger_id = ? AND fence_dispatched_at IS NOT NULL` | `fences_pending` means a dispatched fence still has a pending row. |
+| `FinishSync` (clears) | QD | `apps/server/qd-web/v2_store.py:1555` | `_settle` | `"DELETE FROM pending_commands WHERE request_key = ?"` | A receipt removes the pending row. |
+| `Tick` | none | none | none | none | Clock abstraction. Code reads wall time at SF `sfleet/db.py:1249` and QD `v2_store.py:608`. |
+| `RotateCard` | SF | `sfleet/engine.py:107` | `hold` | `a.state, a.worker_state, a.hold_token = "blocked"` | A new hold mints a new token. |
+| `RotateCard` (rev up) | SF | `sfleet/cards.py:1460` | card revision code | `"revision": ledger["revision"] + 1` | Bumps the card revision. A second increment is at line 1545. |
+| `RotateCard` (republish) | SF | `sfleet/writer.py:1108` | `_serve_locked` | `projection.publish(conn, locations["root"], fleet, cfg, writer_up=writer_up)` | Republishes the offer and tokens. |
+| `RotateCard` (live values at commit) | SF | `sfleet/db.py:1154` | `_apply_card_resolve` | `offer = projection.current_offer(conn, ask_id)` | The commit reads the live offer, not the snapshot. |
+| `DeliverPrimary` (token compare) | SF | `sfleet/db.py:1176` | `_apply_card_resolve` | `req["rev"] != card["rev"] or req["offer_hash"] != card["offer_hash"] or req["hold_token"] != offer["hold_token"]` | Stale rev, offer or token gives `hold_superseded`. |
+| `DeliverPrimary` (token is outside the signature) | SF | `sfleet/db.py:1077` | `_parse_command` | `cmd.get("local_hold_token")` | Reads the token from the request, not the signed payload. |
+| `DeliverPrimary` (token) | SF | `sfleet/db.py:1099` | `_parse_command` | `hold_token=token,` | Carries the token into the request. |
+| `DeliverPrimary` (nested shape) | SF | `sfleet/projection.py:240` | `command_parts` | `def command_parts(` | Accepts the nested `{"command": {header, payload, signature_hex}}` shape qd-web publishes. |
+| `DeliverPrimary` (push) | QD | `apps/server/qd-web/v2_live.py:101` | `CommandHub.publish` | `def publish(self, machine_uid` | Pushes to streams open now. |
+| `DeliverPrimary` (no replay) | QD | `apps/server/qd-web/v2_live.py:107` | `CommandHub.publish` | `stream.put(text)` | No stream means the command is dropped. Nothing re-sends the stored envelope. |
+| `DeliverPrimary` (token attach and forward) | none | none | none | none | ABSENT. No uplink. |
+| `TryLocal` (peer class) | SF | `sfleet/writer.py:323` | `_stamp_actor` | `def _stamp_actor(` | Classifies the caller from kernel facts. |
+| `TryLocal` (peer class) | SF | `sfleet/writer.py:1172` | `_serve_locked` | `actor = _stamp_actor(conn, pins, actor_config, _peer_pid(peer))` | Runs at socket accept. |
+| `TryLocal` (peer class) | SF | `sfleet/writer.py:132` | `_peer_pid` | `def _peer_pid(` | Reads the peer pid. |
+| `TryLocal` (classes) | SF | `sfleet/db.py:923` | `ACTOR_CLASSES` | `ACTOR_CLASSES = ("worker", "commander", "uplink", "web", "human_tty", "unknown")` | The model's `Callers`. |
+| `TryLocal` (human_tty) | SF | `sfleet/writer.py:354` | `_stamp_actor` | `elif _human_tty(chain):` | Real-terminal test. |
+| `TryLocal` (refusals) | SF | `sfleet/db.py:938` | `actor_refusal` | `def actor_refusal(` | Refuses unknown callers and unsigned uplink. It also refuses a commander on fence ops. |
+| `TryLocal` (refusals) | SF | `sfleet/db.py:946` | `actor_refusal` | `(caller == "uplink" and op not in SIGNED_OPS)` | Uplink may only send signed op kinds. |
+| `TryLocal` (worker refused) | SF | `sfleet/writer.py:1178` | `_serve_locked` | `denied = db.actor_refusal("worker", op)` | A worker is refused before signature work. |
+| `TryLocal` (commander on one-way) | SF | `sfleet/db.py:975` | `_commander_refusal` | `if caller == "commander" and dq.hold_door(conn, ask_id) == "one_way":` | The commander cannot resolve one-way holds. |
+| `TryLocal` (commander on one-way) | SF | `sfleet/db.py:1263` | `_run_receipt_command` | `refused = _commander_refusal(conn, caller, req["ask_id"])` | Applied before the transaction. |
+| `TryLocal` (signature or pinned key) | SF | `sfleet/writer.py:381` | `_authenticate` | `def _authenticate(cmd` | Signature gate for signed ops. |
+| `TryLocal` (signature or pinned key) | SF | `sfleet/writer.py:394` | `_authenticate` | `"error": "signature_required"` | With keys pinned, any unsigned signed-kind op is refused, whatever the caller. |
+| `TryLocal` (web bridge) | SF | `sfleet/writer.py:1184` | `_serve_locked` | `reply = {"ok": False, "error": "signature_required", "actor": "web"}` | A `web` caller needs a signature once keys are pinned. |
+| `TryLocal` (human confirm) | SF | `sfleet/ops.py:284` | `require_human_confirmation` | `def require_human_confirmation(` | TTY-only typed confirmation. |
+| `TryLocal` (human confirm) | SF | `sfleet/cli.py:738` | `_confirm_one_way` | `passed, _ = ops.require_human_confirmation(fleet, "resolve", [summary])` | `sfleet` CLI uses it before a one-way resolve. |
+| `TryLocal` (local resolver) | SF | `sfleet/cli.py:743` | `_resolve_option` | `def _resolve_option(` | CLI builds the local request with the token and a 30 s expiry. |
+| `TryLocal` (local resolver) | SF | `sfleet/cli.py:784` | `_resolve_option` | `"local_hold_token": offer["hold_token"],` | Passes the token from the local ledger. |
+| `TryLocal` (QD local desk) | QD | `apps/server/qd-local/fleetdesk.py:412` | `FleetDesk._answer_fleet` | `def _answer_fleet(` | Local Captain answer path. |
+| `TryLocal` (QD local desk) | QD | `apps/server/qd-local/fleetdesk.py:453` | `_answer_fleet` | `token = fleetbridge.hold_token(` | Reads the local token. |
+| `TryLocal` (QD local desk) | QD | `apps/server/qd-local/fleetdesk.py:459` | `_answer_fleet` | `"op": "card_resolve",` | Builds the flat, unsigned, expiry-less request. |
+| `TryLocal` (QD local desk) | QD | `apps/server/qd-local/fleetdesk.py:473` | `_answer_fleet` | `outcome = fleetbridge.command(self._transport, ledger.directory, request)` | Sends it to `s.sock`. |
+| `TryLocal` (payload conflict) | SF | `sfleet/db.py:1270` | `_run_receipt_command` | `if row["outcome"] != "voided" and kind not in FENCE_OPS and conflict:` | The same key with another payload gives `409 key_conflict`. |
+| `TryLocal` (payload conflict) | SF | `sfleet/db.py:1272` | `_run_receipt_command` | `"key_conflict", "status": 409` | The conflict reply. |
+| `TryLocal` (not the drain path) | SF | `sfleet/writer.py:851` | `_drain` | `actor={"class": "unknown"}` | The spool fallback runs as `unknown`, so privileged ops are refused. |
+| `Resolve` (signature before lock) | SF | `sfleet/writer.py:1180` | `_serve_locked` | `denied = _authenticate(cmd, op, actor, pins["keys"]` | Verifies before any DB write. |
+| `Resolve` (signature before lock) | SF | `sfleet/writer.py:396` | `_authenticate` | `checked = projection.verify_command_envelope(` | Calls the Ed25519 check. |
+| `Resolve` (signature before lock) | SF | `sfleet/projection.py:323` | `verify_command_envelope` | `if not ed25519_verify(public_key, signed_bytes` | Pure-Python verify. |
+| `Resolve` (route to receipts) | SF | `sfleet/db.py:2001` | `apply_command` | `if op in RECEIPT_OPS:` | Sends card_resolve and the fence to the receipt path. |
+| `Resolve` (route to receipts) | SF | `sfleet/db.py:2002` | `apply_command` | `return _run_receipt_command(conn, w, cmd, op, caller)` | The route. |
+| `Resolve` (transaction) | SF | `sfleet/db.py:1266` | `_run_receipt_command` | `with txn(w):` | Opens the transaction. |
+| `Resolve` (BEGIN) | SF | `sfleet/engine.py:35` | `txn` | `w.conn.execute("BEGIN IMMEDIATE")` | The single-writer lock. `def txn` is at line 31. |
+| `Resolve` (receipt first) | SF | `sfleet/db.py:1268` | `_run_receipt_command` | `if row is not None:` | A known key replays and never re-evaluates. |
+| `Resolve` (receipt first) | SF | `sfleet/db.py:1274` | `_run_receipt_command` | `_receipt_reply(conn, row, replayed=True)` | Returns the stored outcome. |
+| `Resolve` (ledger id) | SF | `sfleet/db.py:1275` | `_run_receipt_command` | `req["ledger_id"] != ensure_ledger_id(conn)` | A wrong ledger returns `ledger_mismatch` and records nothing. |
+| `Resolve` (expiry then epoch) | SF | `sfleet/db.py:1277` | `_run_receipt_command` | `stale = None if kind in FENCE_OPS else _stale_command(conn, req)` | Fences skip expiry and epoch checks. |
+| `Resolve` (expiry then epoch) | SF | `sfleet/db.py:1252` | `_stale_command` | `return "expired", {"expires_at_unix": expires}` | Expiry check. |
+| `Resolve` (expiry then epoch) | SF | `sfleet/db.py:1254` | `_stale_command` | `"reason": "epoch_mismatch"` | A recorded rejection. |
+| `Resolve` (apply) | SF | `sfleet/db.py:1283` | `_run_receipt_command` | `outcome, detail = _apply_card_resolve(conn, w, req, caller)` | Applies the hold change. |
+| `Resolve` (already resolved) | SF | `sfleet/db.py:1155` | `_apply_card_resolve` | `if offer is None or offer["card"]["raw_card_id"] != raw:` | A different current card gives `already_resolved` or `hold_superseded`. |
+| `Resolve` (already resolved) | SF | `sfleet/db.py:1158` | `_apply_card_resolve` | `return "already_resolved", prior` | Returns the prior resolver. |
+| `Resolve` (superseded) | SF | `sfleet/db.py:1177` | `_apply_card_resolve` | `return "hold_superseded", {"current_rev": card["rev"]` | Returned when the rev, offer or token differs. |
+| `Resolve` (cleanup intent) | SF | `sfleet/db.py:1190` | `_apply_card_resolve` | `if action == "redispatch":` | Cleanup intent is inserted in the same transaction. |
+| `Resolve` (receipt insert) | SF | `sfleet/db.py:1290` | `_run_receipt_command` | `"INSERT INTO request_receipts(request_key` | Inserts the receipt in the same transaction. |
+| `Resolve` (after commit) | SF | `sfleet/db.py:1296` | `_run_receipt_command` | `after_commit(w)` | Cleanup and restart run after the commit. |
+| `Fence` (void-only payload) | SF | `sfleet/db.py:1071` | `_parse_command` | `if payload["void_if_absent"] is not True` | Rejects any fence that is not void-only. |
+| `Fence` (key maps to target) | SF | `sfleet/db.py:1073` | `_parse_command` | `req["request_key"] = payload["target_request_key"]` | The tombstone key is the target key. |
+| `Fence` (replay existing) | SF | `sfleet/db.py:1274` | `_run_receipt_command` | `_receipt_reply(conn, row, replayed=True)` | An existing receipt is returned unchanged. |
+| `Fence` (void) | SF | `sfleet/db.py:1278` | `_run_receipt_command` | `if kind in FENCE_OPS:` | The fence branch. |
+| `Fence` (void) | SF | `sfleet/db.py:1279` | `_run_receipt_command` | `outcome, detail = "voided", {"target_request_key": request_key}` | An absent key gets `voided`. |
+| `Fence` (tombstone insert) | SF | `sfleet/db.py:1290` | `_run_receipt_command` | `"INSERT INTO request_receipts(request_key` | The same insert as every outcome, so the tombstone persists. |
+| `Fence` (broken variant) | SF | `sfleet/db.py:1290` | `_run_receipt_command` | `"INSERT INTO request_receipts(request_key` | The planted bug has no code. It is "reply `voided`, skip this INSERT". Here the INSERT is unconditional. |
+| `Fence` (expiry dispatch) | QD | `apps/server/qd-web/v2_store.py:1612` | `V2Store.expired_fences` | `def expired_fences(self)` | Selects fences whose primary has expired. |
+| `Fence` (expiry dispatch) | QD | `apps/server/qd-web/v2_store.py:1621` | `expired_fences` | `AND p.expires_at_unix <= ? AND m.stream_open > 0` | Only for a live stream. |
+| `Fence` (expiry dispatch) | QD | `apps/server/qd-web/bot_routes.py:311` | `BotRoutes.sweep` | `self.hub.publish(machine_uid, "fence", fence)` | Pushes the stored fence. |
+| `Fence` (reconnect) | QD | `apps/server/qd-web/v2_store.py:1014` | `_due_fences` | `def _due_fences(` | Returns fences in the snapshot ACK. |
+| `Fence` (reconnect) | QD | `apps/server/qd-web/v2_store.py:1029` | `_due_fences` | `"UPDATE pending_commands SET fence_dispatched_at = ?` | Marks the fence dispatched. |
+| `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:473` | `fence` | `def fence(transport` | Sends an unsigned `card_resolve_fence`. |
+| `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:470` | `command` | `return fence(transport, fleet_dir, str(request["request_key"]))` | A dead socket falls back to a fence. |
+| `Fence` (invoked by uplink) | none | none | none | none | ABSENT. No hosted uplink. |
+| `RecordAnswer` | QD | `apps/server/qd-web/bot_routes.py:168` | `BotRoutes._answer` | `def _answer(self, credential` | Route `POST /bot/fleet/answer-receipt`. |
+| `RecordAnswer` | QD | `apps/server/qd-web/bot_routes.py:173` | `_answer` | `receipt = self.store.record_receipt(machine_uid, document)` | Hands the receipt to the store. |
+| `RecordAnswer` | QD | `apps/server/qd-web/v2_store.py:1569` | `V2Store.record_receipt` | `def record_receipt(` | Validates and settles. |
+| `RecordAnswer` | QD | `apps/server/qd-web/v2_store.py:1576` | `record_receipt` | `or answer_state not in SETTLING_STATES` | Only a settling state is accepted. |
+| `RecordAnswer` (owner) | QD | `apps/server/qd-web/v2_store.py:1592` | `record_receipt` | `or pending.machine_uid != machine_uid` | Only the owning machine may settle. |
+| `RecordAnswer` (settle) | QD | `apps/server/qd-web/v2_store.py:1597` | `record_receipt` | `self._settle(state, pending, answer_state` | Writes the receipt and deletes the pending row. |
+| `RecordAnswer` (terminal set) | QD | `apps/server/qd-web/v2_store.py:31` | `TERMINAL_STATES` | `TERMINAL_STATES = frozenset(` | Adds `rejected` to the model's list. |
+| `NoOneWayWithoutFreshAuthorizedClick` | QD | `apps/server/qd-web/captain_v2.py:413` | `_post` | `fresh=True` | Hosted: a fresh sign-in is required before signing. |
+| `NoOneWayWithoutFreshAuthorizedClick` | SF | `sfleet/db.py:1176` | `_apply_card_resolve` | `req["hold_token"] != offer["hold_token"]` | A live token is required to apply. |
+| `NoOneWayWithoutFreshAuthorizedClick` | SF | `sfleet/db.py:1251` | `_stale_command` | `expires <= now_utc` | An expired command never applies. |
+| `NoOneWayWithoutFreshAuthorizedClick` | SF | `sfleet/db.py:975` | `_commander_refusal` | `dq.hold_door(conn, ask_id) == "one_way"` | The commander cannot apply a one-way hold. |
+| `NoOneWayWithoutFreshAuthorizedClick` | SF | `sfleet/writer.py:394` | `_authenticate` | `"error": "signature_required"` | An unsigned command never applies once keys are pinned. |
+| `NoApplyAfterVoidFence` | SF | `sfleet/db.py:1267` | `_run_receipt_command` | `SELECT * FROM request_receipts WHERE request_key = ?` | The tombstone is read before any apply. |
+| `NoApplyAfterVoidFence` | SF | `sfleet/db.py:1270` | `_run_receipt_command` | `row["outcome"] != "voided"` | A voided key ignores payload differences and replays `voided`. |
+| `NoApplyAfterVoidFence` | SF | `tests/test_comp3_commands.py:223` | test | `test_fence_writes_a_voided_tombstone_and_the_late_command_can_never_apply` | Test for the property. |
+| `IdempotentReceiptReplay` | SF | `sfleet/db.py:109` | `request_receipts` | `request_key TEXT PRIMARY KEY,` | One row per key means one apply. |
+| `IdempotentReceiptReplay` | SF | `sfleet/db.py:1274` | `_run_receipt_command` | `_receipt_reply(conn, row, replayed=True)` | Exact outcome replay. |
+| `IdempotentReceiptReplay` | SF | `tests/test_comp3_commands.py:57` | test | `test_card_resolve_applies_once_and_replays_the_recorded_receipt` | Test for the property. |
+| `IdempotentReceiptReplay` | QD | `apps/server/qd-web/captain_v2.py:272` | `_replay` | `def _replay(` | Hosted replay of a stored outcome. |
+| `IdempotentReceiptReplay` | QD | `apps/server/qd-web/captain_v2.py:283` | `_replay` | `raise v2_live.RouteRefusedError(409, "key_conflict")` | Hosted conflict. |
+| `IdempotentReceiptReplay` | QD | `apps/server/qd-local/fleetdesk.py:420` | `_answer_fleet` | `raise RefusedError(409, "key_conflict")` | Local conflict. |
+| `NoOfflineApprovalQueued` | QD | `apps/server/qd-web/captain_v2.py:230` | `_current` | `"ledger_not_current", {"ledgerState": state}` | Refuses minting while not `current`. |
+| `NoOfflineApprovalQueued` | QD | `apps/server/qd-web/captain_v2.py:244` | `_send` | `machine_uid = self._current(ledger_id)` | Second check, just before signing. |
+| `NoOfflineApprovalQueued` | QD | `apps/server/qd-web/captain_v2.py:254` | `_send` | `pending = self.store.record_command(` | Not in the same transaction as the check (see section 14). |
+| `EveryInFlightCommandEventuallySettles` | QD | `apps/server/qd-web/bot_routes.py:309` | `BotRoutes.sweep` | `def sweep(self)` | Expiry fences go out each sweep. |
+| `EveryInFlightCommandEventuallySettles` | QD | `apps/server/qd-web/v2_http.py:365` | `Hosted._run` | `while not self._stop.wait(SWEEP_SECONDS):` | Sweeps once a second. |
+| `EveryInFlightCommandEventuallySettles` | QD | `apps/server/qd-web/v2_http.py:34` | `SWEEP_SECONDS` | `SWEEP_SECONDS = 1.0` | Sweep period. |
+| `EveryInFlightCommandEventuallySettles` | none | none | none | none | The settling side is the absent uplink. |
+| `WF_vars(Tick)` / `WF_vars(Fence(TRUE))` / `SF_vars(RecordAnswer)` | QD | `apps/server/qd-web/v2_http.py:365` | `Hosted._run` | `self._stop.wait(SWEEP_SECONDS)` | The only retry loop in code is the 1 s sweep. |
+
+### 11.3 Fairness and scope
+
+- `WF_vars(Tick)`: the bounded expiry clock cannot stall forever while it can advance. The real TTL is
+  30 seconds. The small clock keeps two possible signing times and the inclusive expiry threshold.
+- `WF_vars(Fence(writeTombstone))`: after a reconnect or a live expiry, a continuously dispatchable
+  pending fence with an empty reply slot cannot be ignored forever. This stands for the retry duty of
+  `qd-web` and of the uplink.
+- `SF_vars(RecordAnswer)`: if valid terminal replies repeatedly become persistable, one is eventually
+  persisted. `WF_` alone would allow an endless run of transient replies, each lost just before it is
+  persisted.
+- `EveryInFlightCommandEventuallySettles` is conditional on a link that eventually stays online. No
+  fairness is imposed on reconnect, click, primary delivery or link failure.
+- One Hosted key and one local key contend over one `one_way` card across two revisions. Signature
+  successes are symbolic and bound to their modeled operation and bytes. This is not a proof of
+  Ed25519, of OS isolation or against a hostile process of the same UID.
+- Rank edits, proof media and loss of the durable database are outside this model. Terminal states
+  and physical inactivity may stutter; the temporal property, not TLC deadlock checking, tests the
+  progress duty of a pending command.
+
+## 12. `CrossMachineLedger`
+
+### 12.1 Variables
+
+| TLA+ name | Repo | `path:line` | Symbol | Unique substring | What it does |
+| --- | --- | --- | --- | --- | --- |
+| `ledger_bindings` | QD | `apps/server/qd-web/v2_store.py:121` | `STATE_SCHEMA` (`ledger_bindings`) | `"CREATE TABLE IF NOT EXISTS ledger_bindings(` | Owner and highest accepted position. |
+| `ledger_bindings` (high water) | QD | `apps/server/qd-web/v2_store.py:123` | `ledger_bindings` | `"highest_seen_epoch INTEGER NOT NULL, highest_seen_seq INTEGER NOT NULL, "` | Epoch and seq. |
+| `ledger_bindings` (digest) | QD | `apps/server/qd-web/v2_store.py:124` | `ledger_bindings` | `"highest_seen_digest TEXT NOT NULL, mismatch_reason TEXT, "` | Digest and the `mismatch` latch. |
+| `ledger_bindings` (nonce) | QD | `apps/server/qd-web/v2_store.py:125` | `ledger_bindings` | `"session_nonce TEXT, assigned_epoch INTEGER, "` | Per-ledger nonce and an assigned epoch. |
+| `ledger_bindings.claimed` | QD | `apps/server/qd-web/v2_store.py:129` | `STATE_SCHEMA` (`ledger_claimers`) | `"CREATE TABLE IF NOT EXISTS ledger_claimers(` | The claim is a separate table, not a column. |
+| `ledger_bindings` (read) | QD | `apps/server/qd-web/v2_store.py:193` | `BINDING_SELECT` | `BINDING_SELECT = (` | Joins the earliest claimer. |
+| `ledger_bindings` (row type) | QD | `apps/server/qd-web/v2_store.py:214` | `Binding` | `class Binding:` | Dataclass (ledger_id, machine_uid, epoch, seq, digest, ...). |
+| `ledger_bindings` (SF tuple) | SF | `sfleet/projection.py:700` | `build_snapshot` | `ledger_id, epoch = ledger_identity(conn)` | Source of `ledger_id` and `epoch`. |
+| `ledger_bindings` (SF seq) | SF | `sfleet/projection.py:782` | `finalize_public` | `doc["seq"] = int(seq)` | Stamps `seq`. |
+| `ledger_bindings` (SF digest) | SF | `sfleet/projection.py:784` | `finalize_public` | `doc["digest"] = sha256_hex(doc)` | Stamps `digest`. |
+| `ledger_bindings` (SF lifecycle) | SF | `sfleet/projection.py:768` | `build_snapshot` | `"grace_until": grace_until,` | Publishes grace. Line 767 is `lifecycle`; line 769 is `moved_to`. |
+| `ledger_bindings` (SF seq source) | SF | `sfleet/projection.py:829` | `_advance` | `seq_raw = _kv(conn, "projection_seq")` | The seq counter. |
+| `projection` | QD | `apps/server/qd-web/v2_store.py:173` | `PROJECTION_SCHEMA` (`fleet_snapshots`) | `"CREATE TABLE IF NOT EXISTS fleet_snapshots(` | Installed stamp for each ledger. |
+| `projection` | QD | `apps/server/qd-web/v2_store.py:180` | `PROJECTION_SCHEMA` (`fleet_asks`) | `"CREATE TABLE IF NOT EXISTS fleet_asks(` | Installed asks. |
+| `projection` | QD | `apps/server/qd-web/v2_store.py:186` | `PROJECTION_SCHEMA` (`fleet_cards`) | `"CREATE TABLE IF NOT EXISTS fleet_cards(` | Installed cards. |
+| `projection` (install) | QD | `apps/server/qd-web/v2_store.py:1043` | `V2Store._install` | `def _install(self, machine_uid` | Swaps one ledger's rows. |
+| `projection` (install) | QD | `apps/server/qd-web/v2_store.py:1051` | `_install` | `"DELETE FROM fleet_snapshots WHERE ledger_id = ?"` | Deletes the old stamp. |
+| `projection` (install) | QD | `apps/server/qd-web/v2_store.py:1057` | `_install` | `"INSERT INTO fleet_snapshots VALUES(` | Inserts the new stamp. |
+| `projection` (read) | QD | `apps/server/qd-web/v2_store.py:1034` | `_installed` | `def _installed(self, ledger_id` | Reads the installed stamp. |
+| `projection` (SF source) | SF | `sfleet/projection.py:885` | `publish` | `_write_private(directory, PUBLIC_FILE` | `fleet-1.json` is the rebuild source. |
+| `answer_receipts` | QD | `apps/server/qd-web/v2_store.py:159` | `STATE_SCHEMA` | `"CREATE TABLE IF NOT EXISTS answer_receipts(` | Durable. Lives in `state.db`. |
+| `answer_receipts` (write) | QD | `apps/server/qd-web/v2_store.py:1540` | `_settle` | `"INSERT OR IGNORE INTO answer_receipts` | First terminal outcome wins. |
+| `answer_receipts` (SF twin) | SF | `sfleet/db.py:108` | `request_receipts` | `CREATE TABLE IF NOT EXISTS request_receipts (` | Writer-side store, a different table. |
+| `links` | QD | `apps/server/qd-web/v2_store.py:114` | `STATE_SCHEMA` (`machines`) | `"CREATE TABLE IF NOT EXISTS machines(` | Per-machine session and stream facts. |
+| `links` (nonce) | QD | `apps/server/qd-web/v2_store.py:115` | `machines` | `session_nonce TEXT,` | Machine-level nonce. |
+| `links` (stream) | QD | `apps/server/qd-web/v2_store.py:117` | `machines` | `"stream_open INTEGER NOT NULL DEFAULT 0, stream_closed_at INTEGER, "` | Stream open count and close time. |
+| `links` (mode) | QD | `apps/server/qd-web/v2_store.py:368` | `machine_state` | `def machine_state(` | Computes connected, syncing, stale or offline. |
+| `links` (mode) | QD | `apps/server/qd-web/v2_store.py:1101` | `_machine_state` | `def _machine_state(row` | A fenced machine is `offline`. |
+| `links` (nonce note) | QD | `apps/server/qd-web/v2_store.py:889` | `_note_session` | `def _note_session(` | Stores the nonce and session start. |
+| `links` (restart) | QD | `apps/server/qd-web/v2_http.py:203` | `Hosted.__init__` | `self.store.reset_streams()` | A process restart closes all streams. |
+| `links` (timing) | QD | `apps/server/qd-web/v2_store.py:40` | `STALE_AFTER` | `STALE_AFTER = 45` | Stale after 45 s. Offline after 180 s (line 41). |
+| `links` (nonce rotation client) | none | none | none | none | ABSENT. The uplink would rotate the nonce. |
+| `pendingFences` | QD | `apps/server/qd-web/v2_store.py:1138` | `_ledger_facts` | `fence_dispatched_at IS NOT NULL` | Derived: a fence was sent and its pending row still exists. |
+| `pendingFences` (returned) | QD | `apps/server/qd-web/v2_store.py:310` | `Ingest.acknowledgement` | `"fences": list(self.fences),` | The snapshot ACK carries them. |
+| `pendingFences` (settles) | SF | `sfleet/db.py:1279` | `_run_receipt_command` | `outcome, detail = "voided"` | The writer settles only its own ledger. |
+| `resend` | none | none | none | none | ABSENT. A send obligation of the missing uplink. |
+| `handoff` | SF | `sfleet/ops.py:2218` | `mark_source_moved` | `def mark_source_moved(` | Marks the source ledger moved. |
+| `handoff` (next epoch) | SF | `sfleet/ops.py:2228` | `mark_source_moved` | `"epoch": old_epoch + 1,` | `moved_to.epoch` is the local epoch plus 1. |
+| `handoff` (next epoch) | SF | `sfleet/ops.py:2222` | `mark_source_moved` | `old_epoch = db.ledger_epoch(conn)` | Local epoch, not QD's highest seen. |
+| `handoff` (old writer permanently fenced) | SF | `sfleet/ops.py:2233` | `mark_source_moved` | `_write_lifecycle_direct(fleet, {"state": "stopped", "moved_to": moved_info}` | Writes `stopped` and `moved_to` to the source. |
+| `handoff` (old writer permanently fenced) | SF | `sfleet/db.py:1408` | `apply_command` | `"error": "ledger_moved"` | A moved ledger refuses every op except `ops_audit`. |
+| `handoff` (old writer permanently fenced) | SF | `sfleet/ops.py:1127` | `ops_resume` | `if config.get("moved_to"):` | Resume is refused for a moved fleet. |
+| `handoff` (final publish) | SF | `sfleet/ops.py:2235` | `mark_source_moved` | `projection.publish(conn, locations["root"], fleet, config, writer_up=False)` | Publishes the final snapshot. |
+| `handoff` (final publish) | SF | `sfleet/projection.py:387` | `public_lifecycle` | `return "moved", None,` | Lifecycle is `moved` and `moved_to` is carried. |
+| `handoff` (drain) | SF | `sfleet/ops.py:1825` | `_export_fleet_bundle` | `"state": "migrating", "reason": "export"` | Sets lifecycle to migrating before export. |
+| `handoff` (drain) | SF | `sfleet/ops.py:1831` | `_export_fleet_bundle` | `stopped = writer.stop_daemon(fleet)` | Stops the old writer. |
+| `handoff` (target epoch) | SF | `sfleet/ops.py:2106` | `_import_fleet_bundle` | `imported_epoch = db.bump_epoch(conn) if cutover else db.ledger_epoch(conn)` | Cutover bumps the epoch. A plain import reuses it. |
+| `handoff` (epoch bump) | SF | `sfleet/db.py:265` | `bump_epoch` | `def bump_epoch(` | Local epoch plus 1. |
+| `handoff` (QD side) | none | none | none | none | ABSENT as a state. qd-web has no handoff phase. |
+| `fencedMachines` | QD | `apps/server/qd-web/v2_store.py:118` | `machines` | `fenced_at INTEGER` | Marks a machine fenced. |
+| `fencedMachines` (set) | QD | `apps/server/qd-web/v2_store.py:815` | `fence_machine` | `"UPDATE machines SET fenced_at = ?, stream_open = 0` | Fences the machine and drops its stream. |
+| `fencedMachines` (revoke) | QD | `apps/server/qd-web/v2_store.py:819` | `fence_machine` | `"UPDATE bot_credentials SET revoked_at = ? WHERE machine_uid = ?` | Retires the machine's packets by revoking its credentials. |
+| `fencedMachines` (revoke) | QD | `apps/server/qd-web/v2_store.py:730` | `authenticate` | `"label FROM bot_credentials WHERE token_sha256 = ?` | The next line, `AND revoked_at IS NULL` (731), rejects a revoked token. |
+| `restartExpired` | QD | `apps/server/qd-web/v2_store.py:409` | `ledger_state` | `if lifecycle == "restarting":` | Restart branch. |
+| `restartExpired` | QD | `apps/server/qd-web/v2_store.py:410` | `ledger_state` | `if grace_until is not None and now < grace_until:` | `restarting` until the grace time. |
+| `restartExpired` | QD | `apps/server/qd-web/v2_store.py:412` | `ledger_state` | `return "down"` | After grace, `down`. This is derived from the clock, not latched. |
+| `restartExpired` (SF) | SF | `sfleet/projection.py:381` | `public_lifecycle` | `def public_lifecycle(` | Publishes `grace_until`. |
+| `incidents` | none | none | none | none | Proof-only (section 13). |
+| `bindingHistory` | none | none | none | none | Proof-only (section 13). |
+| `receiptHistory` | none | none | none | none | Proof-only (section 13). |
+
+### 12.2 Actions and invariants
+
+| TLA+ name | Repo | `path:line` | Symbol | Unique substring | What it does |
+| --- | --- | --- | --- | --- | --- |
+| `Init` | QD | `apps/server/qd-web/v2_store.py:429` | `ingest_decision` | `return Decision("bind")` | First snapshot binds the ledger to its sender. |
+| `Init` | QD | `apps/server/qd-web/v2_store.py:955` | `ingest_snapshot` | `"INSERT INTO ledger_bindings VALUES(` | Writes the first binding. |
+| `Receive` (route) | QD | `apps/server/qd-web/bot_routes.py:156` | `BotRoutes._snapshot` | `def _snapshot(self, credential` | `POST /bot/fleet/snapshot`. Takes the sender from the machine credential. |
+| `Receive` (sender) | QD | `apps/server/qd-web/bot_routes.py:163` | `_snapshot` | `ingest = self.store.ingest_snapshot(machine_uid, nonce, snapshot)` | Authenticated `machine_uid`. |
+| `Receive` (entry) | QD | `apps/server/qd-web/v2_store.py:927` | `ingest_snapshot` | `def ingest_snapshot(` | Whole accept path. |
+| `Receive` (format and digest) | QD | `apps/server/qd-web/v2_store.py:511` | `snapshot_problem` | `def snapshot_problem(` | Format and shape check. |
+| `Receive` (format and digest) | QD | `apps/server/qd-web/v2_store.py:539` | `snapshot_problem` | `digest != snapshot_digest(snapshot)` | A digest mismatch is a 400, not a binding change. |
+| `Receive` (decision) | QD | `apps/server/qd-web/v2_store.py:950` | `ingest_snapshot` | `decision = ingest_decision(binding, machine_uid, session_nonce, epoch, seq, digest)` | One decision per snapshot. |
+| `Receive` (owner first) | QD | `apps/server/qd-web/v2_store.py:430` | `ingest_decision` | `if binding.machine_uid != machine_uid:` | Owner check precedes every position compare. |
+| `Receive` (foreign) | QD | `apps/server/qd-web/v2_store.py:431` | `ingest_decision` | `return Decision("claimed_twice", "second_machine")` | A foreign sender at any position is a claim. |
+| `Receive` (claim write) | QD | `apps/server/qd-web/v2_store.py:960` | `ingest_snapshot` | `"INSERT OR IGNORE INTO ledger_claimers VALUES(?,?,?)"` | Records the claimer. |
+| `Receive` (awaiting fence) | QD | `apps/server/qd-web/v2_store.py:433` | `ingest_decision` | `return Decision("claimed_twice", "awaiting_fence")` | Stays claimed until fenced. |
+| `Receive` (rewind) | QD | `apps/server/qd-web/v2_store.py:441` | `ingest_decision` | `if seen < high:` | Older position. |
+| `Receive` (rewind) | QD | `apps/server/qd-web/v2_store.py:442` | `ingest_decision` | `if binding.session_nonce != session_nonce:` | Different nonce. |
+| `Receive` (rewind) | QD | `apps/server/qd-web/v2_store.py:443` | `ingest_decision` | `return Decision("mismatch", REWOUND)` | Rewind in a new session latches `mismatch`. |
+| `Receive` (late) | QD | `apps/server/qd-web/v2_store.py:444` | `ingest_decision` | `return Decision("late")` | Same nonce, older position: ignored. |
+| `Receive` (divergence) | QD | `apps/server/qd-web/v2_store.py:445` | `ingest_decision` | `if seen == high:` | Same position. |
+| `Receive` (divergence) | QD | `apps/server/qd-web/v2_store.py:447` | `ingest_decision` | `return Decision("mismatch", DIVERGED)` | Another digest at that position latches `mismatch`. |
+| `Receive` (equal match) | QD | `apps/server/qd-web/v2_store.py:448` | `ingest_decision` | `return Decision("refresh")` | Equal stamp: refresh. |
+| `Receive` (higher) | QD | `apps/server/qd-web/v2_store.py:449` | `ingest_decision` | `return Decision("advance")` | Higher position: advance. |
+| `Receive` (mismatch write) | QD | `apps/server/qd-web/v2_store.py:965` | `ingest_snapshot` | `"UPDATE ledger_bindings SET mismatch_reason = ?, updated_at = ? WHERE ledger_id = ?"` | Latches `mismatch`. |
+| `Receive` (refresh write) | QD | `apps/server/qd-web/v2_store.py:970` | `ingest_snapshot` | `"UPDATE ledger_bindings SET session_nonce = ?, "` | Stores the nonce and clears the mismatch (line 971). |
+| `Receive` (advance write) | QD | `apps/server/qd-web/v2_store.py:976` | `ingest_snapshot` | `"UPDATE ledger_bindings SET highest_seen_epoch = ?, "` | Commits the higher stamp to `state.db`. |
+| `Receive` (install after commit) | QD | `apps/server/qd-web/v2_store.py:985` | `ingest_snapshot` | `installing = decision.outcome in ("bind", "advance") or (` | Install runs after the state transaction closes. |
+| `Receive` (install after commit) | QD | `apps/server/qd-web/v2_store.py:989` | `ingest_snapshot` | `self._install(machine_uid, snapshot, now)` | Swaps only this ledger. |
+| `Receive` (lag repair) | QD | `apps/server/qd-web/v2_store.py:986` | `ingest_snapshot` | `decision.outcome == "refresh" and self._installed(ledger_id) != (epoch, seq, digest)` | An equal stamp reinstalls if the installed row is absent or different. |
+| `Receive` (unsupported format) | QD | `apps/server/qd-web/v2_store.py:898` | `_flag_unsupported` | `def _flag_unsupported(` | Foreign sender becomes a claimer. The owner gets `mismatch(unsupported_format)`. |
+| `Receive` (broken variant) | QD | `apps/server/qd-web/v2_store.py:430` | `ingest_decision` | `if binding.machine_uid != machine_uid:` | The planted bug has no code. It would be the lower-position check (line 441) running before this owner check. The order here is correct. |
+| `OfferMatching` | none | none | none | none | ABSENT. The uplink offers the latest `fleet/1` bytes. |
+| `OfferMatching` (SF latest bytes) | SF | `sfleet/writer.py:1108` | `_serve_locked` | `projection.publish(conn, locations["root"], fleet, cfg, writer_up=writer_up)` | The writer keeps the latest bytes current. |
+| `InstallMatching` | QD | `apps/server/qd-web/v2_store.py:968` | `ingest_snapshot` | `elif decision.outcome == "refresh":` | Equal-stamp acceptance. |
+| `InstallMatching` | QD | `apps/server/qd-web/v2_store.py:986` | `ingest_snapshot` | `self._installed(ledger_id) != (epoch, seq, digest)` | Reinstall for that ledger only. |
+| `AdvanceA` (SF side) | SF | `sfleet/projection.py:825` | `_advance` | `def _advance(` | Increments `projection_seq` when content changes. |
+| `AdvanceA` (SF side) | SF | `sfleet/projection.py:857` | `publish` | `def publish(` | Writes the new stamp. |
+| `AdvanceA` (QD side) | QD | `apps/server/qd-web/v2_store.py:974` | `ingest_snapshot` | `elif decision.outcome == "advance":` | Advances high water. |
+| `AdvanceA` (crash between commits) | QD | `apps/server/qd-web/v2_store.py:631` | `_write_state` | `def _write_state(self)` | State commit closes first. |
+| `AdvanceA` (crash between commits) | QD | `apps/server/qd-web/v2_store.py:642` | `_write_projection` | `def _write_projection(self)` | A separate transaction then writes `projection.db`. |
+| `ProbeSnapshots` | QD | `apps/server/qd-web/v2_store.py:430` | `ingest_decision` | `if binding.machine_uid != machine_uid:` | Foreign claim at any position. |
+| `ProbeSnapshots` | QD | `apps/server/qd-web/v2_store.py:441` | `ingest_decision` | `if seen < high:` | Lower position, split by nonce. |
+| `ProbeSnapshots` | QD | `apps/server/qd-web/v2_store.py:445` | `ingest_decision` | `if seen == high:` | Equal coordinates with a different digest. |
+| `ProbeSnapshots` | QD | `apps/server/qd-web/v2_store.py:513` | `snapshot_problem` | `return UNSUPPORTED` | Unsupported format. |
+| `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/v2_store.py:375` | `machine_state` | `if heard_at is None:` | Start of the mode computation. |
+| `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/v2_store.py:387` | `machine_state` | `if silent >= STALE_AFTER:` | The stale mode. |
+| `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/v2_store.py:389` | `machine_state` | `return "connected" if stream_open else "syncing"` | Connected only while a stream is open. |
+| `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/v2_store.py:784` | `stream_opened` | `def stream_opened(self, machine_uid` | Stream opens at once, with no wait on any snapshot. |
+| `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/bot_routes.py:304` | `BotRoutes.commands` | `opened=lambda: store.stream_opened(machine_uid),` | Binds the stream hooks. |
+| `ChangeLink` / `UpdateLink` (nonce) | QD | `apps/server/qd-web/v2_store.py:951` | `ingest_snapshot` | `self._note_session(state, machine_uid, session_nonce, now)` | Records the nonce on each snapshot. |
+| `ChangeLink` / `UpdateLink` (nonce rotation) | none | none | none | none | ABSENT. Rotation is the uplink's job. |
+| `ExpireRestart` | QD | `apps/server/qd-web/v2_store.py:410` | `ledger_state` | `if grace_until is not None and now < grace_until:` | Server time past `grace_until` turns `restarting` into `down`. |
+| `RebuildProjection` | QD | `apps/server/qd-web/v2_store.py:660` | `V2Store.drop_projection` | `def drop_projection(self)` | Deletes `projection.db` and recreates it empty. Only tests call it. |
+| `RebuildProjection` | QD | `apps/server/qd-web/v2_store.py:666` | `drop_projection` | `self._projection = _open(self.projection_path, PROJECTION_SCHEMA)` | `state.db` is untouched. |
+| `RebuildProjection` | QD | `apps/server/qd-web/v2_http.py:29` | `PROJECTION_FILE` | `PROJECTION_FILE = "projection.db"` | A separate file from `state.db` (line 28). |
+| `RecordAnswer` | QD | `apps/server/qd-web/bot_routes.py:168` | `_answer` | `def _answer(self, credential` | Route `POST /bot/fleet/answer-receipt`. |
+| `RecordAnswer` | QD | `apps/server/qd-web/v2_store.py:1540` | `_settle` | `"INSERT OR IGNORE INTO answer_receipts` | Writes `state.db.answer_receipts`. |
+| `ChangeFencePending` (add) | QD | `apps/server/qd-web/v2_store.py:1508` | `record_command` | `"INSERT INTO pending_commands VALUES(` | A pending fence appears with the command. |
+| `ChangeFencePending` (add) | QD | `apps/server/qd-web/v2_store.py:1627` | `expired_fences` | `"UPDATE pending_commands SET fence_dispatched_at = ? WHERE request_key = ?"` | A fence becomes active when dispatched (also at line 1029). |
+| `ChangeFencePending` (remove) | QD | `apps/server/qd-web/v2_store.py:1555` | `_settle` | `"DELETE FROM pending_commands WHERE request_key = ?"` | A receipt from the owner removes it. |
+| `ChangeFencePending` (writes re-enabled) | QD | `apps/server/qd-web/v2_store.py:415` | `ledger_state` | `if not installed or fences_pending:` | Writes return when no dispatched fence remains. |
+| `DrainAndFence(to)` | SF | `sfleet/ops.py:4163` | `ops_move` | `def ops_move(` | Move entry point. |
+| `DrainAndFence(to)` | SF | `sfleet/ops.py:4217` | `ops_move` | `require_human_confirmation(fleet, "move --cutover", summary)` | Cutover needs a human at a terminal. |
+| `DrainAndFence(to)` | SF | `sfleet/ops.py:1825` | `_export_fleet_bundle` | `"state": "migrating", "reason": "export"` | Drain step. |
+| `DrainAndFence(to)` | SF | `sfleet/ops.py:1831` | `_export_fleet_bundle` | `stopped = writer.stop_daemon(fleet)` | Stops the writer. |
+| `DrainAndFence(to)` (next epoch) | SF | `sfleet/ops.py:2228` | `mark_source_moved` | `"epoch": old_epoch + 1,` | The next epoch is the local epoch plus 1. |
+| `DrainAndFence(to)` (next epoch) | QD | `apps/server/qd-web/v2_store.py:864` | `assign_epoch` | `assigned = max(int(row[0]), int(row[1] or 0)) + 1` | The QD-side form: max(highest_seen, assigned) + 1. |
+| `DrainAndFence(to)` (next epoch) | QD | `apps/server/qd-web/captain_v2.py:435` | `CaptainRoutes._post` | `assigned = self.store.assign_epoch(epoch.group(1))` | Captain route `POST /captain/api/ledgers/{id}/assign-epoch`. |
+| `PublishFinal` | SF | `sfleet/ops.py:2235` | `mark_source_moved` | `projection.publish(conn, locations["root"], fleet, config, writer_up=False)` | Publishes the final snapshot. |
+| `PublishFinal` | SF | `sfleet/projection.py:387` | `public_lifecycle` | `return "moved", None,` | Carries `lifecycle = moved` and `moved_to`. |
+| `PublishFinal` (QD) | QD | `apps/server/qd-web/v2_store.py:974` | `ingest_snapshot` | `elif decision.outcome == "advance":` | The final snapshot is an ordinary advance. |
+| `PublishFinal` (QD) | QD | `apps/server/qd-web/v2_store.py:19` | `DOWN_LIFECYCLES` | `DOWN_LIFECYCLES = frozenset({"down", "paused", "moved"})` | `moved` shows as `down`. |
+| `CompleteHandoff` | QD | `apps/server/qd-web/v2_store.py:830` | `fence_machine` | `"UPDATE ledger_bindings SET machine_uid = ?, "` | The only code that changes the owner. It is the heir branch of a Captain fence. |
+| `CompleteHandoff` | QD | `apps/server/qd-web/v2_store.py:831` | `fence_machine` | `"session_nonce = NULL, updated_at = ? WHERE ledger_id = ?"` | Clears the nonce for the heir. |
+| `CompleteHandoff` | none | none | none | none | ABSENT as a handoff confirmation. See section 13. |
+| `PublishSuccessor` | QD | `apps/server/qd-web/v2_store.py:431` | `ingest_decision` | `return Decision("claimed_twice", "second_machine")` | The successor is a second machine until the Captain fences the old owner. |
+| `PublishSuccessor` | QD | `apps/server/qd-web/v2_store.py:437` | `ingest_decision` | `return Decision("advance", "epoch_assigned")` | After a mismatch, a snapshot at the assigned epoch or later advances. |
+| `PublishSuccessor` | SF | `sfleet/ops.py:2106` | `_import_fleet_bundle` | `imported_epoch = db.bump_epoch(conn) if cutover else db.ledger_epoch(conn)` | The target's epoch under cutover. |
+| `CaptainFence` | QD | `apps/server/qd-web/captain_v2.py:26` | `MACHINE_FENCE` | `MACHINE_FENCE = re.compile(` | Route `POST /captain/api/machines/{uid}/fence`. |
+| `CaptainFence` | QD | `apps/server/qd-web/captain_v2.py:432` | `_post` | `result = self.store.fence_machine(fence.group(1))` | Calls the store. Needs a fresh sign-in (line 429). |
+| `CaptainFence` | QD | `apps/server/qd-web/captain_v2.py:433` | `_post` | `self._disconnect(fence.group(1))` | Drops the machine's streams. |
+| `CaptainFence` | QD | `apps/server/qd-web/v2_store.py:807` | `fence_machine` | `def fence_machine(self, machine_uid` | Whole fence. |
+| `CaptainFence` (claim cleared) | QD | `apps/server/qd-web/v2_store.py:845` | `fence_machine` | `state.execute("DELETE FROM ledger_claimers WHERE machine_uid = ?"` | Clears the fenced machine's claims. |
+| `CaptainFence` (no timeout) | QD | `apps/server/qd-web/v2_store.py:433` | `ingest_decision` | `return Decision("claimed_twice", "awaiting_fence")` | No timeout releases a claim. |
+| `ExclusiveOwnerOrClaimedTwice` | QD | `apps/server/qd-web/v2_store.py:403` | `ledger_state` | `if claimed_twice:` | A claim gives `claimed_twice`, first in precedence. |
+| `ExclusiveOwnerOrClaimedTwice` | QD | `apps/server/qd-web/v2_store.py:430` | `ingest_decision` | `if binding.machine_uid != machine_uid:` | Owner first. |
+| `ExclusiveOwnerOrClaimedTwice` | QD | `apps/server/qd-web/v2_store.py:132` | `ledger_claimers` | `"PRIMARY KEY(ledger_id, machine_uid)) STRICT"` | One claim row per machine. |
+| `ExclusiveOwnerOrClaimedTwice` (writable) | QD | `apps/server/qd-web/captain_v2.py:229` | `_current` | `if state != "current":` | A claimed ledger refuses writes. |
+| `MismatchDisables` | QD | `apps/server/qd-web/v2_store.py:405` | `ledger_state` | `if mismatch:` | `mismatch` is second in precedence. |
+| `MismatchDisables` | QD | `apps/server/qd-web/v2_store.py:434` | `ingest_decision` | `if binding.mismatch_reason not in (None, UNSUPPORTED):` | A latched mismatch stays until an assigned epoch arrives. |
+| `NoSilentRewindAccepted` | QD | `apps/server/qd-web/v2_store.py:443` | `ingest_decision` | `return Decision("mismatch", REWOUND)` | A rewind is flagged. |
+| `NoSilentRewindAccepted` | QD | `apps/server/qd-web/v2_store.py:965` | `ingest_snapshot` | `"UPDATE ledger_bindings SET mismatch_reason = ?` | The flag is written. |
+| `NoDivergentDigestAccepted` | QD | `apps/server/qd-web/v2_store.py:447` | `ingest_decision` | `return Decision("mismatch", DIVERGED)` | A divergent digest is flagged. |
+| `ProjectionRebuildPreservesTerminalReceipts` | QD | `apps/server/qd-web/v2_http.py:202` | `Hosted.__init__` | `self.store = v2_store.V2Store(root / STATE_FILE, root / PROJECTION_FILE` | Two files, two connections. |
+| `ProjectionRebuildPreservesTerminalReceipts` | QD | `apps/server/qd-web/v2_store.py:596` | `V2Store.__init__` | `self._projection = _open(self.projection_path, PROJECTION_SCHEMA)` | Separate schema. |
+| `ProjectionRebuildPreservesTerminalReceipts` | QD | `apps/server/qd-web/v2_store.py:660` | `drop_projection` | `def drop_projection(self)` | Touches only `projection.db`. |
+| `ProjectionRebuildPreservesTerminalReceipts` | QD | `apps/server/qd-web/tests/test_v2_store.py:274` | test | `self.store.drop_projection()` | Test. Lines 284 and 294 are further uses. |
+| `SiblingLedgerIndependence` | QD | `apps/server/qd-web/v2_store.py:1112` | `_ledger_facts` | `def _ledger_facts(self, binding` | State is computed per ledger from that ledger's rows. |
+| `SiblingLedgerIndependence` | QD | `apps/server/qd-web/v2_store.py:1203` | `V2Store.fleets` | `def fleets(self, seat_cards` | Loops ledgers independently. |
+| `SiblingLedgerIndependence` | QD | `apps/server/qd-web/v2_store.py:1138` | `_ledger_facts` | `WHERE ledger_id = ? AND fence_dispatched_at IS NOT NULL` | Fences are scoped to one ledger. |
+| `HealthyProjectionEventuallyCatchesUp` | QD | `apps/server/qd-web/v2_store.py:986` | `ingest_snapshot` | `self._installed(ledger_id) != (epoch, seq, digest)` | An equal-stamp snapshot repairs a missing or lagging projection. |
+| `Fairness` (`WF` on Offer and Install) | none | none | none | none | Offer is ABSENT. Install runs when a snapshot arrives. |
+| `LedgerState(l)` | QD | `apps/server/qd-web/v2_store.py:392` | `ledger_state` | `def ledger_state(` | The model's `LedgerState`. |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:403` | `ledger_state` | `if claimed_twice:` | 1. `claimed_twice`. |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:405` | `ledger_state` | `if mismatch:` | 2. `mismatch`. |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:407` | `ledger_state` | `if lifecycle in DOWN_LIFECYCLES:` | 3. `down`. |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:409` | `ledger_state` | `if lifecycle == "restarting":` | 4. `restarting`. |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:413` | `ledger_state` | `if machine != "connected":` | 5. Machine state (offline, stale or syncing). |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:415` | `ledger_state` | `if not installed or fences_pending:` | 6. `syncing`. |
+| `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:417` | `ledger_state` | `return "current" if lifecycle == "running" else "mismatch"` | 7. `current`. |
+| `LedgerState(l)` (feeder) | QD | `apps/server/qd-web/v2_store.py:1141` | `_ledger_facts` | `state = ledger_state(` | Call site. |
+| `LedgerState(l)` (feeder) | QD | `apps/server/qd-web/v2_store.py:1114` | `_ledger_facts` | `"SELECT epoch, seq, digest, fleet, lifecycle, grace_until, "` | Lifecycle and grace come from `projection.db`. |
+| `LedgerState(l)` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:142` | `ledger_state` | `def ledger_state(facts` | Local twin with fewer states. |
+| `Writable(l)` / `409 ledger_not_current` | QD | `apps/server/qd-web/captain_v2.py:224` | `CaptainRoutes._current` | `def _current(self, ledger_id` | Writable check for hosted writes. |
+| `Writable(l)` / `409 ledger_not_current` | QD | `apps/server/qd-web/captain_v2.py:228` | `_current` | `state = self.store.ledger_status(ledger_id)` | Reads the state. |
+| `Writable(l)` / `409 ledger_not_current` | QD | `apps/server/qd-web/captain_v2.py:229` | `_current` | `if state != "current":` | Only `current` is writable. |
+| `Writable(l)` / `409 ledger_not_current` | QD | `apps/server/qd-web/captain_v2.py:230` | `_current` | `RouteRefusedError(409, "ledger_not_current", {"ledgerState": state})` | The refusal, with `ledgerState` in the body. |
+| `Writable(l)` / `409 ledger_not_current` (local) | QD | `apps/server/qd-local/fleetdesk.py:277` | `FleetDesk._current` | `def _current(self, ledger_id` | Same guard on the local desk. |
+| `Writable(l)` / `409 ledger_not_current` (local) | QD | `apps/server/qd-local/fleetdesk.py:284` | `_current` | `raise RefusedError(409, "ledger_not_current", extra=extra)` | Local refusal. |
+| `Writable(l)` / `409 ledger_not_current` (contract) | QD | `apps/server/api/home-v2/contract.json:79` | contract | `"ledger_not_current": 409,` | Contract entry. |
+| `Writable(l)` / `409 ledger_not_current` (doc) | QD | `apps/server/qd-web/README.md:172` | doc | `409 `ledger_not_current` with `ledgerState`` | Documents the refusal. |
+| `Writable(l)` (tests) | QD | `apps/server/qd-web/tests/test_v2_routes.py:491` | test | `"ledger_not_current", "ledgerState": "claimed_twice"` | Test. Line 596 has the `syncing` case. |
+
+### 12.3 Fairness and scope
+
+- `WF_vars(OfferMatching(l))` for each ledger: once its authorized producer has a matching snapshot
+  and can continuously send it to repair a missing or lagging projection, the uplink eventually offers
+  it. No fairness is imposed on recovery of the other ledger.
+- `WF_vars(InstallMatching(l))` for each ledger: a continuously deliverable offered matching snapshot
+  eventually runs `qd-web` snapshot acceptance and the swap. A newer high water or a nonce rotation can
+  invalidate an offer; with a stable healthy owner the latest snapshot can be offered again. A rebuild
+  does not cancel an offered packet.
+- `HealthyProjectionEventuallyCatchesUp` checks every projection gap, including after a rebuild or a
+  split durable and projection commit, provided that ledger eventually stays healthy.
+- The finite model bounds high-water changes and reconnects. It does not assume recovery of a down
+  writer, a Captain fence, or reconciliation of every pending hold to prove projection catch-up.
+- Clock and grace predicates are abstract phases, and digests are symbolic content identities.
+- A fresh-ledger restore is a different lineage and is not modeled. The manual disaster-recovery path
+  without a published old-writer fence is not modeled as a successful move.
+- `Next`, `Spec` and `BrokenSpec` compose the mapped actions. None is a separate production dispatch
+  path. TLC deadlock checking is off, because an offline ledger may stutter.
+
+## 13. Absent and proof-only
+
+### Absent from the code
+
+| Item | What was searched | Result |
+| --- | --- | --- |
+| `qd uplink` command | QD `grep uplink` over the whole tree (gitignore on): no matches. `packages/qd-cli/qd_cli/cli.py:222` (`commands = parser.add_subparsers(dest="command"`) and `:189` list only `seat`, `reply`, `read`, `owed` and `contracts`. SF `grep uplink`: only the actor class (`sfleet/db.py:923`, `sfleet/writer.py:403`) and docs/tests. | ABSENT in both repos. |
+| Uplink behaviour: SSE client, `POST /bot/fleet/snapshot` sender, `POST /bot/fleet/answer-receipt` sender, token attach, nonce rotation, `resend`, fence invocation | The repo-wide grep for `/bot/fleet/snapshot` and `answer-receipt` finds only qd-web server routes, the door policy, the contracts and tests. No client. | ABSENT. Server side is anchored. Client side is unimplemented. |
+| `DeliverPrimary` token attach | The only code reading `hold-tokens.json` is `fleetbridge.py:409`, the local desk. | ABSENT for hosted. |
+| `OfferMatching`, `resend` | No durable or in-memory send queue. | ABSENT. |
+| `LoseReply` on the hosted path | Only `fleetbridge.py:394` exists, for the local socket. | ABSENT for hosted. |
+| `qd-local` "registered daemon" | `grep bridge_register|bridge_pid|whoami` over QD: none. `bridge_register` is SF `sfleet/writer.py:1195`. `qd-local/seatsock.py:120` `_register` is chat seat registration. | ABSENT. |
+| `require_human_confirmation` in `qd-local` | `grep require_human_confirmation|human_tty` over `apps/server`: none. | ABSENT in QD. It is SF `sfleet/ops.py:284`. |
+| `CompleteHandoff` as "confirm final `moved_to`, rotate successor nonce" | `grep moved_to` in `apps/server/qd-web`: only `v2_store.py:65` (`SNAPSHOT_KEYS`) and test support. `moved_to` is never read. | ABSENT. The nearest code is the owner-change in `fence_machine` (`v2_store.py:830`). |
+| `handoff` state, `Retired` rule for the old machine after handoff | Same search. | ABSENT. Only revoked credentials retire a machine (`v2_store.py:819`). |
+| "Settings → Machines & Sources" UI | `grep "Machines & Sources"` over QD: none. The API route is `captain_v2.py:26`. | ABSENT as UI. The API exists. |
+| Same-ledger restore with a fresh epoch | `grep restore|epoch_reuse` in `sfleet/ops.py` and `sfleet/cli.py`: none. | ABSENT. `ops move --import` without `--cutover` keeps the epoch (`ops.py:2106`). |
+| Planted bug in `HoldTokensAndOfflineBroken` (fence replies `voided` without writing the tombstone) | `sfleet/db.py:1290` inserts unconditionally. | No code counterpart. It is a mutation of the INSERT at line 1290. |
+| Planted bug in `CrossMachineLedgerBroken` (lower-position check before owner check) | `v2_store.py:430` owner check precedes `:441`. | No code counterpart. It is a reorder of lines 430 and 441. |
+| `drop_projection` as a production path | Callers found only in tests. `README.md:156` says an operator may delete the file. | Production trigger ABSENT. |
+
+### Proof-only, with no code counterpart by design
+
+- `HoldTokensAndOffline`: `pending.mintedFrom`, `voidedFences`, `applyCount`, `auditFailures`, and `Tick` and `now` as a bounded clock. Also the observer `ObserveResolve`, the `Offer`/`Token` abstractions, and `Unknown` as a derived predicate.
+- `CrossMachineLedger`: `incidents`, `bindingHistory`, `receiptHistory`, `DurableView`. `Digest` and `Stamp` are symbolic stand-ins for the canonical digest at `v2_store.py:324`. The `Healthy` and `CaughtUp` predicates are derived in `_ledger_facts`, with no variable of their own.
+- Fairness clauses (`WF_vars`, `SF_vars`) have no code. The nearest is the 1 s sweep at `v2_http.py:365`.
+
+## 14. Where the code differs from the models
+
+The models follow the Master Spec. The code at the two commits named in section 9 differs from it in
+these places. Each item states what the models or the Master Spec say, then what the code does.
+
+1. **A `qd uplink` exists.** The Master Spec anchors `DeliverPrimary`, `Reconnect`, `RecordAnswer`, `Fence` and `OfferMatching` on it. No such command or process exists. See section 13.
+2. **Hold token attached by the uplink from a local-only file.** Only the local desk reads that file (`fleetbridge.py:409`, `fleetdesk.py:453`). qd-web publishes `{"command", "note"}` with no token (`captain_v2.py:255`).
+3. **Uplink "always forwards `card_resolve`, including retry after token lookup misses".**
+   - A missing token file forwards `local_hold_token = None`: `fleetbridge.py:410-411`, by line count.
+   - An unsafe token file on a one-way card is not forwarded (`fleetdesk.py:455-456`, `raise RefusedError(503, "unavailable")`).
+4. **Route `POST /captain/cards/{id}/answer` for hosted cards.** The hosted fleet route is `/captain/cards/fleet:{ledger}:{epoch}:{card}/answer` (`captain_v2.py:21`). The generic `{id}` route is the legacy seat-card route (`application.py:228`, `webapp.py:16`).
+5. **"The route checks `SocketApprovalGate` and `ledgerState`" as one action.** The gate (`auth_bridge.py:158`) checks session and CSRF. Freshness is `captain_v2.py:185`. The ledger-state check is separate (`captain_v2.py:224-230`).
+6. **"Envelope bytes remain available for delayed/replayed delivery" and the primary is pushed on SSE.** `CommandHub.publish` drops the command when no stream is open (`v2_live.py:106-107`, `stream.put(text)`). Nothing re-sends the stored envelope. Only fences are redelivered (`v2_store.py:1014`).
+7. **"`qd-local` registered daemon, `require_human_confirmation` for `human_tty`".** Neither exists in `qd-local` (section 13). The local desk is classified by kernel facts like any caller (`sfleet/writer.py:323`).
+8. **Local keys expire (model gives them `now+1`).** The `qd-local` request carries no expiry (`fleetdesk.py:459-469`, no `expires_at_unix`). The writer stores `"expires_at_unix": None` (`sfleet/db.py:1062`). Only the `sfleet` CLI sets a 30 s expiry (`cli.py:776`).
+9. **`web` and `human_tty` unsigned commands are accepted (model `SocketAccepted`).** Once keys are pinned, every unsigned signed-kind command is refused for every caller (`sfleet/writer.py:394`, `:1184`). The model is looser than the code.
+10. **Identity mismatches collapse to `superseded`.** A wrong `ledger_id` is unrecorded (`sfleet/db.py:1275-1276`; test at `tests/test_comp3_commands.py:164`). A wrong epoch is a recorded rejection (`db.py:1253-1254`). `machine_uid` is checked before the transaction (`writer.py:400`, `machine_mismatch`).
+11. **Terminal outcomes are applied, superseded, already_resolved, expired, voided.** The store also settles `rejected` (`v2_store.py:31`) and `unverifiable` (`:32`).
+12. **`RecordAnswer` needs `Online`.** `record_receipt` checks the owner and pending row only (`v2_store.py:1591-1593`). It does not check stream or ledger state.
+13. **`NoOfflineApprovalQueued` holds at mint time.** The check (`captain_v2.py:244`) and the insert (`:254`) are separate transactions. A state change between them could queue a command.
+14. **`ledger_bindings` carries the fault latches.**
+    - The claim is its own table (`v2_store.py:129`).
+    - `mismatch` is a column (`:124`).
+    - `restartExpired` is not stored. It is computed from the clock (`:409-412`).
+15. **`LedgerState` takes lifecycle from the durable binding digest.** `ledger_state` takes lifecycle and grace from `projection.db` (`v2_store.py:1114`). An empty projection gives `syncing`, not `down`.
+16. **`mismatch` clears only on handoff.**
+    - `unsupported_format` clears on the next valid snapshot (`v2_store.py:970-981`).
+    - Other mismatches clear on `assign_epoch` plus a snapshot at that epoch or later (`:435-437`, `:856-866`).
+17. **`CompleteHandoff` confirms the final `moved_to` and rotates the successor nonce.** No such code. The owner changes only in `fence_machine` (`v2_store.py:830-831`). A `moved` lifecycle shows as `down` (`:19`, `:407`).
+18. **"Only Captain fence or completed handoff retires a claim."** Only `fence_machine` does (`v2_store.py:845`).
+19. **`CaptainFence` fences the losing machine only.** It also hands the ledger to the earliest claimer when the owner is fenced (`v2_store.py:825-838`). It then voids that ledger's pending commands as `owner_fenced` (`:838`, `:1564`).
+20. **`ops move` allocates `highest_seen_epoch + 1`.** `sfleet` uses its own ledger epoch plus 1 (`ops.py:2222`, `:2228`; `db.py:265`). It never sees QD's high water. The QD allocation is `assign_epoch` (`v2_store.py:864`), reachable by the Captain route (`captain_v2.py:435`) and used only for mismatch recovery (`:435-437`).
+21. **Same-ledger restore is a fenced, fresh-epoch move.** No restore command exists. An import without `--cutover` reuses the epoch (`ops.py:2106`).
+22. **`ChangeFencePending` clears only when reachable, caught up and running.** `record_receipt` has no such condition (`v2_store.py:1569-1597`). A pending fence also counts only once dispatched (`:1138`).
+23. **`Retired` filters packets from fenced machines.** QD revokes the machine's credentials (`v2_store.py:819`, `:731`). It does not filter packets.
+24. **Retiring the old machine after a completed handoff.** No code. The old machine would be a claimer again.
+25. **`RebuildProjection` is a QD action.** Only tests call `drop_projection`. In production an operator deletes the file (`README.md:156`).
+26. **"Settings → Machines & Sources" is the fence UI.** Only the API route exists (`captain_v2.py:26`, `:432`).
+27. **`writer.py` runs the `card_resolve` transaction and receipt logic.** The logic is in `sfleet/db.py:1258` (`_run_receipt_command`). `writer.py` only authenticates and dispatches (`:1180`, `:1260`).
+
+## 15. Running TLC on these models
+
+From the repo root, with the wrapper of section 5:
+
+```
+run-tlc formal/HoldTokensAndOffline.tla -config HoldTokensAndOffline.cfg -metadir /tmp/qd-tlc
+run-tlc formal/HoldTokensAndOfflineBroken.tla -config HoldTokensAndOfflineBroken.cfg -metadir /tmp/qd-tlc
+run-tlc formal/CrossMachineLedger.tla -config CrossMachineLedger.cfg -metadir /tmp/qd-tlc
+run-tlc formal/CrossMachineLedgerBroken.tla -config CrossMachineLedgerBroken.cfg -metadir /tmp/qd-tlc
+```
+
+These four runs are not part of `check_static.py`. Results with TLC 2.19:
+
+| Config | Exit | Generated | Distinct | Depth | TLC result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `HoldTokensAndOffline.cfg` | 0 | 721051 | 9635 | 11 | `Model checking completed. No error has been found.` |
+| `HoldTokensAndOfflineBroken.cfg` | 12 | varies with the worker count | varies | 7 | `Invariant NoApplyAfterVoidFence is violated.` |
+| `CrossMachineLedger.cfg` | 0 | 555757 | 66672 | 20 | `Model checking completed. No error has been found.` |
+| `CrossMachineLedgerBroken.cfg` | 12 | 14 | 11 | 2 | `Invariant ExclusiveOwnerOrClaimedTwice is violated.` |
+
+A broken run stops at the first violation it finds, so its state counts depend on how many workers
+TLC starts. The two passing counts do not.

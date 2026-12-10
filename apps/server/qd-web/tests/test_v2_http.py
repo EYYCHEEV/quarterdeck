@@ -1,0 +1,800 @@
+import hashlib
+import http.client
+import importlib
+import io
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+support: Any = importlib.import_module("v2_support")
+chat: Any = importlib.import_module("test_chat_server")
+r3: Any = importlib.import_module("r3_helpers")
+application: Any = importlib.import_module("application")
+cards: Any = importlib.import_module("cards")
+server: Any = importlib.import_module("server")
+v2_http: Any = importlib.import_module("v2_http")
+LEDGER = support.LEDGER
+COOKIE = {"Cookie": "__Host-qd-approval=session-one"}
+JSON = {"Content-Type": "application/json"}
+ANSWER_PATH = f"/captain/cards/{support.CARD_ID}/answer"
+
+
+def iso(moment: float) -> str:
+    return datetime.fromtimestamp(moment, UTC).isoformat(timespec="seconds")
+
+
+def zulu(moment: float) -> str:
+    return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Gate:
+    def __init__(self, clock: Any) -> None:
+        self.clock = clock
+        self.refuse: Exception | None = None
+        self.fresh = True
+        self.posts: list[tuple[str, str]] = []
+
+    def authenticate(self, _request: Any) -> object:
+        if self.refuse is not None:
+            raise self.refuse
+        return self
+
+    def admit_post(self, _request: Any) -> None:
+        if self.refuse is not None:
+            raise self.refuse
+
+    def authorize_post(self, request: Any, _csrf: str) -> object:
+        if self.refuse is not None:
+            raise self.refuse
+        self.posts.append((request.method, request.path))
+        return self
+
+    def issue_csrf(self, _owner: object) -> str:
+        return "csrf-next"
+
+    def fresh_until(self, _owner: object) -> float:
+        return float(self.clock()) + (600.0 if self.fresh else -1.0)
+
+
+class HostedCase(unittest.TestCase):
+    signing = True
+
+    def new_gate(self) -> Any:
+        return Gate(self.clock)
+
+    def setUp(self) -> None:
+        self.root = support.folder(self)
+        self.clock = support.Clock(float(int(time.time())))
+        site = self.root / "site"
+        site.mkdir()
+        for name, data in chat.FILES.items():
+            (site / name).write_bytes(data)
+        self.bots_path = self.root / "chat-bots.json"
+        chat.write_bots(self.bots_path, ("bot-b", "bot-c"), at=int(self.clock.now))
+        self.mail = r3.R3Mail()
+        self.gate = self.new_gate()
+        environment: dict[str, str] = {}
+        if self.signing:
+            path = self.root / "signing"
+            path.write_bytes(support.SEED.hex().encode() + b"\n")
+            os.chmod(path, 0o400)
+            environment = {v2_http.SIGNING_KEY_FILE: str(path)}
+        self.config = server.RuntimeConfig(
+            8080,
+            "https://jmap.invalid/session",
+            "/k",
+            "/r",
+            "/g",
+            "/a",
+            str(site),
+            str(self.bots_path),
+            (),
+            ("bot-b",),
+            str(self.root / "state"),
+        )
+        self.app, self.updates = server.assemble(
+            self.config,
+            mailbox=self.mail,
+            checker=chat.Checker(),
+            gate=self.gate,
+            state=None,
+            clock=self.clock,
+            environment=environment,
+        )
+        self.hosted = self.app.v2
+        self.store = self.hosted.store
+        self.hosted.captain._wait_seconds = 0.0
+        self.addCleanup(self.hosted.stop)
+        self.addCleanup(self.updates.stop)
+        self.port = 0
+
+    def serve(self) -> None:
+        httpd = server.PrivateServer(("127.0.0.1", 0), server.handler_for(self.app))
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.port = httpd.server_address[1]
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            connection.close()
+
+    def bot(self, bearer: str, method: str, path: str, document: Any = None) -> Any:
+        body = None if document is None else json.dumps(document).encode()
+        status, _, raw = self.call(method, path, body, support.bearer_headers(bearer))
+        return status, json.loads(raw) if raw else None
+
+    def captain(self, method: str, path: str, document: Any = None) -> Any:
+        body = None if document is None else json.dumps(document).encode()
+        headers = dict(COOKIE, **(JSON if document is not None else {}))
+        status, _, raw = self.call(method, path, body, headers)
+        return status, json.loads(raw) if raw else None
+
+    def stream(self, path: str, headers: dict[str, str]) -> Any:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("GET", path, headers=headers)
+        return connection.getresponse()
+
+    def frame(self, response: Any) -> str:
+        lines: list[str] = []
+        while True:
+            line = response.fp.readline().decode("utf-8")
+            if line in ("\n", ""):
+                return "\n".join(lines)
+            lines.append(line.rstrip("\n"))
+
+    def say(
+        self,
+        sender: str,
+        bot: str,
+        text: str,
+        identifier: str,
+        *,
+        seen: bool = True,
+        **extra: Any,
+    ) -> str:
+        document = {"qd": "chat/1", "bot": bot, "text": text, **extra}
+        self.mail.inbox.append(
+            cards.MailMessage(
+                identifier,
+                sender,
+                f"CHAT: {bot}",
+                json.dumps(document),
+                iso(self.clock.now),
+                seen,
+                (identifier,),
+            )
+        )
+        self.updates.check_once()
+        return identifier
+
+    def handle(self, method: str, path: str, document: Any = None) -> Any:
+        return chat.answer(self.app.handle(chat.request(method, path, document)))
+
+    def thread(self, bot: str = "bot-b") -> Any:
+        status, body = self.handle("GET", f"/captain/api/chat/{bot}")
+        self.assertEqual(status, 200, body)
+        return body
+
+    def row(self, bot: str = "bot-b") -> Any:
+        _, rows = self.handle("GET", "/captain/api/chats")
+        return next(row for row in rows if row["bot"]["id"] == bot)
+
+    def receipt(self, bot: str, identifier: str, state: str) -> Any:
+        document = {
+            "format": "chat-receipt/1",
+            "kind": "receipt",
+            "id": f"receipt-{state}-{identifier}",
+            "seat_id": bot,
+            "msg_id": identifier,
+            "state": state,
+            "gen": 1,
+            "at_unix": int(self.clock.now),
+        }
+        return self.hosted.bots.handle(
+            "POST",
+            "/bot/chat/receipt",
+            support.bearer_headers(self.seats[bot]),
+            json.dumps(document).encode(),
+        )
+
+    def enrol_seats(self, tier: str = "A") -> None:
+        self.seats = {bot: support.seat(self.store, bot, tier) for bot in ("bot-b", "bot-c")}
+
+
+class WiringTests(HostedCase):
+    def document(self, **extra: Any) -> Path:
+        document = {
+            "format": 1,
+            "bindPort": 8080,
+            "jmapSessionUrl": "https://jmap.invalid/session",
+            "keyPath": "/k",
+            "keyReadbackPath": "/r",
+            "registryPath": "/g",
+            "authSocket": "/a",
+        }
+        document.update(extra)
+        path = Path(support.folder(self)) / "runtime.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def test_the_state_folder_is_an_optional_absolute_path(self) -> None:
+        self.assertIsNone(server.load_runtime_config(self.document()).state_dir)
+        config = server.load_runtime_config(self.document(stateDir="/var/lib/x"))
+        self.assertEqual(config.state_dir, "/var/lib/x")
+        for bad in ("relative", "", 5, None):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                server.load_runtime_config(self.document(stateDir=bad))
+
+    def test_without_a_state_folder_the_new_routes_do_not_exist(self) -> None:
+        config = server.RuntimeConfig(
+            *[
+                getattr(self.config, name)
+                for name in (
+                    "port",
+                    "session_url",
+                    "key_path",
+                    "readback_path",
+                    "registry_path",
+                    "auth_socket",
+                    "bundle_dir",
+                )
+            ]
+        )
+        app, _ = server.assemble(
+            config,
+            mailbox=self.mail,
+            checker=chat.Checker(),
+            gate=self.gate,
+            state=None,
+        )
+        self.assertIsNone(app.v2)
+        self.assertEqual(app.handle(chat.request("GET", "/captain/api/meta")).status, 404)
+        self.assertEqual(app.handle(chat.request("GET", "/captain/fleets")).status, 404)
+
+    def test_the_two_files_and_the_blob_folder_are_private(self) -> None:
+        state = self.root / "state"
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        for name in ("state.db", "projection.db"):
+            self.assertEqual((state / name).stat().st_mode & 0o777, 0o600)
+
+    def test_the_signing_file_decides_between_signed_and_read_only(self) -> None:
+        _, meta = self.handle("GET", "/captain/api/meta")
+        self.assertEqual(meta["oneWayPolicy"], "signed-hosted")
+        self.assertIsNone(v2_http.load_signer({}))
+        absent = {v2_http.SIGNING_KEY_FILE: str(self.root / "absent")}
+        self.assertIsNone(v2_http.load_signer(absent))
+        loose = self.root / "loose"
+        loose.write_bytes(support.SEED.hex().encode() + b"\n")
+        os.chmod(loose, 0o644)
+        with self.assertRaises(support.signer.SignerRefusedError):
+            v2_http.load_signer({v2_http.SIGNING_KEY_FILE: str(loose)})
+
+
+class BotHttpTests(HostedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.machine = support.enrol(self.store, "m-1")
+        self.store.stream_closed("m-1")
+        self.enrol_seats()
+        self.serve()
+
+    def sync(self, seq: int = 5) -> Any:
+        document = {"session_nonce": "nonce-one", "snapshot": support.snapshot(seq)}
+        return self.bot(self.machine, "POST", "/bot/fleet/snapshot", document)
+
+    def raw(self, text: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as link:
+            link.sendall(text)
+            parts: list[bytes] = []
+            while True:
+                part = link.recv(65536)
+                if not part:
+                    return b"".join(parts)
+                parts.append(part)
+
+    def test_a_snapshot_arrives_and_shows_in_the_captain_fleets(self) -> None:
+        status, body = self.sync()
+        self.assertEqual(
+            (status, body["outcome"], body["highestSeen"]),
+            (200, "bind", {"epoch": 3, "seq": 5}),
+        )
+        status, fleets = self.captain("GET", "/captain/fleets")
+        self.assertEqual((status, fleets["cards"][0]["id"]), (200, support.CARD_ID))
+        self.assertEqual(fleets["machines"][0]["machineUid"], "m-1")
+
+    def test_the_bot_routes_refuse_what_they_should(self) -> None:
+        status, _, raw = self.call("POST", "/bot/fleet/snapshot", b"{}", JSON)
+        self.assertEqual((status, json.loads(raw)), (401, {"error": "credential"}))
+        status, body = self.bot(self.machine, "POST", "/bot/elsewhere", {})
+        self.assertEqual((status, body), (404, {"error": "not_found"}))
+        status, headers, _ = self.call("GET", "/bot/fleet/snapshot", None, support.bearer_headers(self.machine))
+        self.assertEqual((status, headers["Allow"]), (405, "POST"))
+        status, body = self.bot(self.machine, "POST", "/bot/fleet/snapshot?x=1", {})
+        self.assertEqual(status, 400)
+
+    def test_a_body_over_one_mebibyte_or_chunked_is_refused_unread(self) -> None:
+        bearer = f"Authorization: Bearer {self.machine}\r\n".encode()
+        large = b"POST /bot/fleet/snapshot HTTP/1.1\r\nHost: x\r\n" + bearer
+        large += b"Content-Type: application/json\r\nContent-Length: 1048577\r\n\r\n"
+        self.assertTrue(self.raw(large).startswith(b"HTTP/1.0 413 "))
+        chunked = b"POST /bot/fleet/snapshot HTTP/1.1\r\nHost: x\r\n" + bearer
+        chunked += b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        self.assertTrue(self.raw(chunked).startswith(b"HTTP/1.0 400 "))
+        media = b"POST /bot/media HTTP/1.1\r\nHost: x\r\n" + bearer
+        media += b"Content-Length: 20971521\r\n\r\n"
+        self.assertTrue(self.raw(media).startswith(b"HTTP/1.0 413 "))
+
+    def test_a_seat_upload_is_served_to_the_captain_with_ranges(self) -> None:
+        data = bytes(range(256)) * 4
+        headers = support.bearer_headers(self.seats["bot-b"])
+        status, _, raw = self.call("POST", "/bot/media", data, headers)
+        uploaded = json.loads(raw)
+        self.assertEqual((status, uploaded["size"], uploaded["realm"]), (200, 1024, "seat:bot-b"))
+        sha256 = uploaded["sha256"]
+        status, headers_back, body = self.call("HEAD", f"/bot/media/{sha256}", None, headers)
+        self.assertEqual((status, headers_back["Content-Length"], body), (200, "1024", b""))
+        other = support.bearer_headers(self.seats["bot-c"])
+        self.assertEqual(self.call("HEAD", f"/bot/media/{sha256}", None, other)[0], 404)
+        path = f"/captain/media/{sha256}"
+        status, got, body = self.call("GET", path, None, COOKIE)
+        self.assertEqual((status, body), (200, data))
+        self.assertEqual(got["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(got["Content-Security-Policy"], support.media_rules.MEDIA_CSP)
+        self.assertEqual(got["Accept-Ranges"], "bytes")
+        status, got, body = self.call("GET", path, None, dict(COOKIE, Range="bytes=10-19"))
+        self.assertEqual((status, body, got["Content-Range"]), (206, data[10:20], "bytes 10-19/1024"))
+        status, got, body = self.call("GET", path, None, dict(COOKIE, Range="bytes=-4"))
+        self.assertEqual((status, body), (206, data[-4:]))
+        status, got, _ = self.call("GET", path, None, dict(COOKIE, Range="bytes=2000-"))
+        self.assertEqual((status, got["Content-Range"]), (416, "bytes */1024"))
+        status, got, body = self.call("HEAD", path, None, COOKIE)
+        self.assertEqual((status, got["Content-Length"], body), (200, "1024", b""))
+
+    def test_the_captain_media_route_needs_a_session_and_a_known_blob(self) -> None:
+        self.assertEqual(self.call("GET", "/captain/media/" + "c" * 64, None, COOKIE)[0], 404)
+        self.assertEqual(self.call("GET", "/captain/media/short", None, COOKIE)[0], 404)
+        self.assertEqual(self.call("POST", "/captain/media/" + "c" * 64, b"", COOKIE)[0], 405)
+        self.gate.refuse = application.AuthenticationRequiredError("sign in")
+        status, _, raw = self.call("GET", "/captain/media/" + "c" * 64, None, COOKIE)
+        self.assertEqual((status, json.loads(raw)), (401, {"error": "session"}))
+
+    def test_an_html_proof_is_served_inert(self) -> None:
+        self.sync()
+        headers = support.bearer_headers(self.machine)
+        status, _, raw = self.call("POST", f"/bot/media?ledger_id={LEDGER}", support.PAGE_BYTES, headers)
+        self.assertEqual((status, json.loads(raw)["sha256"]), (200, support.PAGE))
+        status, got, body = self.call("GET", f"/captain/media/{support.PAGE}", None, COOKIE)
+        self.assertEqual((status, body), (200, support.PAGE_BYTES))
+        self.assertEqual(got["Content-Security-Policy"], support.media_rules.MEDIA_CSP)
+        self.assertIn("sandbox", got["Content-Security-Policy"])
+        self.assertIn("script-src 'none'", got["Content-Security-Policy"])
+        self.assertEqual(got["X-Content-Type-Options"], "nosniff")
+        self.assertTrue(got["Content-Disposition"].startswith("inline"))
+        saved = self.call("GET", f"/captain/media/{support.PAGE}?download=1", None, COOKIE)
+        self.assertTrue(saved[1]["Content-Disposition"].startswith("attachment"))
+        self.assertEqual(got["Cross-Origin-Resource-Policy"], "same-origin")
+
+    def test_an_answer_travels_signed_to_the_machine_and_its_receipt_comes_back(
+        self,
+    ) -> None:
+        self.sync()
+        commands = self.stream("/bot/fleet/commands", support.bearer_headers(self.machine))
+        self.assertEqual(commands.status, 200)
+        self.assertEqual(self.frame(commands), ": keepalive")
+        request = {
+            "rev": 3,
+            "offerHash": support.OFFER,
+            "pick": "A",
+            "note": "Go",
+            "requestKey": "req-0001",
+            "csrf": "t",
+        }
+        status, body = self.captain("POST", ANSWER_PATH, request)
+        self.assertEqual((status, body["answerState"]), (200, "unknown"))
+        kind, data = self.frame(commands).split("\n", 1)
+        sent = json.loads(data.removeprefix("data: "))
+        self.assertEqual(kind, "event: command")
+        self.assertTrue(support.signer.verify_command(support.signer.public_key(support.SEED), sent["command"]))
+        self.assertEqual(sent["note"], "Go")
+        receipt = support.answer_receipt("req-0001", "applied")
+        self.assertEqual(
+            self.bot(self.machine, "POST", "/bot/fleet/answer-receipt", receipt),
+            (200, {"ok": True, "answerState": "applied"}),
+        )
+        status, body = self.captain("POST", ANSWER_PATH, request)
+        self.assertEqual((status, body["answerState"]), (200, "applied"))
+        _, fleets = self.captain("GET", "/captain/fleets")
+        self.assertEqual(fleets["cards"][0]["answerState"], "applied")
+
+    def test_the_sweeper_sends_the_fence_of_an_expired_command(self) -> None:
+        self.sync()
+        commands = self.stream("/bot/fleet/commands", support.bearer_headers(self.machine))
+        self.frame(commands)
+        support.record(
+            self.store,
+            "card_resolve",
+            "req-0001",
+            support.resolve_payload(),
+            int(self.clock.now) + 30,
+        )
+        self.clock.now += 31
+        with mock.patch.object(v2_http, "SWEEP_SECONDS", 0.01):
+            self.hosted.start()
+            kind, data = self.frame(commands).split("\n", 1)
+        fence = json.loads(data.removeprefix("data: "))
+        self.assertEqual(kind, "event: fence")
+        self.assertEqual(fence["payload"], {"target_request_key": "req-0001", "void_if_absent": True})
+
+    def test_a_stale_sign_in_is_sent_to_step_up_before_anything_is_signed(self) -> None:
+        self.sync()
+        self.gate.fresh = False
+        request = {
+            "rev": 3,
+            "offerHash": support.OFFER,
+            "pick": "A",
+            "note": "",
+            "requestKey": "req-0001",
+            "csrf": "t",
+        }
+        status, headers, _ = self.call("POST", ANSWER_PATH, json.dumps(request).encode(), dict(COOKIE, **JSON))
+        self.assertEqual(status, 303)
+        self.assertIn("/captain/step-up", headers["Location"])
+        self.assertEqual(self.store.pending_commands(), [])
+
+
+class CaptainEventTests(HostedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.serve()
+
+    def test_a_theme_change_reaches_another_open_session_as_an_event(self) -> None:
+        events = self.stream("/captain/events", COOKIE)
+        self.assertEqual(events.status, 200)
+        status, body = self.captain("PUT", "/captain/api/preferences", {"theme": "dark", "csrf": "t"})
+        self.assertEqual((status, body["preferences"]), (200, {"theme": "dark"}))
+        self.assertEqual(self.gate.posts, [("POST", "/captain/api/preferences")])
+        self.assertEqual(self.frame(events), 'id: 1\nevent: preferences\ndata: {"theme":"dark"}')
+        self.assertTrue(self.frame(events).startswith("id: 1\nevent: refresh\n"))
+        _, read = self.captain("GET", "/captain/api/preferences")
+        self.assertEqual(read["preferences"], {"theme": "dark"})
+
+    def test_a_cursor_from_before_a_restart_is_told_to_reset(self) -> None:
+        events = self.stream("/captain/events", dict(COOKIE, **{"Last-Event-ID": "999"}))
+        self.assertEqual(self.frame(events), "id: 0\nevent: reset_required\ndata: {}")
+
+    def test_a_put_needs_a_json_body_and_a_known_theme(self) -> None:
+        status, _, _ = self.call("PUT", "/captain/api/preferences", b'{"theme":"dark","csrf":"t"}', COOKIE)
+        self.assertEqual(status, 400)
+        status, body = self.captain("PUT", "/captain/api/preferences", {"theme": "sepia", "csrf": "t"})
+        self.assertEqual((status, body), (400, {"error": "bad_request"}))
+        status, headers, _ = self.call("DELETE", "/captain/api/preferences", None, COOKIE)
+        self.assertEqual((status, headers["Allow"]), (405, "GET, PUT"))
+
+    def test_a_put_without_a_session_is_401_whatever_its_body_says(self) -> None:
+        self.gate.refuse = application.AuthenticationRequiredError("sign in")
+        status, body = self.captain("PUT", "/captain/api/preferences", {"theme": "sepia", "csrf": "t"})
+        self.assertEqual((status, body), (401, {"error": "session"}))
+        status, _, raw = self.call("PUT", "/captain/api/preferences", b'{"theme":"sepia","csrf":"t"}', COOKIE)
+        self.assertEqual((status, json.loads(raw)), (401, {"error": "session"}))
+        self.assertEqual(self.store.theme(), ("system", None))
+
+
+class ReceiptTests(HostedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enrol_seats()
+
+    def test_three_stage_receipts_show_on_the_message_and_move_seen(self) -> None:
+        first = self.say(chat.ACCOUNT, "bot-b", "one", "c1@example.test")
+        body = self.thread()
+        revs = [body["rev"]]
+        self.assertEqual(
+            body["messages"][0]["receipt"],
+            {
+                "state": "sent",
+                "sentAt": iso(self.clock.now),
+                "deliveredAt": None,
+                "readAt": None,
+            },
+        )
+        self.assertEqual((body["seenUpTo"], body["seenAt"]), (None, None))
+        self.assertIn("delivered", body["features"])
+        version = self.updates.version
+        self.clock.now += 3
+        self.assertEqual(self.receipt("bot-b", first, "delivered").status, 200)
+        self.assertGreater(self.updates.version, version)
+        body = self.thread()
+        revs.append(body["rev"])
+        self.assertEqual(body["messages"][0]["receipt"]["state"], "delivered")
+        self.assertEqual(body["messages"][0]["receipt"]["deliveredAt"], zulu(self.clock.now))
+        self.assertIsNone(body["seenUpTo"])
+        self.clock.now += 4
+        self.receipt("bot-b", first, "read")
+        body = self.thread()
+        revs.append(body["rev"])
+        self.assertEqual(body["messages"][0]["receipt"]["state"], "read")
+        self.assertEqual((body["seenUpTo"], body["seenAt"]), (first, zulu(self.clock.now)))
+        self.assertEqual(len(set(revs)), 3)
+        self.assertEqual(self.row()["rev"], body["rev"])
+
+    def test_a_receipt_names_only_a_message_the_captain_sent_to_that_seat(self) -> None:
+        mine = self.say(chat.ACCOUNT, "bot-b", "one", "c1@example.test")
+        theirs = self.say("bot-b", "bot-b", "reply", "b1@example.test")
+        self.assertEqual(self.receipt("bot-b", theirs, "read").status, 404)
+        self.assertEqual(self.receipt("bot-c", mine, "read").status, 404)
+        self.assertEqual(self.receipt("bot-b", "zz@example.test", "read").status, 404)
+        self.assertEqual(self.store.chat_marks("bot-b"), {})
+
+    def test_a_reply_marks_read_only_the_messages_it_names(self) -> None:
+        one = self.say(chat.ACCOUNT, "bot-b", "one", "c1@example.test")
+        two = self.say(chat.ACCOUNT, "bot-b", "two", "c2@example.test")
+        self.say("bot-b", "bot-b", "a plain reply", "b1@example.test")
+        self.assertEqual(self.thread()["seenUpTo"], None)
+        self.clock.now += 5
+        self.say(
+            "bot-b",
+            "bot-b",
+            "about one",
+            "b2@example.test",
+            answers=[one, "unknown@example.test"],
+        )
+        body = self.thread()
+        states = {message["id"]: message.get("receipt", {}).get("state") for message in body["messages"]}
+        self.assertEqual((states[one], states[two]), ("read", "sent"))
+        self.assertEqual(body["seenUpTo"], one)
+        self.assertEqual(body["messages"][-1]["answers"], [one, "unknown@example.test"])
+        self.assertIsNotNone(self.store.chat_marks("bot-b")[one].answered_at)
+
+    def test_a_seat_that_is_not_enrolled_keeps_the_old_quiet_rule(self) -> None:
+        for entry in self.store.credentials():
+            if entry["seatId"] == "bot-b":
+                self.store.revoke_credential(entry["credentialId"])
+        self.assertIsNone(self.store.enrolment("bot-b"))
+        self.say(chat.ACCOUNT, "bot-b", "one", "c1@example.test")
+        self.clock.now += 3601
+        self.assertEqual(self.row()["quiet"], {"since": iso(self.clock.now - 3601)})
+        self.say("bot-b", "bot-b", "any reply", "b1@example.test")
+        self.assertNotIn("quiet", self.row())
+
+
+class AlertTests(HostedCase):
+    def test_undelivered_then_delivered_unread_alerts_for_a_push_seat(self) -> None:
+        self.enrol_seats("A")
+        sent = self.clock.now
+        first = self.say(chat.ACCOUNT, "bot-c", "one", "c1@example.test")
+        self.assertEqual(self.updates.service.quiet_due(), sent + 60)
+        self.clock.now += 59
+        self.assertNotIn("undelivered", self.row("bot-c"))
+        self.clock.now += 1
+        self.assertEqual(self.row("bot-c")["undelivered"], {"since": iso(sent)})
+        self.receipt("bot-c", first, "delivered")
+        delivered = self.clock.now
+        row = self.row("bot-c")
+        self.assertNotIn("undelivered", row)
+        self.assertNotIn("deliveredUnread", row)
+        self.assertEqual(self.updates.service.quiet_due(), delivered + 60)
+        self.clock.now += 60
+        self.assertEqual(self.row("bot-c")["deliveredUnread"], {"since": zulu(delivered)})
+        self.receipt("bot-c", first, "read")
+        row = self.row("bot-c")
+        self.assertNotIn("deliveredUnread", row)
+        self.assertNotIn("quiet", row)
+
+    def test_a_pull_seat_is_never_called_undelivered(self) -> None:
+        self.enrol_seats("B")
+        first = self.say(chat.ACCOUNT, "bot-c", "one", "c1@example.test")
+        self.clock.now += 600
+        self.assertNotIn("undelivered", self.row("bot-c"))
+        self.receipt("bot-c", first, "delivered")
+        self.clock.now += 60
+        self.assertIn("deliveredUnread", self.row("bot-c"))
+
+    def test_a_message_from_before_the_seat_was_enrolled_raises_no_alert(self) -> None:
+        self.say(chat.ACCOUNT, "bot-c", "old", "c0@example.test")
+        self.clock.now += 10
+        self.enrol_seats("A")
+        self.clock.now += 600
+        row = self.row("bot-c")
+        self.assertNotIn("undelivered", row)
+        self.assertNotIn("deliveredUnread", row)
+
+    def test_a_commander_is_owed_until_a_reply_names_the_message(self) -> None:
+        self.enrol_seats("B")
+        sent = self.clock.now
+        one = self.say(chat.ACCOUNT, "bot-b", "one", "c1@example.test")
+        self.receipt("bot-b", one, "read")
+        self.clock.now += 100
+        self.say("bot-b", "bot-b", "a reply that names nothing", "b1@example.test")
+        self.assertEqual(self.updates.service.quiet_due(), sent + 3600)
+        self.clock.now = sent + 3600
+        self.assertEqual(self.row()["quiet"], {"since": iso(sent)})
+        self.say("bot-b", "bot-b", "the answer", "b2@example.test", answers=[one])
+        self.assertNotIn("quiet", self.row())
+        self.assertIsNone(self.updates.service.quiet_due())
+
+
+class SeatChatRouteTests(HostedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enrol_seats()
+
+    def send(self, seat: str, **fields: Any) -> Any:
+        body = {"text": "Hello", "clientId": "client-1", "csrf": "t"}
+        body.update(fields)
+        return self.handle("POST", f"/captain/api/chat/{seat}/send", body)
+
+    def upload(self, bot: str, data: bytes) -> dict[str, Any]:
+        reply = self.hosted.bots.upload(support.bearer_headers(self.seats[bot]), "", io.BytesIO(data), len(data))
+        self.assertEqual(reply.status, 200)
+        return {
+            "sha256": reply.payload["sha256"],
+            "mime": reply.payload["mime"],
+            "size": reply.payload["size"],
+            "name": "notes.txt",
+        }
+
+    def test_the_seat_is_named_in_the_path_for_reading_and_sending(self) -> None:
+        status, sent = self.send("bot-b")
+        self.assertEqual((status, sent["from"], sent["text"]), (200, "captain", "Hello"))
+        recipient, subject, body, _ = self.mail.send_calls[0]
+        self.assertEqual(
+            (recipient, subject, json.loads(body)["text"]),
+            ("bot-b", "CHAT: bot-b", "Hello"),
+        )
+        self.assertEqual([message["id"] for message in self.thread()["messages"]], [sent["id"]])
+        self.assertEqual(self.handle("GET", "/captain/api/chat/bot-b?bot=bot-c")[0], 400)
+
+    def test_an_unknown_seat_or_a_stray_field_sends_nothing(self) -> None:
+        self.assertEqual(self.send("bot-z"), (422, {"error": "bot"}))
+        self.assertEqual(self.send("bot-b", bot="bot-c")[0], 400)
+        self.assertEqual(self.handle("GET", "/captain/api/chat/bot-z"), (422, {"error": "bot"}))
+        status, _ = self.handle(
+            "PUT",
+            "/captain/api/chat/bot-b/send",
+            {"text": "x", "clientId": "c", "csrf": "t"},
+        )
+        self.assertEqual(status, 405)
+        self.assertEqual(self.mail.send_calls, [])
+
+    def test_a_send_body_may_be_as_large_as_the_old_route_allows(self) -> None:
+        self.assertEqual(application.body_limit("POST", "/captain/api/chat/bot-b/send"), 131_072)
+        self.assertEqual(application.body_limit("POST", "/captain/api/chat/bot-b/forward"), 16_384)
+        self.assertEqual(application.body_limit("GET", "/captain/api/chat/bot-b/send"), 16_384)
+
+    def test_a_bot_attachment_shows_only_when_its_seat_holds_the_blob(self) -> None:
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        foreign = self.upload("bot-c", b"notes from bot-c\n")
+        self.say("bot-b", "bot-b", "see file", "b1@example.test", attachments=[held])
+        self.say("bot-b", "bot-b", "not mine", "b2@example.test", attachments=[foreign])
+        first, second = self.thread()["messages"]
+        self.assertEqual(first["attachments"], [held])
+        self.assertNotIn("attachments", second)
+
+    def test_the_captain_can_attach_a_blob_the_store_holds(self) -> None:
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        status, sent = self.send("bot-c", attachments=[held])
+        self.assertEqual((status, sent["attachments"]), (200, [held]))
+        self.assertEqual(json.loads(self.mail.send_calls[0][2])["attachments"], [held])
+        self.assertTrue(self.store.granted(held["sha256"], "seat:bot-c"))
+        unknown = dict(held, sha256="c" * 64)
+        wrong = dict(held, size=held["size"] + 1)
+        for attachment in (unknown, wrong, {"sha256": held["sha256"]}):
+            status, body = self.send("bot-c", clientId="client-2", attachments=[attachment])
+            self.assertEqual((status, body), (422, {"error": "attachment"}))
+        self.assertEqual(len(self.mail.send_calls), 1)
+
+    def test_a_forward_carries_where_the_message_came_from(self) -> None:
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        source = self.say(
+            "bot-b",
+            "bot-b",
+            "the original words",
+            "b1@example.test",
+            attachments=[held],
+        )
+        request = {
+            "fromSeatId": "bot-b",
+            "messageId": source,
+            "clientId": "client-9",
+            "csrf": "t",
+        }
+        status, sent = self.handle("POST", "/captain/api/chat/bot-c/forward", request)
+        origin = {
+            "seatId": "bot-b",
+            "messageId": source,
+            "from": "bot",
+            "at": iso(self.clock.now),
+            "textSha256": hashlib.sha256(b"the original words").hexdigest(),
+        }
+        self.assertEqual(
+            (status, sent["text"], sent["forwardedFrom"]),
+            (200, "the original words", origin),
+        )
+        mailed = json.loads(self.mail.send_calls[0][2])
+        self.assertEqual(
+            (
+                self.mail.send_calls[0][0],
+                mailed["forwardedFrom"],
+                mailed["attachments"],
+            ),
+            ("bot-c", origin, [held]),
+        )
+        self.assertTrue(self.store.granted(held["sha256"], "seat:bot-c"))
+        shown = self.thread("bot-c")["messages"][0]
+        self.assertEqual((shown["forwardedFrom"], shown["attachments"]), (origin, [held]))
+
+    def test_a_forward_of_nothing_real_is_refused(self) -> None:
+        source = self.say("bot-b", "bot-b", "the original words", "b1@example.test")
+        cases = (
+            {"fromSeatId": "bot-b", "messageId": "zz@example.test"},
+            {"fromSeatId": "bot-c", "messageId": source},
+            {"fromSeatId": "bot-z", "messageId": source},
+            {"fromSeatId": 5, "messageId": source},
+        )
+        for case in cases:
+            request = dict(case, clientId="client-9", csrf="t")
+            reply = self.handle("POST", "/captain/api/chat/bot-c/forward", request)
+            self.assertEqual(reply, (422, {"error": "forward"}), case)
+        self.assertEqual(self.mail.send_calls, [])
+
+    def test_a_send_cannot_claim_an_origin_it_does_not_have(self) -> None:
+        source = self.say("bot-b", "bot-b", "the original words", "b1@example.test")
+        origin = {
+            "seatId": "bot-b",
+            "messageId": source,
+            "from": "bot",
+            "at": iso(self.clock.now),
+            "textSha256": hashlib.sha256(b"the original words").hexdigest(),
+        }
+        status, sent = self.send("bot-c", text="the original words", forwardedFrom=origin)
+        self.assertEqual((status, sent["forwardedFrom"]), (200, origin))
+        forged = (
+            ({"text": "other words", "forwardedFrom": origin}),
+            (
+                {
+                    "text": "the original words",
+                    "forwardedFrom": dict(origin, **{"from": "captain"}),
+                }
+            ),
+            (
+                {
+                    "text": "the original words",
+                    "forwardedFrom": dict(origin, seatId="bot-c"),
+                }
+            ),
+            ({"text": "the original words", "forwardedFrom": {"seatId": "bot-b"}}),
+        )
+        for fields in forged:
+            reply = self.send("bot-c", clientId="client-2", **fields)
+            self.assertEqual(reply, (422, {"error": "forward"}))
+        self.assertEqual(len(self.mail.send_calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

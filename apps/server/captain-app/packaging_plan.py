@@ -9,7 +9,6 @@ import stat
 from pathlib import Path
 from typing import Any
 
-
 COMPOSE_BASE_SHA256 = "be691bfa8a494db59d68a9b061e54c5a1ac344c3cf3d072e8d3c310a8ef7d781"
 DOOR_BASE_SHA256 = "68268d758de155bcdab2800a3bee179e645dd98426604d2916d5010ee1aaeb1b"
 BASE_SERVICES = {
@@ -70,13 +69,13 @@ SHIPPED_FILES = {
 }
 
 
-class PackageRefused(RuntimeError):
+class PackageRefusedError(RuntimeError):
     pass
 
 
 def _require(condition: bool, message: str) -> None:
     if not condition:
-        raise PackageRefused(f"Captain package refused: {message}")
+        raise PackageRefusedError(f"Captain package refused: {message}")
 
 
 def render_compose_diff(
@@ -84,14 +83,13 @@ def render_compose_diff(
     diff: dict[str, Any],
 ) -> dict[str, Any]:
     _require(
-        isinstance(base, dict)
-        and isinstance(base.get("services"), dict)
-        and set(base["services"]) == BASE_SERVICES,
+        isinstance(base, dict) and isinstance(base.get("services"), dict) and set(base["services"]) == BASE_SERVICES,
         "compose baseline",
     )
     _require(
         isinstance(diff, dict)
-        and set(diff) == {
+        and set(diff)
+        == {
             "format",
             "baseSha256",
             "integratedService",
@@ -105,7 +103,8 @@ def render_compose_diff(
     approval_integration = diff["integratedApproval"]
     _require(
         isinstance(integration, dict)
-        and set(integration) == {
+        and set(integration)
+        == {
             "name",
             "imageFromService",
             "definition",
@@ -134,29 +133,21 @@ def render_compose_diff(
         "current Captain service",
     )
     approval = rendered["services"]["approval"]
-    python_paths = approval.get("environment", {}).get(
-        "PYTHONPATH",
-        "",
-    ).split(":")
+    python_paths = (
+        approval.get("environment", {})
+        .get(
+            "PYTHONPATH",
+            "",
+        )
+        .split(":")
+    )
     _require(
-        approval.get("group_add", []).count(
-            approval_integration["groupAdd"]
-        )
-        == 1
-        and approval.get("volumes", []).count(
-            approval_integration["authVolume"]
-        )
-        == 1
-        and approval.get("volumes", []).count(
-            approval_integration["sourceVolume"]
-        )
-        == 1
+        approval.get("group_add", []).count(approval_integration["groupAdd"]) == 1
+        and approval.get("volumes", []).count(approval_integration["authVolume"]) == 1
+        and approval.get("volumes", []).count(approval_integration["sourceVolume"]) == 1
         and python_paths
         and python_paths[0] == approval_integration["pythonPathPrefix"]
-        and python_paths.count(
-            approval_integration["pythonPathPrefix"]
-        )
-        == 1,
+        and python_paths.count(approval_integration["pythonPathPrefix"]) == 1,
         "current approval integration",
     )
     validate_compose(rendered)
@@ -177,10 +168,9 @@ def _targets(service: dict[str, Any]) -> set[str]:
 
 
 def validate_compose(document: dict[str, Any]) -> None:
-    services = document.get("services")
+    services: Any = document.get("services")
     _require(
-        isinstance(services, dict)
-        and set(services) == BASE_SERVICES,
+        isinstance(services, dict) and set(services) == BASE_SERVICES,
         "six services",
     )
     captain = services["captain-app"]
@@ -200,19 +190,12 @@ def validate_compose(document: dict[str, Any]) -> None:
         "file bound",
     )
     _require(
-        all(
-            all(flag in entry for flag in ("nosuid", "nodev", "noexec"))
-            for entry in captain.get("tmpfs", [])
-        ),
+        all(all(flag in entry for flag in ("nosuid", "nodev", "noexec")) for entry in captain.get("tmpfs", [])),
         "safe temporary files",
     )
-    serialized = {
-        name: json.dumps(service, sort_keys=True)
-        for name, service in services.items()
-    }
+    serialized = {name: json.dumps(service, sort_keys=True) for name, service in services.items()}
     _require(
-        [name for name, value in serialized.items() if "captain-mail-key" in value]
-        == ["captain-app"],
+        [name for name, value in serialized.items() if "captain-mail-key" in value] == ["captain-app"],
         "single Captain key owner",
     )
     _require("approval-secrets" not in serialized["captain-app"], "no approval secrets")
@@ -249,7 +232,7 @@ def render_door_diff(
     _require(
         isinstance(base, dict)
         and isinstance(base.get("frontProxy", {}).get("routes"), list)
-        and len(base["frontProxy"]["routes"]) == 20,
+        and len(base["frontProxy"]["routes"]) == 26,
         "door baseline",
     )
     _require(
@@ -304,8 +287,7 @@ def validate_caddy_fragment(fragment: str) -> None:
         "exact upstream route count",
     )
     _require(
-        "path /*" not in fragment
-        and re.search(r":80(?![0-9])", fragment) is None,
+        "path /*" not in fragment and re.search(r":80(?![0-9])", fragment) is None,
         "bounded HTTPS routes",
     )
     _require(
@@ -346,7 +328,10 @@ def validate_manifest_document(document: Any) -> None:
         }
         and isinstance(document.get("files"), dict)
         and set(document["files"]) == SHIPPED_FILES
-        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None for value in document["files"].values()),
+        and all(
+            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+            for value in document["files"].values()
+        ),
         "manifest shape",
     )
 
@@ -355,7 +340,7 @@ def verify_manifest(path: Path) -> None:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise PackageRefused("Captain package refused: manifest unavailable") from None
+        raise PackageRefusedError("Captain package refused: manifest unavailable") from None
     validate_manifest_document(document)
     for name, expected in document["files"].items():
         _require(_digest(path.parent / name) == expected, f"manifest hash {name}")
@@ -369,22 +354,16 @@ def write_new(path: Path, content: bytes) -> None:
             0o600,
         )
     except OSError:
-        raise PackageRefused(
-            "Captain package refused: output is unavailable"
-        ) from None
+        raise PackageRefusedError("Captain package refused: output is unavailable") from None
     try:
         offset = 0
         while offset < len(content):
             written = os.write(descriptor, content[offset:])
             if written <= 0:
-                raise PackageRefused(
-                    "Captain package refused: output write stalled"
-                )
+                raise PackageRefusedError("Captain package refused: output write stalled")
             offset += written
         os.fsync(descriptor)
     except OSError:
-        raise PackageRefused(
-            "Captain package refused: output write failed"
-        ) from None
+        raise PackageRefusedError("Captain package refused: output write failed") from None
     finally:
         os.close(descriptor)

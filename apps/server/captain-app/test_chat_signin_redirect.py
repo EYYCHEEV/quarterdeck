@@ -247,7 +247,7 @@ class SignedOutChatPageTests(unittest.TestCase):
                 service.application = types.SimpleNamespace(_caller=caller)
                 service.sign_in = types.SimpleNamespace(require_captain=identity)
                 if failure == "caller policy":
-                    caller.side_effect = approval_security.ApprovalRefused("stand-in")
+                    caller.side_effect = approval_security.ApprovalRefusedError("stand-in")
                 elif failure == "internal":
                     identity.side_effect = RuntimeError("stand-in")
                 frame = b"[]\n" if failure == "shape" else json.dumps(document).encode()
@@ -516,7 +516,7 @@ class SignedOutChatPageTests(unittest.TestCase):
                     accept="text/event-stream, text/html",
                     **options,
                 )
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     app.open_events(request, last_event_id=None)
 
                 handler = object.__new__(server.Handler)
@@ -560,7 +560,7 @@ class SignedOutChatPageTests(unittest.TestCase):
         cases = (
             (
                 "gate says sign in required",
-                application.AuthenticationRequired("stand-in"),
+                application.AuthenticationRequiredError("stand-in"),
                 401,
                 401,
             ),
@@ -572,13 +572,13 @@ class SignedOutChatPageTests(unittest.TestCase):
             ),
             (
                 "gate refuses without a session answer",
-                approval_security.ApprovalRefused("stand-in"),
+                approval_security.ApprovalRefusedError("stand-in"),
                 403,
                 403,
             ),
             (
                 "gate is rate limited",
-                approval_security.ApprovalRateLimited("stand-in"),
+                approval_security.ApprovalRateLimitedError("stand-in"),
                 429,
                 429,
             ),

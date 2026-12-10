@@ -59,7 +59,7 @@ class ChatCacheTests(unittest.TestCase):
             self.state,
             _NoGoogle(),
         )
-        self.addCleanup(setattr, self.approval.sign_in, "_authority", None)
+        self.addCleanup(setattr, self.approval.sign_in._Installed, "authority", None)
         self.approval.trusted_proxy = "proxy"
         self.approval.public_origin = "https://quarterdeck.invalid"
         self.approval.forwarded_host = "quarterdeck.invalid"

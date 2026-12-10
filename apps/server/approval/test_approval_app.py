@@ -31,7 +31,7 @@ class FakeAuthenticator:
 
     def exchange_code(self, code, verifier, nonce, *, auth_started):
         if code != "accepted-code":
-            raise approval_security.ApprovalRefused("uniform refusal")
+            raise approval_security.ApprovalRefusedError("uniform refusal")
         return oidc.FreshIdentity("captain-subject", auth_started)
 
 
@@ -45,7 +45,7 @@ class TokenSource:
 
 
 class FakeBackend:
-    def __init__(self):
+    def __init__(self) -> None:
         self.calls = []
 
     def pending(self):
@@ -108,7 +108,16 @@ class ApprovalApplicationTests(unittest.TestCase):
         self.temporary.cleanup()
 
     @staticmethod
-    def request(method, path, *, body=b"", cookie=None, origin=None, peer="proxy.internal", caller="198.51.100.20"):
+    def request(
+        method: str,
+        path: str,
+        *,
+        body: bytes = b"",
+        cookie: str | None = None,
+        origin: str | None = None,
+        peer: str = "proxy.internal",
+        caller: str = "198.51.100.20",
+    ) -> approval_app.Request:
         headers = {
             "X-Forwarded-For": caller,
             "X-Forwarded-Proto": "https",

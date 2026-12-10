@@ -24,6 +24,7 @@ COPIED = (
     "packages/qd-cli/bin",
     "omp-quarterdeck/lock-holder.py",
     "apps/server/api/contracts-v1",
+    "apps/server/qd-local",
 )
 FAST_FLAGS = ("--no-comments", "--lint", "--format", "--types", "--dead-code", "--secrets", "--contracts")
 FAST_NAMES = " ".join(flag.removeprefix("--") for flag in FAST_FLAGS)

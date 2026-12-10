@@ -44,12 +44,12 @@ class SupportedGoogleTests(unittest.TestCase):
         for issued in (939, 1061, None, True, "990", float("nan"), float("inf")):
             with self.subTest(issued=issued):
                 provider, _ = self.provider({"iat": issued})
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     provider.exchange_code("standin-code", "V" * 43, "N" * 43, auth_started=1000.0)
         claims = GoogleOidcTests.claims(None)
         del claims["iat"]
         provider, _ = GoogleOidcTests.provider(None, claims)
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             provider.exchange_code("standin-code", "V" * 43, "N" * 43, auth_started=1000.0)
         for issued, expected in ((940, 940.0), (990, 990.0), (1060, 1000.0)):
             with self.subTest(issued=issued):
@@ -77,9 +77,9 @@ class GoogleRoundTripTests(unittest.TestCase):
         self.state = approval_security.ApprovalState(directory / "state.sqlite", b"s" * 32, clock=self.clock)
         self.provider, self.transport = GoogleOidcTests.provider(None, GoogleOidcTests.claims(None))
         self.provider.clock = self.clock
-        captain_auth._authority = None
+        captain_auth._Installed.authority = None
         captain_auth.install(self.state, self.provider)
-        self.addCleanup(setattr, captain_auth, "_authority", None)
+        self.addCleanup(setattr, captain_auth._Installed, "authority", None)
 
     def request(self, path, cookies):
         return approval_app.Request("GET", path, {"Cookie": cookies, "User-Agent": "stand-in iPhone Safari"}, bytearray(), "proxy.internal")

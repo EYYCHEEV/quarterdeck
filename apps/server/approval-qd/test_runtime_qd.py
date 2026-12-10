@@ -51,7 +51,7 @@ class RuntimeQdTests(unittest.TestCase):
             request = approval_app.Request('GET', '/captain/login', {'X-Forwarded-For': '192.0.2.20', 'X-Forwarded-Host': urlsplit(document['publicOrigin']).netloc, 'X-Forwarded-Proto': 'https'}, bytearray(), 'proxy.internal')
             response = application.handle(request)
             observed.append((response.status, parse_qs(urlsplit(dict(response.headers).get('Location', '')).query).get('redirect_uri')))
-        with mock.patch.object(server.sys, 'argv', ['server.py', '--config', str(self.config)]), mock.patch.object(server.oidc, 'load_config', return_value=private), mock.patch.object(server.captain_auth, '_authority', None), mock.patch.object(server, 'serve', side_effect=capture):
+        with mock.patch.object(server.sys, 'argv', ['server.py', '--config', str(self.config)]), mock.patch.object(server.oidc, 'load_config', return_value=private), mock.patch.object(server.captain_auth._Installed, "authority", None), mock.patch.object(server, 'serve', side_effect=capture):
             status = server.main()
         self.assertEqual(private.redirect_uri, 'https://mail.qd.example.invalid/captain/oidc/callback')
         return status, observed
@@ -72,7 +72,7 @@ class RuntimeQdTests(unittest.TestCase):
                 document = self.document()
                 document['oidcRedirectUri'] = value
                 self.config.write_text(json.dumps(document))
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     server.load_runtime_config(self.config)
 
 

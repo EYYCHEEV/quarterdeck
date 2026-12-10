@@ -1,7 +1,12 @@
 import json
 import unittest
-from datetime import datetime, timezone
-from pathlib import Path
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Any, ClassVar, Never
+
+import lane_paths
+
+PKG = lane_paths.PKG
 
 import cards
 import live
@@ -9,29 +14,32 @@ from checker_adapter import CheckResult
 
 
 class FakeMail:
-    def __init__(self, messages=()):
+    def __init__(self, messages: Iterable[cards.MailMessage] = ()) -> None:
         self.inbox = list(messages)
-        self.sent = []
+        self.sent: list[tuple[str, str, str, str]] = []
 
-    def messages(self):
+    def messages(self) -> list[cards.MailMessage]:
         return list(self.inbox)
 
-    def send(self, recipient, subject, body, resend_key):
+    def send(self, recipient: str, subject: str, body: str, resend_key: str) -> str:
         self.sent.append((recipient, subject, body, resend_key))
         return f"sent-{len(self.sent)}"
 
-    def send_answer(self, recipient, subject, body, resend_key):
+    def send_answer(self, recipient: str, subject: str, body: str, resend_key: str) -> str | None:
         self.send(recipient, subject, body, resend_key)
         return None
 
-    def send_chat(self, recipient, subject, body, resend_key):
+    def send_chat(self, recipient: str, subject: str, body: str, resend_key: str) -> tuple[str, bool]:
         return self.send(recipient, subject, body, resend_key), json.loads(body)["fresh"]
+
+    def mark_seen(self, mail_ids: list[str]) -> Never:
+        raise AssertionError(f"Unexpected mark_seen: {mail_ids}")
 
 
 class FixtureChecker:
-    def __init__(self):
-        self.calls = []
-        self.build_calls = []
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.build_calls: list[tuple[str | int, ...]] = []
         self.registry = {
             "Repo": "repo-lead",
             "Fleet": "bot-a",
@@ -41,37 +49,42 @@ class FixtureChecker:
         self.account_name = "account-user"
         self.oversight_bot = "bot-a"
         self.active_bots = frozenset(self.registry.values())
+
     def check(
         self,
-        subject,
-        body,
+        subject: str,
+        body: str,
         *,
-        sender,
-        poster=None,
-        base=None,
-        current_rev=None,
-    ):
+        sender: str,
+        poster: str | None = None,
+        base: dict[str, Any] | None = None,
+        **_unused: int | None,
+    ) -> CheckResult:
         self.calls.append((subject, sender))
         try:
             document = json.loads(body)
         except ValueError:
             return CheckResult(None, ("body must be JSON",), False)
         kind = document.get("qd")
-        errors = () if (
-            kind in {
-                "card/1",
-                "update/1",
-                "withdraw/1",
-                "comment/1",
-                "answer/1",
-            }
-            and document.get("valid", True)
-        ) else ("card refused",)
+        errors: tuple[str, ...] = (
+            ()
+            if (
+                kind
+                in {
+                    "card/1",
+                    "update/1",
+                    "withdraw/1",
+                    "comment/1",
+                    "answer/1",
+                }
+                and document.get("valid", True)
+            )
+            else ("card refused",)
+        )
         ownership_refused = False
-        if not errors and kind == "card/1":
-            if self.registry.get(document.get("project")) != sender:
-                errors = ("project: owner",)
-                ownership_refused = True
+        if not errors and kind == "card/1" and self.registry.get(document.get("project")) != sender:
+            errors = ("project: owner",)
+            ownership_refused = True
         if not errors and kind in {"update/1", "withdraw/1"}:
             if poster is None:
                 errors = ("card: unknown-card",)
@@ -84,25 +97,22 @@ class FixtureChecker:
             ownership_refused = True
         merged = None
         if not errors and kind == "update/1":
+            assert base is not None
             merged = {
                 **base,
-                **{
-                    key: value
-                    for key, value in document.items()
-                    if key not in {"qd", "card", "rev"}
-                },
+                **{key: value for key, value in document.items() if key not in {"qd", "card", "rev"}},
             }
         return CheckResult(document, errors, ownership_refused, merged)
 
     def build_answers(
         self,
-        card_id,
-        revision,
-        pick,
-        note,
-        at,
-        poster,
-    ):
+        card_id: str,
+        revision: int,
+        pick: str,
+        note: str,
+        at: str,
+        poster: str,
+    ) -> tuple[list[tuple[str, str, str, str]], int, tuple[str, ...]]:
         self.build_calls.append(("answer", card_id, revision, pick))
         body = json.dumps(
             {
@@ -115,19 +125,14 @@ class FixtureChecker:
             },
             separators=(",", ":"),
         )
-        recipients = [poster] + (
-            [] if poster == self.oversight_bot else [self.oversight_bot]
-        )
+        recipients = [poster] + ([] if poster == self.oversight_bot else [self.oversight_bot])
         return (
             [
                 (
                     recipient,
                     f"ANSWER: {card_id} {pick}",
                     body,
-                    (
-                        f"answer:{card_id}:rev{revision}:{pick}:"
-                        f"to-{recipient}"
-                    ),
+                    (f"answer:{card_id}:rev{revision}:{pick}:to-{recipient}"),
                 )
                 for recipient in recipients
             ],
@@ -135,7 +140,7 @@ class FixtureChecker:
             (),
         )
 
-    def build_comment(self, card_id, text):
+    def build_comment(self, card_id: str, text: str) -> tuple[tuple[str, str, str], tuple[str, ...]]:
         self.build_calls.append(("comment", card_id, text))
         return (
             (
@@ -154,12 +159,14 @@ class FixtureChecker:
         )
 
 
-def message(mail_id, sender, subject, document, sent="2026-11-02T10:00:00-05:00"):
+def message(
+    mail_id: str, sender: str, subject: str, document: object, sent: str = "2026-11-02T10:00:00-05:00"
+) -> cards.MailMessage:
     body = document if isinstance(document, str) else json.dumps(document, separators=(",", ":"))
     return cards.MailMessage(mail_id, sender, subject, body, sent)
 
 
-def card(card_id, project, lane, title, **extra):
+def card(card_id: str, project: str, lane: str, title: str, **extra: object) -> dict[str, Any]:
     return {
         "qd": "card/1",
         "id": card_id,
@@ -172,19 +179,26 @@ def card(card_id, project, lane, title, **extra):
 
 
 class CardInboxTests(unittest.TestCase):
-    def test_list_builds_projects_lanes_and_cards_and_routes_refusals(self):
-        mail = FakeMail([
-            message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
-            message("m2", "bot-a", "CARD: Fleet", card("bot-a-1", "Fleet", "Ops", "Fleet")),
-            message("m3", "bot-x", "CARD: Wrong", card("bot-x-1", "Repo", "Launch", "Wrong")),
-            message("m4", "repo-lead", "CARD: Broken", card("repo-lead-2", "Repo", "Launch", "Broken", valid=False)),
-        ])
+    def test_list_builds_projects_lanes_and_cards_and_routes_refusals(self) -> None:
+        mail = FakeMail(
+            [
+                message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
+                message("m2", "bot-a", "CARD: Fleet", card("bot-a-1", "Fleet", "Ops", "Fleet")),
+                message("m3", "bot-x", "CARD: Wrong", card("bot-x-1", "Repo", "Launch", "Wrong")),
+                message(
+                    "m4", "repo-lead", "CARD: Broken", card("repo-lead-2", "Repo", "Launch", "Broken", valid=False)
+                ),
+            ]
+        )
         service = cards.CardService(mail, FixtureChecker())
 
         listing = service.refresh()
 
         self.assertEqual(
-            [(project["name"], [(lane["name"], [item["id"] for item in lane["cards"]]) for lane in project["lanes"]]) for project in listing["projects"]],
+            [
+                (project["name"], [(lane["name"], [item["id"] for item in lane["cards"]]) for lane in project["lanes"]])
+                for project in listing["projects"]
+            ],
             [("Fleet", [("Ops", ["bot-a-1"])]), ("Repo", [("Launch", ["repo-lead-1"])])],
         )
         repo_card = listing["projects"][1]["lanes"][0]["cards"][0]
@@ -204,58 +218,74 @@ class CardInboxTests(unittest.TestCase):
                 "waitsOn": None,
             },
         )
-        self.assertEqual(listing["plainMail"], [{
-            "id": "m4",
-            "sender": "repo-lead",
-            "subject": "CARD: Broken",
-            "sent": "2026-11-02T10:00:00-05:00",
-            "buttons": False,
-            "errors": ["card refused"],
-        }])
-        self.assertEqual(mail.sent, [
-            ("bot-a", "REFUSED CARD: bot-x-1", "project: owner", "refused:m3")
-        ])
+        self.assertEqual(
+            listing["plainMail"],
+            [
+                {
+                    "id": "m4",
+                    "sender": "repo-lead",
+                    "subject": "CARD: Broken",
+                    "sent": "2026-11-02T10:00:00-05:00",
+                    "buttons": False,
+                    "errors": ["card refused"],
+                }
+            ],
+        )
+        self.assertEqual(mail.sent, [("bot-a", "REFUSED CARD: bot-x-1", "project: owner", "refused:m3")])
         self.assertNotIn("bot-x-1", json.dumps(listing))
 
-    def test_answer_is_exactly_once_and_accepts_an_older_revision_with_a_flag(self):
-        mail = FakeMail([
-            message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
-            message("m2", "repo-lead", "UPDATE: repo-lead-1", {
-                "qd": "update/1",
-                "card": "repo-lead-1",
-                "rev": 2,
-                "title": "Choose again",
-                "options": [{"label": "A. New first"}, {"label": "B. New second"}],
-            }),
-        ])
+    def test_answer_is_exactly_once_and_accepts_an_older_revision_with_a_flag(self) -> None:
+        mail = FakeMail(
+            [
+                message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
+                message(
+                    "m2",
+                    "repo-lead",
+                    "UPDATE: repo-lead-1",
+                    {
+                        "qd": "update/1",
+                        "card": "repo-lead-1",
+                        "rev": 2,
+                        "title": "Choose again",
+                        "options": [{"label": "A. New first"}, {"label": "B. New second"}],
+                    },
+                ),
+            ]
+        )
         checker = FixtureChecker()
         service = cards.CardService(mail, checker)
         service.refresh()
-        now = datetime(2026, 11, 2, 18, 5, tzinfo=timezone.utc)
+        now = datetime(2026, 11, 2, 18, 5, tzinfo=UTC)
 
         receipt = service.answer("repo-lead-1", 1, "A", "Use the first", now=now)
         repeated = service.answer("repo-lead-1", 1, "A", "Use the first", now=now)
 
         self.assertEqual(receipt, repeated)
-        self.assertEqual(receipt, {
-            "message": "Got it: repo-lead-1 A at 1:05 PM ET",
-            "stale": True,
-            "rev": 1,
-        })
+        self.assertEqual(
+            receipt,
+            {
+                "message": "Got it: repo-lead-1 A at 1:05 PM ET",
+                "stale": True,
+                "rev": 1,
+            },
+        )
         self.assertEqual([entry[0] for entry in mail.sent], ["repo-lead", "bot-a", "repo-lead", "bot-a"])
         self.assertEqual(
             [entry[1] for entry in mail.sent],
             ["ANSWER: repo-lead-1 A"] * 4,
         )
         bodies = [json.loads(entry[2]) for entry in mail.sent]
-        self.assertEqual(bodies[0], {
-            "qd": "answer/1",
-            "card": "repo-lead-1",
-            "rev": 1,
-            "pick": "A",
-            "note": "Use the first",
-            "at": "2026-11-02T13:05:00-05:00",
-        })
+        self.assertEqual(
+            bodies[0],
+            {
+                "qd": "answer/1",
+                "card": "repo-lead-1",
+                "rev": 1,
+                "pick": "A",
+                "note": "Use the first",
+                "at": "2026-11-02T13:05:00-05:00",
+            },
+        )
         self.assertEqual(bodies, [bodies[0]] * 4)
         self.assertEqual(
             [entry[3] for entry in mail.sent],
@@ -273,37 +303,59 @@ class CardInboxTests(unittest.TestCase):
                 ("ANSWER: repo-lead-1 A", "account-user"),
             ],
         )
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.answer("repo-lead-1", 1, "C", "", now=now)
 
-    def test_one_card_returns_latest_revision_and_its_whole_thread(self):
-        mail = FakeMail([
-            message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
-            message("m2", "other-bot", "COMMENT: repo-lead-1", {
-                "qd": "comment/1",
-                "card": "repo-lead-1",
-                "text": "Extra context",
-            }),
-            message("m3", "bot-a", "UPDATE: repo-lead-1", {
-                "qd": "update/1",
-                "card": "repo-lead-1",
-                "rev": 2,
-                "title": "Choose now",
-            }),
-            message("m4", "account-user", "ANSWER: repo-lead-1 A", {
-                "qd": "answer/1",
-                "card": "repo-lead-1",
-                "rev": 1,
-                "pick": "A",
-                "note": "",
-                "at": "2026-11-02T13:05:00-05:00",
-            }),
-            message("m5", "repo-lead", "WITHDRAW: repo-lead-1", {
-                "qd": "withdraw/1",
-                "card": "repo-lead-1",
-                "why": "No longer needed",
-            }),
-        ])
+    def test_one_card_returns_latest_revision_and_its_whole_thread(self) -> None:
+        mail = FakeMail(
+            [
+                message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
+                message(
+                    "m2",
+                    "other-bot",
+                    "COMMENT: repo-lead-1",
+                    {
+                        "qd": "comment/1",
+                        "card": "repo-lead-1",
+                        "text": "Extra context",
+                    },
+                ),
+                message(
+                    "m3",
+                    "bot-a",
+                    "UPDATE: repo-lead-1",
+                    {
+                        "qd": "update/1",
+                        "card": "repo-lead-1",
+                        "rev": 2,
+                        "title": "Choose now",
+                    },
+                ),
+                message(
+                    "m4",
+                    "account-user",
+                    "ANSWER: repo-lead-1 A",
+                    {
+                        "qd": "answer/1",
+                        "card": "repo-lead-1",
+                        "rev": 1,
+                        "pick": "A",
+                        "note": "",
+                        "at": "2026-11-02T13:05:00-05:00",
+                    },
+                ),
+                message(
+                    "m5",
+                    "repo-lead",
+                    "WITHDRAW: repo-lead-1",
+                    {
+                        "qd": "withdraw/1",
+                        "card": "repo-lead-1",
+                        "why": "No longer needed",
+                    },
+                ),
+            ]
+        )
         service = cards.CardService(mail, FixtureChecker())
         service.refresh()
 
@@ -323,20 +375,32 @@ class CardInboxTests(unittest.TestCase):
         )
         self.assertEqual(found["thread"][1]["document"]["text"], "Extra context")
 
-    def test_comments_and_bot_chat_send_as_configured_account_with_stable_keys(self):
-        mail = FakeMail([
-            message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
-            message("m2", "bot-a", "CHAT: bot-a", {
-                "qd": "chat/1",
-                "bot": "bot-a",
-                "text": "Ready?",
-            }),
-            message("m3", "account-user", "CHAT: bot-a", {
-                "qd": "chat/1",
-                "bot": "bot-a",
-                "text": "Yes",
-            }),
-        ])
+    def test_comments_and_bot_chat_send_as_configured_account_with_stable_keys(self) -> None:
+        mail = FakeMail(
+            [
+                message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
+                message(
+                    "m2",
+                    "bot-a",
+                    "CHAT: bot-a",
+                    {
+                        "qd": "chat/1",
+                        "bot": "bot-a",
+                        "text": "Ready?",
+                    },
+                ),
+                message(
+                    "m3",
+                    "account-user",
+                    "CHAT: bot-a",
+                    {
+                        "qd": "chat/1",
+                        "bot": "bot-a",
+                        "text": "Yes",
+                    },
+                ),
+            ]
+        )
         checker = FixtureChecker()
         service = cards.CardService(mail, checker)
         service.refresh()
@@ -379,21 +443,27 @@ class CardInboxTests(unittest.TestCase):
                 "chat:bot-a:request-2",
             ],
         )
-        self.assertEqual(json.loads(mail.sent[0][2]), {
-            "qd": "comment/1",
-            "card": "repo-lead-1",
-            "text": "One detail",
-        })
-        self.assertEqual(json.loads(mail.sent[2][2]), {
-            "qd": "chat/1",
-            "bot": "bot-a",
-            "text": "Go ahead",
-            "clientId": "request-2",
-            "fresh": False,
-        })
+        self.assertEqual(
+            json.loads(mail.sent[0][2]),
+            {
+                "qd": "comment/1",
+                "card": "repo-lead-1",
+                "text": "One detail",
+            },
+        )
+        self.assertEqual(
+            json.loads(mail.sent[2][2]),
+            {
+                "qd": "chat/1",
+                "bot": "bot-a",
+                "text": "Go ahead",
+                "clientId": "request-2",
+                "fresh": False,
+            },
+        )
         self.assertIn(("COMMENT: repo-lead-1", "account-user"), checker.calls)
 
-    def test_chat_list_contains_every_fresh_listed_bot(self):
+    def test_chat_list_contains_every_fresh_listed_bot(self) -> None:
         mail = FakeMail(
             [
                 message(
@@ -409,7 +479,8 @@ class CardInboxTests(unittest.TestCase):
             ]
         )
         service = cards.CardService(
-            mail, FixtureChecker(),
+            mail,
+            FixtureChecker(),
             bot_source=lambda: {"bot-a", "bot-b", "bot-d", "repo-lead"},
         )
         service.refresh()
@@ -428,8 +499,7 @@ class CardInboxTests(unittest.TestCase):
         )
         self.assertFalse(fourth["unread"])
 
-
-    def test_chat_uses_registry_accounts_and_accepts_a_new_fourth_bot(self):
+    def test_chat_uses_registry_accounts_and_accepts_a_new_fourth_bot(self) -> None:
         class ConfiguredChecker(FixtureChecker):
             account_name = "account-user"
             oversight_bot = "bot-a"
@@ -497,10 +567,10 @@ class CardInboxTests(unittest.TestCase):
             json.loads(mail.sent[-1][2])["clientId"],
             "request-4",
         )
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("unknown-bot")
 
-    def test_first_screen_listing_is_bounded_and_marks_omitted_mail(self):
+    def test_first_screen_listing_is_bounded_and_marks_omitted_mail(self) -> None:
         messages = [
             message(
                 f"card-{number}",
@@ -531,30 +601,21 @@ class CardInboxTests(unittest.TestCase):
 
         listing = service.refresh()
 
-        shown_cards = sum(
-            len(lane["cards"])
-            for project in listing["projects"]
-            for lane in project["lanes"]
-        )
+        shown_cards = sum(len(lane["cards"]) for project in listing["projects"] for lane in project["lanes"])
         self.assertEqual(shown_cards, cards.MAX_LIST_CARDS)
         self.assertEqual(
             len(listing["plainMail"]),
             cards.MAX_LIST_PLAIN_MAIL,
         )
         self.assertTrue(listing["truncated"])
-        self.assertTrue(
-            all(
-                "body" not in item
-                for item in listing["plainMail"]
-            )
-        )
+        self.assertTrue(all("body" not in item for item in listing["plainMail"]))
         self.assertLess(len(json.dumps(listing).encode()), 64 * 1024)
 
-    def test_failed_refresh_keeps_the_last_complete_card_index(self):
+    def test_failed_refresh_keeps_the_last_complete_card_index(self) -> None:
         class FailingMail(FakeMail):
             fail = False
 
-            def messages(self):
+            def messages(self) -> list[cards.MailMessage]:
                 if self.fail:
                     raise RuntimeError("stand-in inbox failure")
                 return super().messages()
@@ -589,23 +650,25 @@ class CardInboxTests(unittest.TestCase):
             "Choice",
         )
 
-    def test_31_card_first_screen_payload_stays_under_eight_kib(self):
+    def test_31_card_first_screen_payload_stays_under_eight_kib(self) -> None:
         service = cards.CardService(
-            FakeMail([
-                message(
-                    f"card-{number}",
-                    "repo-lead",
-                    f"CARD: Choice {number}",
-                    card(
-                        f"repo-lead-{number}",
-                        "Repo",
-                        "Launch",
-                        f"Choice {number}",
-                        due="2026-11-03T09:00:00-05:00",
-                    ),
-                )
-                for number in range(1, 32)
-            ]),
+            FakeMail(
+                [
+                    message(
+                        f"card-{number}",
+                        "repo-lead",
+                        f"CARD: Choice {number}",
+                        card(
+                            f"repo-lead-{number}",
+                            "Repo",
+                            "Launch",
+                            f"Choice {number}",
+                            due="2026-11-03T09:00:00-05:00",
+                        ),
+                    )
+                    for number in range(1, 32)
+                ]
+            ),
             FixtureChecker(),
         )
 
@@ -616,7 +679,7 @@ class CardInboxTests(unittest.TestCase):
         ).encode()
 
         self.assertLess(len(encoded), 8 * 1024)
-        readme = (Path(__file__).resolve().parent.parent / "qd-web" / "README.md").read_text(encoding="utf-8")
+        readme = (PKG / "README.md").read_text(encoding="utf-8")
         self.assertIn(f"is {len(encoded)} bytes uncompressed", readme)
         for project in listing["projects"]:
             for lane in project["lanes"]:
@@ -641,7 +704,7 @@ class CardInboxTests(unittest.TestCase):
 
 class ChatSetTests(unittest.TestCase):
     @staticmethod
-    def chat_message(mail_id, sender, bot, text):
+    def chat_message(mail_id: str, sender: str, bot: str, text: str) -> cards.MailMessage:
         return message(
             mail_id,
             sender,
@@ -649,7 +712,7 @@ class ChatSetTests(unittest.TestCase):
             {"qd": "chat/1", "bot": bot, "text": text},
         )
 
-    def test_fresh_listed_chat_bots_can_be_written_to(self):
+    def test_fresh_listed_chat_bots_can_be_written_to(self) -> None:
         mail = FakeMail([self.chat_message("m1", "fern", "fern", "Hello from Fern")])
         service = cards.CardService(
             mail,
@@ -675,30 +738,30 @@ class ChatSetTests(unittest.TestCase):
             [("fern", "CHAT: fern"), ("dale", "CHAT: dale")],
         )
 
-    def test_an_unlisted_bot_is_still_refused_for_read_and_send(self):
+    def test_an_unlisted_bot_is_still_refused_for_read_and_send(self) -> None:
         service = cards.CardService(
             FakeMail(),
             FixtureChecker(),
             chat_bots=(("fern", None),),
         )
 
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("stranger")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("stranger", "Hi", "request-1")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("dale", "Hi", "request-1")
 
-    def test_without_a_fresh_source_only_the_oversight_bot_is_allowed(self):
+    def test_without_a_fresh_source_only_the_oversight_bot_is_allowed(self) -> None:
         service = cards.CardService(FakeMail(), FixtureChecker())
 
         ids = [row["id"] for row in service.chat_list()]
 
         self.assertEqual(ids, ["bot-a"])
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("fern")
 
-    def test_the_note_is_returned_only_for_the_bot_that_has_one(self):
+    def test_the_note_is_returned_only_for_the_bot_that_has_one(self) -> None:
         service = cards.CardService(
             FakeMail(),
             FixtureChecker(),
@@ -710,15 +773,15 @@ class ChatSetTests(unittest.TestCase):
         self.assertEqual(service.chat("fern")["bot"], {"id": "fern"})
         self.assertEqual(service.chat("bot-a")["bot"], {"id": "bot-a"})
 
-    def test_the_captains_own_account_name_cannot_be_a_chat_bot(self):
-        with self.assertRaises(cards.CardRefused):
+    def test_the_captains_own_account_name_cannot_be_a_chat_bot(self) -> None:
+        with self.assertRaises(cards.CardRefusedError):
             cards.CardService(
                 FakeMail(),
                 FixtureChecker(),
                 chat_bots=(("account-user", None),),
             )
 
-    def test_card_logic_is_unchanged_by_the_chat_set(self):
+    def test_card_logic_is_unchanged_by_the_chat_set(self) -> None:
         inbox = [
             message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose")),
             message("m2", "fern", "CARD: Wrong", card("fern-1", "Repo", "Launch", "Wrong")),
@@ -740,18 +803,18 @@ class ChatSetTests(unittest.TestCase):
 
 
 class CountingSource:
-    def __init__(self, *names):
+    def __init__(self, *names: str) -> None:
         self.names = set(names)
         self.calls = 0
 
-    def __call__(self):
+    def __call__(self) -> frozenset[str]:
         self.calls += 1
         return frozenset(self.names)
 
 
 class ChatSourceTests(unittest.TestCase):
     @staticmethod
-    def chat_messages(count):
+    def chat_messages(count: int) -> list[cards.MailMessage]:
         bots = ["fern", "bot-a", "dale"]
         return [
             message(
@@ -763,7 +826,7 @@ class ChatSourceTests(unittest.TestCase):
             for number in range(count)
         ]
 
-    def test_a_bot_source_grants_names_but_registry_and_runtime_do_not(self):
+    def test_a_bot_source_grants_names_but_registry_and_runtime_do_not(self) -> None:
         source = CountingSource("dale")
         service = cards.CardService(
             FakeMail(),
@@ -776,7 +839,7 @@ class ChatSourceTests(unittest.TestCase):
 
         self.assertEqual(ids, ["bot-a", "dale"])
 
-    def test_the_static_extras_do_not_grant_when_the_source_is_empty(self):
+    def test_the_static_extras_do_not_grant_when_the_source_is_empty(self) -> None:
         service = cards.CardService(
             FakeMail(),
             FixtureChecker(),
@@ -788,7 +851,7 @@ class ChatSourceTests(unittest.TestCase):
 
         self.assertEqual(ids, ["bot-a"])
 
-    def test_every_public_chat_operation_reads_the_source_once(self):
+    def test_every_public_chat_operation_reads_the_source_once(self) -> None:
         source = CountingSource("fern", "dale")
         mail = FakeMail(self.chat_messages(60))
         service = cards.CardService(mail, FixtureChecker(), bot_source=source)
@@ -804,7 +867,7 @@ class ChatSourceTests(unittest.TestCase):
                 call(*args)
                 self.assertEqual(source.calls, 1)
 
-    def test_the_source_is_read_again_by_each_operation(self):
+    def test_the_source_is_read_again_by_each_operation(self) -> None:
         source = CountingSource("fern")
         service = cards.CardService(FakeMail(), FixtureChecker(), bot_source=source)
 
@@ -815,7 +878,7 @@ class ChatSourceTests(unittest.TestCase):
 
         self.assertEqual(source.calls, 4)
 
-    def test_a_name_the_source_drops_is_refused_on_the_next_operation(self):
+    def test_a_name_the_source_drops_is_refused_on_the_next_operation(self) -> None:
         source = CountingSource("fern", "dale")
         mail = FakeMail()
         service = cards.CardService(mail, FixtureChecker(), bot_source=source)
@@ -823,15 +886,15 @@ class ChatSourceTests(unittest.TestCase):
 
         source.names.discard("fern")
 
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("fern", "Hi", "request-2")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("fern")
         self.assertNotIn("fern", [row["id"] for row in service.chat_list()])
         service.send_chat("dale", "Hi", "request-3")
         self.assertEqual([item[0] for item in mail.sent], ["fern", "dale"])
 
-    def test_the_source_cannot_add_the_captains_account(self):
+    def test_the_source_cannot_add_the_captains_account(self) -> None:
         service = cards.CardService(
             FakeMail(),
             FixtureChecker(),
@@ -842,12 +905,12 @@ class ChatSourceTests(unittest.TestCase):
 
         self.assertNotIn("account-user", ids)
         self.assertIn("fern", ids)
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.chat("account-user")
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             service.send_chat("account-user", "Hi", "request-1")
 
-    def test_the_oversight_bot_is_allowed_when_the_source_is_empty(self):
+    def test_the_oversight_bot_is_allowed_when_the_source_is_empty(self) -> None:
         mail = FakeMail()
         service = cards.CardService(mail, FixtureChecker(), bot_source=CountingSource())
 
@@ -856,7 +919,7 @@ class ChatSourceTests(unittest.TestCase):
         self.assertEqual(mail.sent[0][0], "bot-a")
         self.assertEqual(service.chat("bot-a")["bot"], {"id": "bot-a"})
 
-    def test_without_a_source_only_oversight_is_allowed(self):
+    def test_without_a_source_only_oversight_is_allowed(self) -> None:
         service = cards.CardService(FakeMail(), FixtureChecker(), bot_source=None)
 
         ids = sorted(row["id"] for row in service.chat_list())
@@ -866,7 +929,7 @@ class ChatSourceTests(unittest.TestCase):
 
 class ChatRowMarkerTests(unittest.TestCase):
     @staticmethod
-    def chat(mail_id, sender, bot, text="Hi", body=None):
+    def chat(mail_id: str, sender: str, bot: str, text: str = "Hi", body: object = None) -> cards.MailMessage:
         return message(
             mail_id,
             sender,
@@ -875,13 +938,15 @@ class ChatRowMarkerTests(unittest.TestCase):
         )
 
     @staticmethod
-    def rows(service):
+    def rows(service: cards.CardService) -> dict[str, dict[str, Any]]:
         return {row["id"]: row for row in service.chat_list()}
 
-    def test_every_row_has_exactly_the_five_keys_and_last_is_a_string(self):
+    def test_every_row_has_exactly_the_five_keys_and_last_is_a_string(self) -> None:
         mail = FakeMail([self.chat("m1", "bot-d", "bot-d")])
         service = cards.CardService(
-            mail, FixtureChecker(), bot_source=lambda: {"bot-d"},
+            mail,
+            FixtureChecker(),
+            bot_source=lambda: {"bot-d"},
         )
         service.refresh()
 
@@ -889,7 +954,7 @@ class ChatRowMarkerTests(unittest.TestCase):
             self.assertEqual(set(row), {"id", "preview", "at", "last", "unread", "rev"})
             self.assertIsInstance(row["last"], str)
 
-    def test_last_is_the_id_of_the_newest_message_and_empty_for_a_chat_with_none(self):
+    def test_last_is_the_id_of_the_newest_message_and_empty_for_a_chat_with_none(self) -> None:
         mail = FakeMail(
             [
                 self.chat("m1", "bot-d", "bot-d", "Ready?"),
@@ -898,7 +963,8 @@ class ChatRowMarkerTests(unittest.TestCase):
             ]
         )
         service = cards.CardService(
-            mail, FixtureChecker(),
+            mail,
+            FixtureChecker(),
             bot_source=lambda: {"bot-a", "bot-b", "bot-d", "repo-lead"},
         )
         service.refresh()
@@ -910,7 +976,7 @@ class ChatRowMarkerTests(unittest.TestCase):
         self.assertEqual(rows["bot-b"]["last"], "")
         self.assertEqual(rows["repo-lead"]["last"], "")
 
-    def test_a_new_message_with_the_same_time_and_text_moves_last_but_not_the_other_keys(self):
+    def test_a_new_message_with_the_same_time_and_text_moves_last_but_not_the_other_keys(self) -> None:
         mail = FakeMail([self.chat("m1", "bot-d", "bot-d", "Same")])
         service = cards.CardService(mail, FixtureChecker(), bot_source=lambda: {"bot-d"})
         service.refresh()
@@ -923,7 +989,7 @@ class ChatRowMarkerTests(unittest.TestCase):
         self.assertEqual((before["at"], before["preview"]), (after["at"], after["preview"]))
         self.assertEqual((before["last"], after["last"]), ("m1", "m2"))
 
-    def test_messages_the_chat_would_not_show_never_move_last(self):
+    def test_messages_the_chat_would_not_show_never_move_last(self) -> None:
         mail = FakeMail(
             [
                 self.chat("m1", "bot-d", "bot-d"),
@@ -937,7 +1003,7 @@ class ChatRowMarkerTests(unittest.TestCase):
 
         self.assertEqual(self.rows(service)["bot-d"]["last"], "m1")
 
-    def test_a_file_bot_row_carries_last_too(self):
+    def test_a_file_bot_row_carries_last_too(self) -> None:
         mail = FakeMail([self.chat("m1", "fern", "fern")])
         service = cards.CardService(mail, FixtureChecker(), bot_source=lambda: {"fern", "dale"})
         service.refresh()
@@ -946,7 +1012,7 @@ class ChatRowMarkerTests(unittest.TestCase):
 
         self.assertEqual((rows["fern"]["last"], rows["dale"]["last"]), ("m1", ""))
 
-    def test_the_live_check_sees_a_same_time_message_and_nothing_else(self):
+    def test_the_live_check_sees_a_same_time_message_and_nothing_else(self) -> None:
         mail = FakeMail([self.chat("m1", "bot-d", "bot-d", "Same")])
         service = cards.CardService(mail, FixtureChecker(), bot_source=lambda: {"bot-d"})
         updates = live.LiveUpdates(service)
@@ -959,7 +1025,7 @@ class ChatRowMarkerTests(unittest.TestCase):
 
 
 class RemovingChecker(FixtureChecker):
-    def check(self, subject, body, **facts):
+    def check(self, subject: str, body: str, **facts: Any) -> CheckResult:
         result = super().check(subject, body, **facts)
         if result.merged is None:
             return result
@@ -975,51 +1041,116 @@ class CardSummaryFieldTests(unittest.TestCase):
     LATER_SENT = "2026-11-02T13:10:30-05:00"
     LATER_AT = "2026-11-02T13:10:00-05:00"
     WITHDRAW_SENT = "2026-11-02T14:00:00-05:00"
-    KEYS = {
-        "id", "title", "project", "lane", "due", "state", "changed-at",
-        "from", "rev", "answer", "waitsOn",
+    KEYS: ClassVar[set[str]] = {
+        "id",
+        "title",
+        "project",
+        "lane",
+        "due",
+        "state",
+        "changed-at",
+        "from",
+        "rev",
+        "answer",
+        "waitsOn",
     }
 
-    def posted(self, mail_id="m1", card_id="repo-lead-1", project="Repo", lane="Launch", sender="repo-lead"):
+    def posted(
+        self,
+        mail_id: str = "m1",
+        card_id: str = "repo-lead-1",
+        project: str = "Repo",
+        lane: str = "Launch",
+        sender: str = "repo-lead",
+    ) -> cards.MailMessage:
         return message(mail_id, sender, "CARD: Choose", card(card_id, project, lane, "Choose"), self.CARD_SENT)
 
-    def update(self, mail_id, revision, sent, sender="bot-a", title="Choose again", card_id="repo-lead-1", **changes):
-        return message(mail_id, sender, f"UPDATE: {card_id}", {
-            "qd": "update/1", "card": card_id, "rev": revision, "title": title, **changes,
-        }, sent)
+    def update(
+        self,
+        mail_id: str,
+        revision: int,
+        sent: str,
+        sender: str = "bot-a",
+        title: str = "Choose again",
+        card_id: str = "repo-lead-1",
+        **changes: object,
+    ) -> cards.MailMessage:
+        return message(
+            mail_id,
+            sender,
+            f"UPDATE: {card_id}",
+            {
+                "qd": "update/1",
+                "card": card_id,
+                "rev": revision,
+                "title": title,
+                **changes,
+            },
+            sent,
+        )
 
-    def answered(self, mail_id, pick, at, sent, sender="account-user", valid=True, card_id="repo-lead-1"):
-        return message(mail_id, sender, f"ANSWER: {card_id} {pick}", {
-            "qd": "answer/1", "card": card_id, "rev": 1, "pick": pick, "note": "", "at": at, "valid": valid,
-        }, sent)
+    def answered(
+        self,
+        mail_id: str,
+        pick: str,
+        at: str,
+        sent: str,
+        sender: str = "account-user",
+        valid: bool = True,
+        card_id: str = "repo-lead-1",
+    ) -> cards.MailMessage:
+        return message(
+            mail_id,
+            sender,
+            f"ANSWER: {card_id} {pick}",
+            {
+                "qd": "answer/1",
+                "card": card_id,
+                "rev": 1,
+                "pick": pick,
+                "note": "",
+                "at": at,
+                "valid": valid,
+            },
+            sent,
+        )
 
-    def withdrawn(self, mail_id, sent, card_id="repo-lead-1", sender="repo-lead"):
-        return message(mail_id, sender, f"WITHDRAW: {card_id}", {
-            "qd": "withdraw/1", "card": card_id, "why": "No longer needed",
-        }, sent)
+    def withdrawn(
+        self, mail_id: str, sent: str, card_id: str = "repo-lead-1", sender: str = "repo-lead"
+    ) -> cards.MailMessage:
+        return message(
+            mail_id,
+            sender,
+            f"WITHDRAW: {card_id}",
+            {
+                "qd": "withdraw/1",
+                "card": card_id,
+                "why": "No longer needed",
+            },
+            sent,
+        )
 
-    def listing(self, *messages):
+    def listing(self, *messages: cards.MailMessage) -> dict[str, dict[str, Any]]:
         service = cards.CardService(FakeMail(list(messages)), FixtureChecker())
         listing = service.refresh()
         return {
-            item["id"]: item
-            for project in listing["projects"]
-            for lane in project["lanes"]
-            for item in lane["cards"]
+            item["id"]: item for project in listing["projects"] for lane in project["lanes"] for item in lane["cards"]
         }
 
-    def serve(self, *messages, checker=None):
+    def serve(
+        self, *messages: cards.MailMessage, checker: FixtureChecker | None = None
+    ) -> tuple[cards.CardService, dict[str, Any]]:
         service = cards.CardService(FakeMail(list(messages)), checker or FixtureChecker())
         return service, service.refresh()
 
     @staticmethod
-    def grouping(listing):
+    def grouping(listing: dict[str, Any]) -> list[tuple[str, list[tuple[str, list[str]]]]]:
         return [
             (project["name"], [(lane["name"], [item["id"] for item in lane["cards"]]) for lane in project["lanes"]])
             for project in listing["projects"]
         ]
 
-    def expected(self, **changes):
+    def expected(self, **changes: object) -> dict[str, object]:
         return {
             "id": "repo-lead-1",
             "title": "Choose",
@@ -1035,7 +1166,7 @@ class CardSummaryFieldTests(unittest.TestCase):
             **changes,
         }
 
-    def test_a_card_an_update_moved_is_listed_only_under_its_new_lane(self):
+    def test_a_card_an_update_moved_is_listed_only_under_its_new_lane(self) -> None:
         service, listing = self.serve(self.posted(), self.update("m2", 2, self.UPDATE_SENT, lane="Review"))
         self.assertEqual(self.grouping(listing), [("Repo", [("Review", ["repo-lead-1"])])])
         summary = listing["projects"][0]["lanes"][0]["cards"][0]
@@ -1045,7 +1176,7 @@ class CardSummaryFieldTests(unittest.TestCase):
         )
         self.assertEqual(service.card("repo-lead-1")["card"]["lane"], summary["lane"])
 
-    def test_a_moved_card_joins_the_cards_already_in_the_new_lane_and_leaves_the_old_lane_alone(self):
+    def test_a_moved_card_joins_the_cards_already_in_the_new_lane_and_leaves_the_old_lane_alone(self) -> None:
         _, listing = self.serve(
             self.posted("m1", "repo-lead-1", lane="Launch"),
             self.posted("m2", "repo-lead-2", lane="Launch"),
@@ -1061,7 +1192,7 @@ class CardSummaryFieldTests(unittest.TestCase):
                 for item in lane["cards"]:
                     self.assertEqual(item["lane"], lane["name"])
 
-    def test_a_card_moved_twice_and_a_card_moved_back_follow_the_latest_lane(self):
+    def test_a_card_moved_twice_and_a_card_moved_back_follow_the_latest_lane(self) -> None:
         _, listing = self.serve(
             self.posted("m1", "repo-lead-1", lane="Launch"),
             self.update("m2", 2, self.UPDATE_SENT, card_id="repo-lead-1", lane="Review"),
@@ -1072,7 +1203,7 @@ class CardSummaryFieldTests(unittest.TestCase):
         )
         self.assertEqual(self.grouping(listing), [("Repo", [("Launch", ["repo-lead-4"]), ("Ship", ["repo-lead-1"])])])
 
-    def test_an_update_that_names_no_lane_keeps_the_lane_it_has_now(self):
+    def test_an_update_that_names_no_lane_keeps_the_lane_it_has_now(self) -> None:
         _, listing = self.serve(
             self.posted(),
             self.update("m2", 2, self.UPDATE_SENT, lane="Review"),
@@ -1080,7 +1211,7 @@ class CardSummaryFieldTests(unittest.TestCase):
         )
         self.assertEqual(self.grouping(listing), [("Repo", [("Review", ["repo-lead-1"])])])
 
-    def test_an_update_that_blanks_or_removes_the_lane_keeps_the_last_lane(self):
+    def test_an_update_that_blanks_or_removes_the_lane_keeps_the_last_lane(self) -> None:
         for checker in (FixtureChecker, RemovingChecker):
             for value in (None, ""):
                 with self.subTest(checker=checker.__name__, lane=value):
@@ -1094,21 +1225,21 @@ class CardSummaryFieldTests(unittest.TestCase):
                     self.assertEqual(listing["projects"][0]["lanes"][0]["cards"][0]["lane"], "Review")
                     self.assertEqual(service.card("repo-lead-1")["rev"], 3)
 
-    def test_a_refused_update_does_not_move_the_card(self):
+    def test_a_refused_update_does_not_move_the_card(self) -> None:
         _, listing = self.serve(
             self.posted(),
             self.update("m2", 2, self.UPDATE_SENT, sender="bot-x", lane="Review"),
         )
         self.assertEqual(self.grouping(listing), [("Repo", [("Launch", ["repo-lead-1"])])])
 
-    def test_an_update_never_moves_a_card_to_another_project(self):
-        service, listing = self.serve(self.posted(), self.update("m2", 2, self.UPDATE_SENT, project="Fleet", lane="Review"))
+    def test_an_update_never_moves_a_card_to_another_project(self) -> None:
+        _, listing = self.serve(self.posted(), self.update("m2", 2, self.UPDATE_SENT, project="Fleet", lane="Review"))
         self.assertEqual(self.grouping(listing), [("Repo", [("Review", ["repo-lead-1"])])])
         self.assertEqual(listing["projects"][0]["lanes"][0]["cards"][0]["project"], "Repo")
 
-    def test_every_summary_field_an_update_can_change_agrees_with_the_one_card_view(self):
+    def test_every_summary_field_an_update_can_change_agrees_with_the_one_card_view(self) -> None:
         due = "2026-11-03T09:00:00-05:00"
-        steps = (
+        steps: tuple[dict[str, Any], ...] = (
             {"lane": "Review", "due": due, "skip": "If no answer by due: nothing"},
             {"title": "Third", "due": None},
             {"lane": "Ship"},
@@ -1126,10 +1257,10 @@ class CardSummaryFieldTests(unittest.TestCase):
                     self.assertEqual(summary["rev"], found["rev"])
                     self.assertEqual(summary["state"], found["state"])
 
-    def test_an_open_card_has_every_field_and_no_answer_and_waits_on_nobody(self):
+    def test_an_open_card_has_every_field_and_no_answer_and_waits_on_nobody(self) -> None:
         self.assertEqual(self.listing(self.posted())["repo-lead-1"], self.expected())
 
-    def test_every_summary_has_exactly_the_documented_fields_with_the_documented_types(self):
+    def test_every_summary_has_exactly_the_documented_fields_with_the_documented_types(self) -> None:
         found = self.listing(
             self.posted("m1"),
             self.posted("m2", "bot-a-1", "Fleet", "Ops", "bot-a"),
@@ -1148,7 +1279,7 @@ class CardSummaryFieldTests(unittest.TestCase):
                 self.assertTrue(item["answer"] is None or (set(item["answer"]) == {"pick", "at"}))
                 self.assertTrue(item["waitsOn"] is None or type(item["waitsOn"]) is str)
 
-    def test_from_is_the_poster_and_stays_the_poster_when_someone_else_updates(self):
+    def test_from_is_the_poster_and_stays_the_poster_when_someone_else_updates(self) -> None:
         found = self.listing(
             self.posted("m1", "bot-a-1", "Fleet", "Ops", "bot-a"),
             self.posted("m2"),
@@ -1157,7 +1288,7 @@ class CardSummaryFieldTests(unittest.TestCase):
         self.assertEqual(found["bot-a-1"]["from"], "bot-a")
         self.assertEqual(found["repo-lead-1"]["from"], "repo-lead")
 
-    def test_an_update_bumps_rev_each_time_and_changes_nothing_else_it_should_not(self):
+    def test_an_update_bumps_rev_each_time_and_changes_nothing_else_it_should_not(self) -> None:
         once = self.listing(self.posted(), self.update("m2", 2, self.UPDATE_SENT))
         self.assertEqual(
             once["repo-lead-1"],
@@ -1173,7 +1304,7 @@ class CardSummaryFieldTests(unittest.TestCase):
             self.expected(title="Third", rev=3, **{"changed-at": self.ANSWER_SENT}),
         )
 
-    def test_an_update_that_is_refused_does_not_bump_rev(self):
+    def test_an_update_that_is_refused_does_not_bump_rev(self) -> None:
         found = self.listing(
             self.posted(),
             self.update("m2", 2, self.UPDATE_SENT, sender="bot-x"),
@@ -1181,7 +1312,7 @@ class CardSummaryFieldTests(unittest.TestCase):
         )
         self.assertEqual(found["repo-lead-1"], self.expected())
 
-    def test_an_answer_sets_answer_and_done_and_waits_on_the_poster(self):
+    def test_an_answer_sets_answer_and_done_and_waits_on_the_poster(self) -> None:
         for pick in ("A", "B", "cant-decide", "none"):
             with self.subTest(pick=pick):
                 found = self.listing(self.posted(), self.answered("m2", pick, self.ANSWER_AT, self.ANSWER_SENT))
@@ -1195,7 +1326,7 @@ class CardSummaryFieldTests(unittest.TestCase):
                     ),
                 )
 
-    def test_the_answer_is_the_latest_valid_one(self):
+    def test_the_answer_is_the_latest_valid_one(self) -> None:
         found = self.listing(
             self.posted(),
             self.answered("m2", "A", self.ANSWER_AT, self.ANSWER_SENT),
@@ -1211,7 +1342,7 @@ class CardSummaryFieldTests(unittest.TestCase):
             ),
         )
 
-    def test_an_invalid_answer_never_becomes_the_answer(self):
+    def test_an_invalid_answer_never_becomes_the_answer(self) -> None:
         refused_sender = self.answered("m2", "A", self.ANSWER_AT, self.ANSWER_SENT, sender="bot-x")
         broken_body = self.answered("m2", "A", self.ANSWER_AT, self.ANSWER_SENT, valid=False)
         for name, bad in (("not-the-captain", refused_sender), ("refused-by-the-checker", broken_body)):
@@ -1231,13 +1362,21 @@ class CardSummaryFieldTests(unittest.TestCase):
                     ),
                 )
 
-    def test_a_comment_after_the_answer_keeps_the_answer_and_the_wait(self):
+    def test_a_comment_after_the_answer_keeps_the_answer_and_the_wait(self) -> None:
         found = self.listing(
             self.posted(),
             self.answered("m2", "A", self.ANSWER_AT, self.ANSWER_SENT),
-            message("m3", "other-bot", "COMMENT: repo-lead-1", {
-                "qd": "comment/1", "card": "repo-lead-1", "text": "More",
-            }, self.LATER_SENT),
+            message(
+                "m3",
+                "other-bot",
+                "COMMENT: repo-lead-1",
+                {
+                    "qd": "comment/1",
+                    "card": "repo-lead-1",
+                    "text": "More",
+                },
+                self.LATER_SENT,
+            ),
         )
         self.assertEqual(
             found["repo-lead-1"],
@@ -1249,14 +1388,14 @@ class CardSummaryFieldTests(unittest.TestCase):
             ),
         )
 
-    def test_a_withdrawn_card_keeps_state_withdrawn_and_waits_on_nobody(self):
+    def test_a_withdrawn_card_keeps_state_withdrawn_and_waits_on_nobody(self) -> None:
         found = self.listing(self.posted(), self.withdrawn("m2", self.WITHDRAW_SENT))
         self.assertEqual(
             found["repo-lead-1"],
             self.expected(state="withdrawn", **{"changed-at": self.WITHDRAW_SENT}),
         )
 
-    def test_a_card_answered_and_then_withdrawn_is_withdrawn_and_waits_on_nobody(self):
+    def test_a_card_answered_and_then_withdrawn_is_withdrawn_and_waits_on_nobody(self) -> None:
         found = self.listing(
             self.posted(),
             self.answered("m2", "A", self.ANSWER_AT, self.ANSWER_SENT),
@@ -1271,7 +1410,7 @@ class CardSummaryFieldTests(unittest.TestCase):
             ),
         )
 
-    def test_a_withdrawn_card_stays_withdrawn_when_an_answer_arrives_after(self):
+    def test_a_withdrawn_card_stays_withdrawn_when_an_answer_arrives_after(self) -> None:
         found = self.listing(
             self.posted(),
             self.withdrawn("m2", self.UPDATE_SENT),
@@ -1287,17 +1426,19 @@ class CardSummaryFieldTests(unittest.TestCase):
         )
         self.assertEqual(
             cards.CardService(
-                FakeMail([
-                    self.posted(),
-                    self.withdrawn("m2", self.UPDATE_SENT),
-                    self.answered("m3", "A", self.ANSWER_AT, self.ANSWER_SENT),
-                ]),
+                FakeMail(
+                    [
+                        self.posted(),
+                        self.withdrawn("m2", self.UPDATE_SENT),
+                        self.answered("m3", "A", self.ANSWER_AT, self.ANSWER_SENT),
+                    ]
+                ),
                 FixtureChecker(),
             ).refresh()["truncated"],
             False,
         )
 
-    def test_waits_on_names_each_posters_own_done_card_only(self):
+    def test_waits_on_names_each_posters_own_done_card_only(self) -> None:
         found = self.listing(
             self.posted("m1", "repo-lead-1"),
             self.posted("m2", "bot-a-1", "Fleet", "Ops", "bot-a"),
@@ -1317,7 +1458,7 @@ class CardSummaryFieldTests(unittest.TestCase):
             },
         )
 
-    def test_the_one_card_view_is_unchanged_by_the_new_summary_fields(self):
+    def test_the_one_card_view_is_unchanged_by_the_new_summary_fields(self) -> None:
         service = cards.CardService(
             FakeMail([self.posted(), self.update("m2", 2, self.UPDATE_SENT)]),
             FixtureChecker(),

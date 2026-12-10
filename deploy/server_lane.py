@@ -89,8 +89,6 @@ def assemble_qd_web(root):
         copy_file(NOTICES, package / "THIRD_PARTY_NOTICES.md")
     tests = SERVER / "qd-web" / "tests"
     copy_directory(tests, root / "tests")
-    for name in ("mail_standins.py", "test_mail_api.py"):
-        shutil.move(root / "tests" / name, root / name)
 
 
 def assemble_app(root):
@@ -148,8 +146,7 @@ def suites(root):
 
     discover = ["discover", "-s", ".", "-p", "test_*.py"]
     return {
-        "qd-web": (qd_web, paths(qd_web, "qd-web", "."), ["discover", "-s", "tests", "-p", "test_*.py"]),
-        "qd-web-mail": (qd_web, paths(qd_web, "qd-web", "."), ["test_mail_api"]),
+        "qd-web": (qd_web, paths(qd_web, "qd-web"), ["discover", "-s", "tests", "-p", "test_*.py"]),
         "captain-app": (
             app / "captain-app",
             paths(app, "captain-app", "qd-cards", "qd-mail-stalwart", "golive/approval", "golive/shared", "golive/door"),
@@ -202,8 +199,8 @@ def suites(root):
             "",
             ["test_approval_qd", "test_deployment_qd", "test_origin_pin_fix1", "test_origin_pin_unset", "test_runtime_qd"],
         ),
-        "api-mail-v1": (SERVER / "api" / "mail-v1", paths(qd_web, "qd-web", "."), discover),
         "package-guard": (DEPLOY, str(DEPLOY), ["test_package_guard"]),
+        "qd-local": (REPOSITORY, "", ["discover", "-s", str(SERVER / "qd-local" / "tests"), "-p", "test_*.py"]),
         "wake": (REPOSITORY, str(SERVER / "wake"), ["discover", "-s", str(SERVER / "wake" / "tests"), "-p", "test_*.py"]),
     }
 

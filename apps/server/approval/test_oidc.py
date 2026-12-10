@@ -111,7 +111,7 @@ class GoogleOidcTests(unittest.TestCase):
             {"email_verified": False},
         ):
             refused, _ = self.provider(self.claims(**changed))
-            with self.assertRaises(approval_security.ApprovalRefused):
+            with self.assertRaises(approval_security.ApprovalRefusedError):
                 refused.exchange_code(
                     "standin-code", "V" * 43, "N" * 43, auth_started=1000.0
                 )
@@ -141,7 +141,7 @@ class GoogleOidcTests(unittest.TestCase):
             self.assertFalse(hasattr(config, "allowed_subject"))
 
             os.chmod(path, 0o640)
-            with self.assertRaises(approval_security.ApprovalRefused):
+            with self.assertRaises(approval_security.ApprovalRefusedError):
                 oidc.load_config(path)
 
 
@@ -251,7 +251,7 @@ class ProductionTransportParserTests(unittest.TestCase):
                 headers = tuple(
                     item for item in GOOGLE_TOKEN_HEADERS if item[0].lower() != name.lower()
                 ) + ((name, first), (name, second))
-                with self.assertRaises(approval_security.ApprovalRefused) as caught:
+                with self.assertRaises(approval_security.ApprovalRefusedError) as caught:
                     self.exchange(raw_response(200, "OK", headers, google_token_body("a.b.c")))
                 self.assertEqual(str(caught.exception), "Google sign-in response is invalid")
 
@@ -267,7 +267,7 @@ class ProductionTransportParserTests(unittest.TestCase):
             400, "Bad Request", GOOGLE_TOKEN_HEADERS, b'{"error":"invalid_grant"}'
         )
         with mock.patch.object(oidc.http.client, "HTTPSConnection", ParsedConnection):
-            with self.assertRaises(approval_security.ApprovalRefused):
+            with self.assertRaises(approval_security.ApprovalRefusedError):
                 provider.exchange_code("standin-code", "V" * 43, "N" * 43, auth_started=1000.0)
 
     def test_google_shaped_success_reaches_claims_and_returns_the_subject(self):
@@ -331,7 +331,7 @@ class GoogleIssuerFormTests(unittest.TestCase):
             None,
         ):
             with self.subTest(issuer=issuer):
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     self.provider(self.claims(iss=issuer)).exchange_code("standin-code", "V" * 43, "N" * 43, auth_started=1000.0)
         for issuer in ("https://accounts.google.com", "accounts.google.com"):
             for change in (
@@ -345,7 +345,7 @@ class GoogleIssuerFormTests(unittest.TestCase):
                 {"iat": 389},
             ):
                 with self.subTest(issuer=issuer, change=sorted(change)):
-                    with self.assertRaises(approval_security.ApprovalRefused):
+                    with self.assertRaises(approval_security.ApprovalRefusedError):
                         self.provider(self.claims(iss=issuer, **change)).exchange_code("standin-code", "V" * 43, "N" * 43, auth_started=1000.0)
 
 

@@ -26,7 +26,7 @@ class FakeOidc:
     def exchange_code(self, code, verifier, nonce, *, auth_started):
         self.exchanges.append((code, verifier, nonce))
         if code != "fixed-code":
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "stand-in code refused"
             )
         return oidc.FreshIdentity("account-user-subject", auth_started)
@@ -122,14 +122,14 @@ class CaptainAuthContractTests(unittest.TestCase):
             "/not-allowlisted",
         ):
             with self.subTest(path=path):
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     captain_auth.login_redirect(path)
 
     def test_chat_page_is_accepted_as_the_return_path_and_the_callback_lands_on_it(self):
         started = captain_auth.login_redirect("/captain/chat")
         self.assertEqual(started.status, 303)
         state = self.oidc.starts[-1]["state"]
-        self.assertEqual(captain_auth._authority._returns[state].next_path, "/captain/chat")
+        self.assertEqual(captain_auth._Installed.authority._returns[state].next_path, "/captain/chat")
         browser = (
             dict(started.headers)["Set-Cookie"]
             .split(";", 1)[0]
@@ -157,7 +157,7 @@ class CaptainAuthContractTests(unittest.TestCase):
             "//outside.invalid/captain/chat",
         ):
             with self.subTest(path=path):
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     captain_auth.login_redirect(path)
 
     def test_logout_revokes_session_and_clears_the_phone_copy(self):
@@ -176,7 +176,7 @@ class CaptainAuthContractTests(unittest.TestCase):
         for name in ("__Host-qd-approval", "__Host-qd-device"):
             self.assertIn(f"{name}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0", cookies)
         self.assertIsNone(captain_auth.require_captain(self.request(token)))
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             captain_auth.logout_response(session, {"csrf": csrf})
 
     def test_oidc_callback_returns_to_bound_connector_request_once(self):
@@ -210,7 +210,7 @@ class CaptainAuthContractTests(unittest.TestCase):
         self.assertEqual(len(cookies), 3)
         self.assertIn("SameSite=Lax", cookies[1])
         self.assertNotIn("Domain=", cookies[1])
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             captain_auth.oidc_callback(request)
 
     def _google_return(self, extra):
@@ -259,7 +259,7 @@ class CaptainAuthContractTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 request, state, browser = self._google_return(extra)
                 before = len(self.oidc.exchanges)
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     captain_auth.oidc_callback(request)
                 self.assertEqual(len(self.oidc.exchanges), before)
                 retry = approval_app.Request(
@@ -269,7 +269,7 @@ class CaptainAuthContractTests(unittest.TestCase):
                     bytearray(),
                     "private-proxy",
                 )
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     captain_auth.oidc_callback(retry)
                 self.assertEqual(len(self.oidc.exchanges), before)
 
@@ -283,7 +283,7 @@ class CaptainAuthContractTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 request, state, browser = self._google_return(extra)
                 before = len(self.oidc.exchanges)
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     captain_auth.oidc_callback(request)
                 self.assertEqual(len(self.oidc.exchanges), before)
                 retry = approval_app.Request(
@@ -293,7 +293,7 @@ class CaptainAuthContractTests(unittest.TestCase):
                     bytearray(),
                     "private-proxy",
                 )
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     captain_auth.oidc_callback(retry)
                 self.assertEqual(len(self.oidc.exchanges), before)
 
@@ -317,7 +317,7 @@ class CaptainAuthContractTests(unittest.TestCase):
             bytearray(),
             "private-proxy",
         )
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             captain_auth.oidc_callback(tampered)
 
         correct = approval_app.Request(
@@ -327,7 +327,7 @@ class CaptainAuthContractTests(unittest.TestCase):
             bytearray(),
             "private-proxy",
         )
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             captain_auth.oidc_callback(correct)
 
     def test_session_cookie_is_host_only_lax_and_csrf_is_one_use(self):

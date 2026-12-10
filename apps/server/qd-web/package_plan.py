@@ -9,7 +9,6 @@ import stat
 from pathlib import Path
 from typing import Any
 
-
 SERVICE_USER = "2700:2700"
 AUTH_GROUP = "2711"
 SHIPPED_FILES = frozenset(
@@ -21,7 +20,9 @@ SHIPPED_FILES = frozenset(
         "approval_security.py",
         "auth_bridge.py",
         "bot_list.py",
+        "bot_routes.py",
         "bundle.py",
+        "captain_v2.py",
         "cards.py",
         "chat_api.py",
         "checker_adapter.py",
@@ -31,17 +32,22 @@ SHIPPED_FILES = frozenset(
         "live.py",
         "mail_gateway.py",
         "mailstate.py",
-        "mounts.py",
+        "media_rules.py",
         "package_plan.py",
+        "picture_clean.py",
         "qd_cards.py",
         "qd_jmap.py",
         "runtime-config.template.json",
         "security.py",
         "server.py",
+        "signer.py",
+        "v2_http.py",
+        "v2_live.py",
+        "v2_media.py",
+        "v2_store.py",
         "webapp.py",
     }
 )
-OPTIONAL_FILES = frozenset({"mail_api.py"})
 VOLUMES = (
     "${QD_PACKAGE}/qd-web:/opt/quarterdeck/qd-web:ro",
     "${QD_ROOT}/qd-web-config:/etc/quarterdeck-qd-web:ro",
@@ -49,6 +55,7 @@ VOLUMES = (
     "${QD_ROOT}/volumes/captain-state:/var/lib/quarterdeck-captain:ro",
     "${QD_ROOT}/volumes/qd-web-state:/var/lib/quarterdeck-qd-web:rw",
     "${QD_ROOT}/volumes/qd-auth:/run/quarterdeck-qd-auth:ro",
+    "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:ro",
 )
 COMMAND = [
     "python3",
@@ -60,6 +67,8 @@ ENVIRONMENT = {
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
     "PYTHONPATH": "/opt/quarterdeck/qd-web",
+    "QD_SIGNING_KEY_FILE": "/run/quarterdeck-qd-web-signing/ed25519.key",
+    "QD_SIGNING_KEY_ID": "qd-web-1",
 }
 EXCEPTIONS = [
     {
@@ -94,13 +103,13 @@ FORBIDDEN_KEYS = frozenset(
 )
 
 
-class PackageRefused(RuntimeError):
+class PackageRefusedError(RuntimeError):
     pass
 
 
 def _require(condition: bool, message: str) -> None:
     if not condition:
-        raise PackageRefused(f"qd-web package refused: {message}")
+        raise PackageRefusedError(f"qd-web package refused: {message}")
 
 
 def validate_fragment(document: dict[str, Any]) -> None:
@@ -143,10 +152,10 @@ def validate_fragment(document: dict[str, Any]) -> None:
     )
     _require(definition.get("pids_limit") == 96, "process bound")
     _require(
-        definition.get("mem_limit") == definition.get("memswap_limit") == "384m",
+        definition.get("mem_limit") == definition.get("memswap_limit") == "1g",
         "memory bound",
     )
-    _require(definition.get("cpus") == "0.75", "CPU bound")
+    _require(definition.get("cpus") == "1.5", "CPU bound")
     _require(
         definition.get("ulimits") == {"nofile": {"soft": 1024, "hard": 1024}},
         "file bound",
@@ -154,11 +163,8 @@ def validate_fragment(document: dict[str, Any]) -> None:
     tmpfs = definition.get("tmpfs")
     _require(
         isinstance(tmpfs, list)
-        and tmpfs
-        and all(
-            all(flag in entry for flag in ("nosuid", "nodev", "noexec"))
-            for entry in tmpfs
-        ),
+        and bool(tmpfs)
+        and all(all(flag in entry for flag in ("nosuid", "nodev", "noexec")) for entry in tmpfs),
         "safe temporary files",
     )
     _require(definition.get("restart") == "unless-stopped", "restart policy")
@@ -191,8 +197,11 @@ def validate_manifest_document(document: Any) -> None:
         and isinstance(document["bases"]["appRecord"], str)
         and re.fullmatch(r"[0-9a-f]{64}", document["bases"]["appRecord"]) is not None
         and isinstance(document.get("files"), dict)
-        and SHIPPED_FILES <= set(document["files"]) <= SHIPPED_FILES | OPTIONAL_FILES
-        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None for value in document["files"].values()),
+        and set(document["files"]) == SHIPPED_FILES
+        and all(
+            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+            for value in document["files"].values()
+        ),
         "manifest shape",
     )
 
@@ -201,7 +210,7 @@ def verify_manifest(path: Path) -> None:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise PackageRefused("qd-web package refused: manifest unavailable") from None
+        raise PackageRefusedError("qd-web package refused: manifest unavailable") from None
     validate_manifest_document(document)
     for name, expected in document["files"].items():
         _require(_digest(path.parent / name) == expected, f"manifest hash {name}")
@@ -215,28 +224,24 @@ def write_new(path: Path, content: bytes) -> None:
             0o644,
         )
     except OSError:
-        raise PackageRefused("qd-web package refused: output is unavailable") from None
+        raise PackageRefusedError("qd-web package refused: output is unavailable") from None
     try:
         offset = 0
         while offset < len(content):
             written = os.write(descriptor, content[offset:])
             if written <= 0:
-                raise PackageRefused("qd-web package refused: output write stalled")
+                raise PackageRefusedError("qd-web package refused: output write stalled")
             offset += written
         os.fsync(descriptor)
     except OSError:
-        raise PackageRefused("qd-web package refused: output write failed") from None
+        raise PackageRefusedError("qd-web package refused: output write failed") from None
     finally:
         os.close(descriptor)
 
 
 def render_manifest(folder: Path, app_record: Path) -> bytes:
-    present = {
-        name
-        for name in SHIPPED_FILES | OPTIONAL_FILES
-        if (folder / name).exists() or (folder / name).is_symlink()
-    }
-    _require(SHIPPED_FILES <= present, "shipped files are missing")
+    present = {name for name in SHIPPED_FILES if (folder / name).exists() or (folder / name).is_symlink()}
+    _require(present >= SHIPPED_FILES, "shipped files are missing")
     document = {
         "format": 1,
         "bases": {"appRecord": _digest(app_record)},

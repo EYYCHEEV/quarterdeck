@@ -1,7 +1,13 @@
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-include = ["packages/qd-cli/**/*.py", "packages/qd-cli/bin/qd", "tools/ci/check_static.py"]
+include = [
+  "packages/qd-cli/**/*.py",
+  "packages/qd-cli/bin/qd",
+  "tools/ci/check_static.py",
+  "apps/server/qd-local/**/*.py",
+  "apps/server/qd-local/qd-local",
+]
 
 [tool.ruff.lint]
 select = [
@@ -32,6 +38,7 @@ select = [
 
 [tool.ruff.lint.per-file-ignores]
 "packages/qd-cli/tests/*.py" = ["E402"]
+"apps/server/qd-web/tests/*.py" = ["E402"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["chaos", "property_cases", "qd_cli", "support"]
@@ -40,7 +47,7 @@ known-first-party = ["chaos", "property_cases", "qd_cli", "support"]
 python_version = "3.11"
 strict = true
 warn_unreachable = true
-mypy_path = "packages/qd-cli"
+mypy_path = "packages/qd-cli:apps/server/qd-local:apps/server/qd-local/tests"
 explicit_package_bases = true
 
 [tool.vulture]

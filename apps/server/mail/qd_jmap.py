@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 NOTHING_NEW, REFUSED, MAIL_FAILED = 1, 2, 3
@@ -37,7 +38,7 @@ class MailFailed(Exception):
 class Credential:
     __slots__ = ("_key",)
 
-    def __init__(self, key):
+    def __init__(self, key: bytearray) -> None:
         self._key = key
 
     @classmethod
@@ -105,7 +106,7 @@ def same_origin_api(session_url, api_url):
 
 
 class HttpTransport:
-    def __init__(self):
+    def __init__(self) -> None:
         no_redirect = type("NoRedirect", (urllib.request.HTTPRedirectHandler,),
                            {"redirect_request": lambda *args, **kwargs: None})
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redirect)
@@ -120,7 +121,7 @@ class HttpTransport:
 
 
 class Jmap:
-    def __init__(self, session_url, credential, transport):
+    def __init__(self, session_url: str, credential: Any, transport: Any) -> None:
         self.transport = transport
         self.credential = credential
         session = self.fetch("GET", check_session_url(session_url))
@@ -166,7 +167,7 @@ class Jmap:
             raise MailFailed("Stalwart's answer is missing a method response") from None
 
 
-def message_id(sender, key, domain):
+def message_id(sender: str, key: str, domain: str) -> str:
     digest = hashlib.sha256(f"{sender}\0{key}".encode()).hexdigest()[:32]
     return f"qd.{digest}.{sender}@{domain}"
 
@@ -180,7 +181,7 @@ def normal_body(text):
 
 
 class Mailbox:
-    def __init__(self, jmap):
+    def __init__(self, jmap: Any) -> None:
         self.jmap = jmap
         identities, mailboxes = jmap.call(("Identity/get", {"ids": None}),
                                           ("Mailbox/get", {"ids": None, "properties": ["id", "role"]}))
@@ -305,7 +306,7 @@ class Mailbox:
             })
         return messages
 
-    def ack(self, mail_id):
+    def ack(self, mail_id: str) -> None:
         copies = [e for e in self.inbox(False, ["id", "messageId", "keywords"]) if first_id(e) == mail_id]
         if not copies:
             raise Refused(f"{self.bot}'s inbox has no message {mail_id}")

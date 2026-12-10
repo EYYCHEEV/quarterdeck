@@ -89,7 +89,7 @@ class GoogleTokenTransport:
                     "Google sign-in response is invalid", "response-metadata"
                 )
             return response.status, headers, content
-        except approval_security.ApprovalRefused:
+        except approval_security.ApprovalRefusedError:
             raise
         except Exception as error:
             raise approval_security.refusal(
@@ -125,7 +125,7 @@ class GoogleOidc:
             or SAFE_EMAIL.fullmatch(allowed_email) is None
             or not isinstance(redirect_uri, str)
         ):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Google sign-in configuration is invalid"
             )
         parsed_redirect = urlsplit(redirect_uri)
@@ -139,7 +139,7 @@ class GoogleOidc:
             or parsed_redirect.password is not None
             or parsed_redirect.port not in {None, 443}
         ):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Google sign-in configuration is invalid"
             )
         self.client_id = client_id
@@ -155,7 +155,7 @@ class GoogleOidc:
     def authorization_url(self, *, state: str, nonce: str, challenge: str, step_up: bool = False) -> str:
         for value in (state, nonce, challenge):
             if not isinstance(value, str) or approval_security.TOKEN.fullmatch(value) is None:
-                raise approval_security.ApprovalRefused(
+                raise approval_security.ApprovalRefusedError(
                     "Google sign-in request is invalid"
                 )
         query = urlencode(
@@ -332,12 +332,12 @@ def load_config(path: str | os.PathLike[str]) -> OidcConfig:
             or stat.S_IMODE(metadata.st_mode) != 0o600
             or metadata.st_nlink != 1
         ):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Google sign-in configuration is unsafe"
             )
         content = os.read(descriptor, 16_385)
         if len(content) > 16_384:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Google sign-in configuration is invalid"
             )
     finally:
@@ -345,7 +345,7 @@ def load_config(path: str | os.PathLike[str]) -> OidcConfig:
     try:
         document = json.loads(content)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise approval_security.ApprovalRefused(
+        raise approval_security.ApprovalRefusedError(
             "Google sign-in configuration is invalid"
         ) from None
     if (
@@ -371,7 +371,7 @@ def load_config(path: str | os.PathLike[str]) -> OidcConfig:
             )
         )
     ):
-        raise approval_security.ApprovalRefused(
+        raise approval_security.ApprovalRefusedError(
             "Google sign-in configuration is invalid"
         )
     secret = bytearray(document["clientSecret"].encode("utf-8"))
@@ -380,11 +380,11 @@ def load_config(path: str | os.PathLike[str]) -> OidcConfig:
         try:
             session_key = bytearray.fromhex(document["sessionKeyHex"])
         except ValueError:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Google sign-in configuration is invalid"
             ) from None
         if len(session_key) != 32:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Google sign-in configuration is invalid"
             )
         config = OidcConfig(

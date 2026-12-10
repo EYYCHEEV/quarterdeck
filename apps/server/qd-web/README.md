@@ -1,10 +1,10 @@
 # qd-web
 
-The web server for the Quarterdeck app at `qd.example.invalid`. It is one standard-library Python service. It serves the web app's static bundle, the cards API v1 (list, one card, answer, comment), the events stream, a mount for the Mail module and the `/captain/chat` redirect.
+The web server for the Quarterdeck app at `qd.example.invalid`. It is one standard-library Python service. It serves the web app's static bundle, the cards API v1 (list, one card, answer, comment), the chat API, the events stream and the `/captain/chat` redirect. With a state folder (`stateDir`) it is also the hosted home store: it keeps fleet snapshots, signed fleet commands, chat receipts, media and the theme preference, and it serves the bot routes under `/bot/`.
 
 Sign-in pages and the sign-in state belong to approval-qd (`apps/server/approval-qd`). qd-web only asks approval-qd's private auth socket whether a session is good.
 
-Related notes: the seam to the Mail module is in `docs/internals/server-mail-seam.md`, and the chat contract is in `docs/internals/chat-contract-v2.md`.
+Related notes: the chat contract is in `docs/internals/chat-contract-v2.md`. The Captain API that this server shares with `apps/server/qd-local` is in `apps/server/api/home-v2/contract.json`.
 
 ## Routes
 
@@ -17,9 +17,21 @@ Related notes: the seam to the Mail module is in `docs/internals/server-mail-sea
 | `/captain/api/chat?bot=&before=&after=` | GET | the newest messages of one bot, the ones before `before`, or the messages after `after` (at most 50), oldest first, with `older`; a page holds at most 15 messages and at most 786,432 bytes of messages, so fewer when they are long, and always at least one; `after` answers 409 `cursor` when the messages after it pass that size; a bot not in the list is 422 `bot` |
 | `/captain/api/chat` | POST | send one chat message; body `{bot, text, clientId, csrf}` and an optional `quote`, at most 131,072 bytes (every other request body is at most 16 KB); a body over 16,384 bytes is read only after the origin and then the session pass, so a cross-site one is 403 `request refused` and an unsigned one is 401 `session`, each with no body byte read; the text has no limit in characters; the answer is one flat object `{id, from, text, at, refs, clientId, uploadVerdicts, csrf, freshUntil}`; no fresh sign-in; at most 10 sends a minute per session |
 | `/captain/api/chat/read` | POST | mark read, see Chat answers; at most 30 a minute per session |
-| `/captain/mail`, `/captain/mail/{ref}` | GET | the Mail module, when `mail_api.py` is in the package; otherwise 404 |
+| `/captain/api/chat/{seat}?before=&after=` | GET | the same thread as `?bot=`, with the seat in the path |
+| `/captain/api/chat/{seat}/send` | POST | the same send, with the seat in the path; body `{text, clientId, csrf}` and optional `quote`, `attachments` and `forwardedFrom` |
+| `/captain/api/chat/{seat}/forward` | POST | forward one chat message to this seat; body exactly `{fromSeatId, messageId, clientId, csrf}` |
 | `/captain/chat` | GET | 303 to `/`, empty body, no-store |
-| `/`, `/queue`, `/queue/{id}`, `/lanes/{id}`, `/projects`, `/projects/{id}`, `/projects/{id}/pages`, `/projects/{id}/pages/{ref}`, `/projects/{id}/artifacts/{ref}`, `/chat/{id}`, `/mail`, `/mail/{ref}`, `/settings`, `/settings/{section}`, `/settings/bots/{id}` | GET, HEAD | the app page (`index.html`) |
+| `/captain/api/meta` | GET | home store only: `{mode, auth, oneWayPolicy, machines, features, preferences, csrf}` |
+| `/captain/api/preferences` | GET, PUT | home store only: the theme, one of `system`, `light`, `dark`; a PUT body is exactly `{theme, csrf}` |
+| `/captain/fleets` | GET | home store only: `{machines, asks, projects, queue, cards, csrf}` |
+| `/captain/cards/fleet:{ledger}:{epoch}:{card}/answer` | POST | home store only: answer a fleet card, see Fleet commands |
+| `/captain/asks/{ledger}:{epoch}:{ask}/rank`, `.../fetch-proof` | POST | home store only: change an ask's rank, or ask the machine for one proof file |
+| `/captain/media/{sha256}` | GET, HEAD | home store only: one stored file, with `Range` support, see Media |
+| `/captain/api/credentials`, `/captain/api/credentials/{id}/revoke`, `/captain/api/machines/{uid}/fence`, `/captain/api/ledgers/{ledger}/assign-epoch` | GET, POST | home store only: the operator routes, see Home store |
+| `/bot/chat/receipt`, `/bot/fleet/snapshot`, `/bot/fleet/answer-receipt`, `/bot/media` | POST | home store only: the bot routes, each with a bearer credential |
+| `/bot/fleet/commands` | GET | home store only: a machine's command stream (server-sent events) |
+| `/bot/media/{sha256}` | HEAD | home store only: whether this credential's realm already holds a file |
+| `/`, `/queue`, `/queue/{id}`, `/lanes/{id}`, `/projects`, `/projects/{id}`, `/projects/{id}/pages`, `/projects/{id}/pages/{ref}`, `/projects/{id}/artifacts/{ref}`, `/chat/{id}`, `/settings`, `/settings/{section}`, `/settings/bots/{id}` | GET, HEAD | the app page (`index.html`) |
 | the bundle's own files | GET, HEAD | static files |
 
 Every other path is 404 and every other method on a known path is 405 with an `Allow` header. A path with a character outside printable ASCII is 400. The older chat page, the `?with=` chat API and the chat assets are not served here; the approval app (the compose service `captain-app`) keeps them (`docs/internals/server-captain-app.md`).
@@ -32,19 +44,23 @@ Every other path is 404 and every other method on a known path is 405 with an `A
 ## Chat answers
 
 - A bot object is `{id, name, note?}`. `name` is the `botNames` entry for the id when there is one. Otherwise it is the id split at hyphens (empty parts dropped) with each word capitalised, and a short fixed list of product words spelled as written. It is left out when the result is empty, over 40 code points or not printable; the same check serves both (see `botNames` under Runtime config).
-- A row is `{bot, preview, at, last, unread, rev}`, and `quiet` for a quiet commander (see below). A thread is `{bot, rev, features, messages, seenUpTo, seenAt, working, firstUnread, older}`. `features` is `["quote","read","cursor"]` and names only what is built. `working` is `null`. A message adds `quote` (`null`, `{id, from, at, text}` or `{cardId, version}`) and `files` (always `[]`) to its older fields.
-- A seen note is a mail with the subject `CHAT: <bot>` from the bot's own address whose body is exactly `{"qd":"chat-seen/1","bot":<that bot>,"upTo":<one of the owner's messages in that thread>}`. Anything else is ignored. Notes are never messages, previews, `last`, unread or replies, and the Mail module hides them like all `CHAT: ` mail.
-- `seenUpTo` is the later of the newest valid note's `upTo` and the owner's newest message that comes before the bot's newest chat message, or `null`. `seenAt` is the time of the first note or bot message that covers it.
+- A row is `{bot, preview, at, last, unread, rev}`, and `quiet`, `undelivered` and `deliveredUnread` when their rule holds (see below). A thread is `{bot, rev, features, messages, seenUpTo, seenAt, working, firstUnread, older}`. `features` is `["quote","read","cursor"]`, and with the home store also `"delivered"`, `"answers"`, `"attachments"` and `"forward"`. `working` is `null`. A message adds `quote` (`null`, `{id, from, at, text}` or `{cardId, version}`) and `files` (always `[]`) to its older fields.
+- Receipts come from the home store, not from mail. A seat posts `chat-receipt/1` to `/bot/chat/receipt` with the state `delivered` or `read` for one message the owner sent to that seat. The server stamps its own clock and never moves a mark back. A `chat-seen/1` mail is no longer read, and a bot message that follows the owner's is no longer taken as proof of reading.
+- With the home store, each of the owner's messages carries `receipt` (`{state, sentAt, deliveredAt, readAt}`, state `sent`, `delivered` or `read`). `seenUpTo` is the owner's newest message with a read mark and `seenAt` is that mark's time, or both are `null`.
+- A bot's `chat/1` mail may carry `answers`, a list of the owner's message ids that this reply answers. Each named message of that thread is marked read and answered. A reply that names none clears nothing. A message shows its `answers` as sent.
+- A `chat/1` mail may carry `attachments`, a list of `{sha256, mime, size, name}`. One shows on a message only when the seat's own realm holds that file. The owner's send may attach any file the store holds; the seat then holds it too.
+- A forwarded message carries `forwardedFrom` (`{seatId, messageId, from, at, textSha256}`). The server builds it from the source message. A send that claims one must match the source exactly, text included, or it is 422 `forward`. A bad attachment is 422 `attachment`.
 - The counted messages are the bot's chat messages after the owner's newest message (all of them when the owner has none). `firstUnread` is the oldest counted message without `$seen`, or `null`; a row's `unread` is true when any counted message lacks it.
-- `rev` is the number from the first 13 hex digits of the sha256 of (last message id, `seenUpTo`, `seenAt`, `firstUnread`, `unread`, `working`, and `quiet.since` when the row has that field), so it changes exactly when one of them does. The event stream names a chat when its row changes, including its `rev`.
-- `quiet` is `{"since": <time>}` on the row of a commander named in `commanders` (see Runtime config) when the owner's oldest chat message to it that has no chat message from the bot after it is 3600 seconds old or more; `since` is that message's `at`. A row without the condition has no `quiet` key. Only a chat message from the bot clears it; a seen note never does. The age is the server's clock against the mail server's `receivedAt`. When the mail state has not changed, the live loop still rebuilds the chat rows from the mail it already holds once the earliest due time has passed, with no mail request, so the event stream names the chat within about 5 seconds of the hour.
+- `rev` is the number from the first 13 hex digits of the sha256 of (last message id, `seenUpTo`, `seenAt`, `firstUnread`, `unread`, `working`, `quiet.since` when the row has that field, and the receipt marks and the two receipt alerts when there are any), so it changes exactly when one of them does. The event stream names a chat when its row changes, including its `rev`.
+- `quiet` is `{"since": <time>}` on the row of a commander named in `commanders` (see Runtime config) when a message of the owner has been owed an answer for 3600 seconds or more; `since` is that message's `at`. For a seat with a live credential, a message is owed until a reply names it in `answers`, and only messages sent since the seat's first credential count. For any other seat the older rule holds: the owner's oldest chat message with no chat message from the bot after it. A row without the condition has no `quiet` key. The age is the server's clock against the mail server's `receivedAt`. When the mail state has not changed, the live loop still rebuilds the chat rows from the mail it already holds once the earliest due time has passed, with no mail request, so the event stream names the chat within about 5 seconds of the hour.
+- `undelivered` is `{"since": <time>}` when a message to a push seat (credential tier `A`) has had no delivered mark for 60 seconds. `deliveredUnread` is `{"since": <time>}` when a delivered message has had no read mark for 60 seconds. Both count only messages sent since the seat's first credential, and a seat without a live credential has neither.
 - Newer only: `GET /captain/api/chat?bot=<id>&after=<message id>` answers the messages after that id, oldest first, at most 50, with the thread's other fields. An id that is not in that thread, or more than 50 newer messages, is 409 `cursor`. `after` together with `before` is 400.
 
 ### Mark read
 
 `POST /captain/api/chat/read` with exactly `{bot, upTo, csrf}` (JSON, at most 4096 bytes, no query).
 
-- It sets `$seen`, through `Email/set` with only the `keywords/$seen` key, on every bot chat message of that thread up to and including `upTo` that lacks it, and on that bot's valid notes up to then. It sets nothing else and never un-reads.
+- It sets `$seen`, through `Email/set` with only the `keywords/$seen` key, on every bot chat message of that thread up to and including `upTo` that lacks it. It sets nothing else and never un-reads.
 - The mail server allows 16 objects in one set and 8 calls in one request, so the ids go in sets of at most 16, at most 8 sets to a request (20 unread mails are one request of 16 and 4; 130 are two requests). Every set must be confirmed, or the mark is a mail failure.
 - It writes only to the Inbox mail ids that each validated row carries, never to every mail with the same Message-ID. A second Inbox mail with the same Message-ID is marked with the row only when its sender, subject, body and time all match the row's. An id that is not an Inbox mail of the last listing is refused. With nothing to set it makes no mail call.
 - It answers exactly `{csrf, freshUntil}`. A bot not in the list is 422 `bot`. An `upTo` that is not one of that bot's chat messages in the thread is 422 `read`. A body fault is 400. More than 30 a minute per session is 429 `rate`. A mail failure or a refused allowance is 502 `mail` at once, with no waiting.
@@ -67,15 +83,15 @@ The list has a content-derived `ETag`; an unchanged `If-None-Match` refresh retu
 
 The mail server allows 120 requests a minute for the owner's account, and the approval app uses the same account. So qd-web holds itself to 12 requests a minute idle and 60 a minute at most.
 
-- One tick every 5 seconds makes one request: a JMAP `Email/get` with no ids, which returns the account's Email state. The cards list is read only when that state differs from the one at the last good read. The Mail module gets the same state text through `mail_state` and reads only when it changed. The state text is never sent to a client.
+- One tick every 5 seconds makes one request: a JMAP `Email/get` with no ids, which returns the account's Email state. The cards list is read only when that state differs from the one at the last good read. The state text is never sent to a client.
 - Every request to the mail server goes through one counter (`mailstate.py`). In any 60 seconds the tick may use 36 and everything together 60, so the owner's own actions keep at least 24. A tick that cannot cover a refresh makes no request at all and tries again at the next tick.
 - After any answer other than 200, or when the server cannot be reached, every request is held back for 10 seconds, then 20, 40 and at most 60 on repeats. A good answer clears it. Nothing leaves qd-web during a pause, so there is no retry storm, and a client that needs the mailbox gets 503. The tick and every other request never wait.
 - A send has one 8-second deadline that starts when it arrives. It spends that deadline on waiting for its turn and on any pause together. Only one send is in the mail path at a time, and at most 4 may wait behind it, counting chats and card mail together.
   - One of the 4 places is kept for chat. Card answers, comments and notices fill at most 3: a card that arrives when 3 or more are waiting is refused at once, and a chat only when 4 are waiting.
   - Waiting sends get explicit tickets. The next send is the oldest waiting chat, and when no chat waits, the oldest waiting card send. Chats keep their arrival order, and a stream of cards cannot overtake a chat.
   - A send that meets a pause that ends inside what is left of its 8 seconds waits it out and goes on. A send whose 8 seconds run out, or that meets a longer pause, fails: 502 `mail` for a chat, with the log cause `SendBusy` or `BudgetRefused`. A card answer or comment goes through the same line and, when refused, gives its usual 503.
-- If the server returns no usable state, the cards list is read once a minute instead and `mail_state` gives `blind-1`, `blind-2` and so on.
-- Measured against the stand-in server: idle 12 a minute; busy (a change before every tick, the Mail module reading on each change) 51 in the worst 60 seconds, the tick alone 30; a server that answers 429 to everything is asked 4 times in 2 minutes.
+- If the server returns no usable state, the cards list is read once a minute instead and the state text is `blind-1`, `blind-2` and so on.
+- Measured against the stand-in server: idle 12 a minute; busy (a change before every tick, three more mail reads on each change) 51 in the worst 60 seconds, the tick alone 30; a server that answers 429 to everything is asked 4 times in 2 minutes.
 - A chat send is put into the server's copy of the mailbox as soon as it succeeds, so the next thread read and the app's look-up by `clientId` find it. The copy holds at most the newest 64 such sends that no refresh has listed yet; an older one leaves the copy. The next refresh that lists a message replaces it, and the thread never shows it twice.
 - The copy keeps the mail server's read mark (`$seen`) of every message. A mark read sets it at once in the copy, and a refresh that began before the mark and ends after it does not undo it.
 - With `incremental` on, a refresh asks `Email/changes` since the state the tick read, fetches only the changed messages (with `keywords`) and gives the list a full read would give. On any doubt (no earlier state, an error such as `cannotCalculateChanges`, `hasMoreChanges`, more than one page of changes, an unusable new state) it reads everything again.
@@ -84,7 +100,8 @@ The mail server allows 120 requests a minute for the owner's account, and the ap
 
 One line each to stderr. None carries message text, a client id, a cookie, a token or an address.
 
-- `QD_CHAT_REPLY route=<list|thread|send|read> status=<code> error=<the answer's error code, spaces written as _, or -> cause=<class name of the innermost exception, or -> ms=<whole milliseconds>`: every answer on `/captain/api/chats`, `/captain/api/chat` (GET and POST) and `/captain/api/chat/read`. A newer-only read (`after`) is logged as `thread`.
+- `QD_CHAT_REPLY route=<list|thread|send|forward|read> status=<code> error=<the answer's error code, spaces written as _, or -> cause=<class name of the innermost exception, or -> ms=<whole milliseconds>`: every answer on `/captain/api/chats`, `/captain/api/chat` (GET and POST), the `/captain/api/chat/{seat}` forms and `/captain/api/chat/read`. A newer-only read (`after`) is logged as `thread`.
+- `QD_V2_SWEEP_FAILED cause=<class name>`: the home store's once-a-second sweep (expired commands, machine states) failed and will run again.
 - `QD_MAIL_REFRESH ms=<n> requests=<n>`: a refresh of the copy ran (also one that failed). A tick that finds the state unchanged logs nothing.
 - `QD_MAIL_BUDGET refused=<pause|full> background=<true|false>`: the counter refused a request.
 - The two mail lines share a cap of 30 lines a minute. After a capped minute one `QD_MAIL_LINES_SUPPRESSED count=<n>` line says how many were left out.
@@ -102,16 +119,16 @@ One line each to stderr. None carries message text, a client id, a cookie, a tok
 `runtime.json` is read once at start. The template is `runtime-config.template.json` in `deploy/qd-web/`; the deployment placeholder `${deployment:jmap-session-url}` is filled when the config is rendered.
 
 - Required: `format` (1), `bindPort` (8080 in the template), `jmapSessionUrl`, `keyPath`, `keyReadbackPath`, `registryPath`, `authSocket`.
-- Optional: `bundleDir`, `mailStatePath`, `chatBotsPath`, `botNames` and `commanders`.
-  - `mailStatePath` is the one file in the state volume that holds the Mail thread table. With `mail_api.py` in the package it is required and its folder must exist (see `docs/internals/server-mail-seam.md`).
+- Optional: `bundleDir`, `chatBotsPath`, `botNames`, `commanders` and `stateDir`.
+  - `stateDir` is the folder of the home store. Without it the home store routes and the `/bot/` routes do not exist. The template sets it to `/var/lib/quarterdeck-qd-web/v2`.
   - `chatBotsPath` is the file `chat-bots.json` that lists the bots the owner may chat with.
   - `botNames` is an object from bot id to display name.
   - `commanders` is a list of bot ids, the commanders whose silence the `quiet` field reports. Empty or missing turns the rule off.
-- Every path must be absolute. Any other key is refused.
+- Every path must be absolute. Any other key is refused, and that includes the removed `mailStatePath`.
 - `botNames` is checked once at start and never at request time. Each id must match `[a-z][a-z0-9-]{0,31}`. Each name must be a string of 1 to 40 code points with no character of the Unicode categories Cc, Cf, Cs, Co or Cn (so no control, bidirectional, joining or zero-width, surrogate, private-use or unassigned character) and no separator other than the plain space. Ordinary non-ASCII letters and plain spaces pass; a joined emoji needs a joining character and is refused. Any fault stops the start with `Captain runtime configuration is invalid`. A name here wins over the naming rule, and the names the rule makes pass the same check.
 - `commanders` is checked once at start like `botNames`: a list in which each id matches `[a-z][a-z0-9-]{0,31}`. Any fault stops the start with the same line. An id that is not in the chat list gets no row and is not an error.
 - Without `chatBotsPath`, or when the file is missing or invalid, the chat list holds the steward bot only. One fixed line `QD_CHAT_BOTS_REFUSED` is logged for each run of failures, and no earlier copy of the file is kept.
-- The `chat-bots.json` file is read again on every list and every send. It must be a regular file of at most 4096 bytes, not writable by group or other, owned like its folder, holding exactly `v` (1), `at` (a whole number of seconds since the epoch) and `bots` (at most 64 names of the form `[a-z][a-z0-9-]{0,31}`). A file without `at` is refused. As in the Mail module's chat reader, a file is also refused when its `at` is more than 90 seconds older than the server clock or more than 60 seconds ahead of it, so a list that stopped being refreshed cannot keep a removed bot.
+- The `chat-bots.json` file is read again on every list and every send. It must be a regular file of at most 4096 bytes, not writable by group or other, owned like its folder, holding exactly `v` (1), `at` (a whole number of seconds since the epoch) and `bots` (at most 64 names of the form `[a-z][a-z0-9-]{0,31}`). A file without `at` is refused. A file is also refused when its `at` is more than 90 seconds older than the server clock or more than 60 seconds ahead of it, so a list that stopped being refreshed cannot keep a removed bot.
 
 ## Container
 
@@ -123,21 +140,67 @@ The Compose fragment is `compose-fragment.json` in `deploy/qd-web/`; `package_pl
 | `${QD_ROOT}/qd-web-config` | `/etc/quarterdeck-qd-web` (`runtime.json`) | ro |
 | `${QD_ROOT}/secrets/captain-mail-key` | `/run/quarterdeck-captain-mail` | ro |
 | `${QD_ROOT}/volumes/captain-state` | `/var/lib/quarterdeck-captain` (registry and key readback) | ro |
-| `${QD_ROOT}/volumes/qd-web-state` | `/var/lib/quarterdeck-qd-web` (mail thread table) | rw |
+| `${QD_ROOT}/volumes/qd-web-state` | `/var/lib/quarterdeck-qd-web` (the service's own state, the one writable mount) | rw |
 | `${QD_ROOT}/volumes/qd-auth` | `/run/quarterdeck-qd-auth` (auth socket) | ro |
+| `${QD_ROOT}/secrets/qd-web-signing` | `/run/quarterdeck-qd-web-signing` (`ed25519.key`, the signing key) | ro |
+
+The fragment sets `QD_SIGNING_KEY_FILE` to `/run/quarterdeck-qd-web-signing/ed25519.key` and `QD_SIGNING_KEY_ID` to `qd-web-1`. The container is held to 1 GiB of memory with no extra swap, 1.5 CPUs, 96 processes and 1024 open files.
+
+## Home store
+
+The home store lives in the folder named by `stateDir` (mode 0700; files 0600).
+
+| Path | What it is |
+|---|---|
+| `state.db` | What cannot be rebuilt: bot credentials (only the sha256 of each bearer), machines, which machine owns which ledger and the highest position seen, pending commands and their fences, answer receipts, file records and grants, chat receipts, preferences |
+| `projection.db` | The newest accepted snapshot of each ledger. It can be deleted; the next snapshot fills it again, and until then the ledger shows `syncing` |
+| `blobs/<sha256>` | Stored files, written once |
+
+- A bot credential is `plain` or `commander` (a seat, with a push tier `A`, `B` or `C`) or `machine`. `POST /captain/api/credentials` with `{kind, label, csrf}` and `seatId` or `machineUid` (and `pushTier`) answers the bearer once. `GET` lists them without it. Minting, revoking, fencing a machine and assigning an epoch each need a fresh sign-in.
+- `POST /bot/fleet/snapshot` takes `{session_nonce, snapshot}` from a machine credential, where the snapshot is `fleet/1`. The answer names the outcome, the ledger state, the highest position seen and any fences the machine still owes.
+  - The first machine to send a ledger owns it. Any other machine that sends it, at any position or in an unknown format, is recorded as a claimer and freezes the ledger as `claimed_twice`; nothing else changes. The ledger stays frozen until every claimer has been fenced with `POST /captain/api/machines/{uid}/fence`. A fence also revokes the machine's credentials and drops its stream.
+  - Fencing the owner while a claimer remains gives the ledger to the earliest claimer. The old owner's unanswered card answers and rank edits are settled as `voided` at that moment, because a fenced machine can no longer apply or report them.
+  - A lower position in a new session, or the same position with another digest, freezes the ledger as `mismatch`. It stays so until `POST /captain/api/ledgers/{ledger}/assign-epoch` and a snapshot at that epoch or later. An unknown format is a `mismatch` that the next valid snapshot clears.
+  - A frozen ledger never changes the state of another ledger on the same machine.
+- A ledger state is one of `claimed_twice`, `mismatch`, `down`, `restarting`, `offline`, `stale`, `syncing`, `current`, in that order of precedence. A machine is `stale` after 45 seconds without word and `offline` after 180 seconds or 10 seconds after its stream closed. `restarting` holds only until `grace_until`; then it is `down`.
+- `/captain/events` also carries `preferences`, `fleets`, `answer` and `media` events before the `refresh` event with the same id. A `Last-Event-ID` beyond the server's count (a restart) gets one `reset_required` event first.
+
+### Fleet commands
+
+- A card answer, a rank edit and a proof fetch go to the owning machine as a signed command on its `/bot/fleet/commands` stream. The signature is Ed25519 over the canonical JSON header, which holds the sha256 of the payload. A card answer and a rank edit are stored beside a void-only fence with the request key `fence-<key>` (so up to 86 characters) and no expiry.
+- The signing seed is the file named by `QD_SIGNING_KEY_FILE`: 64 hex digits and a newline, a regular file with one link, owned by the service user, mode 0400. A file that is there but fails this stops the start. Without the variable or the file, `oneWayPolicy` is `read-only` and every command answers 403 `read_only_decisions`.
+- A command is signed only after the session check, and a card answer needs a fresh sign-in. It is sent only when the ledger is `current`; otherwise the answer is 409 `ledger_not_current` with `ledgerState`. An answer to an older revision or offer is 409 `hold_superseded` with `currentRev`.
+- The body of a card answer is exactly `{rev, offerHash, pick, note, requestKey, csrf}`. The same `requestKey` with the same payload for the same ledger and epoch answers the stored outcome and sends nothing again, even while `projection.db` is empty. With another payload, ledger or epoch it is 409 `key_conflict`.
+- A request without a session is refused as 401 before anything is said about its body.
+- The machine posts `answer-receipt/1` to `/bot/fleet/answer-receipt`. The first terminal receipt for a request key is kept and a later one cannot replace it. A command still unanswered 30 seconds after it was signed gets its fence sent, and the ledger shows `syncing` until the machine answers the fence. A proof fetch has no fence: it is settled when the file arrives, or as `expired`.
+
+### Media
+
+- `POST /bot/media` takes one file of at most 20 MiB as the request body. A seat's file goes to the realm `seat:<seat>`; a JPEG, PNG or WebP picture is stored without its metadata. A machine names `?request_key=` (the proof of a pending fetch, stored byte for byte and refused with 422 `proof_mismatch` when the sha256 differs) or `?ledger_id=` (a ledger it owns); its realm is `fleet:<ledger>`. A request key or ledger that is unknown gets the same 403 as one that belongs to another machine.
+- `HEAD /bot/media/{sha256}` answers 200 only when one of the caller's own realms holds the file, and the same 404 for a file that is absent or held by another realm.
+- `GET /captain/media/{sha256}` needs a session and a grant in any realm. It honours one `Range` (206, or 416 with `Content-Range: bytes */<size>`). Every answer carries `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and the fixed `Content-Security-Policy` of the contract, which sandboxes the file and allows no script. The type comes from the first bytes of the file, never from the uploader. `?download=1` asks for an attachment.
+- `media_rules.py` and `picture_clean.py` are the same bytes in `apps/server/qd-local`; a test compares them.
 
 ## Files
 
-- Shared with the approval app and taken unchanged: `auth_bridge.py`, `cards.py`, `checker_adapter.py`, `mail_gateway.py`, `security.py`, `approval_app.py`, `approval_security.py`, `invite_prompt.py`, `door_policy.py`, `qd_cards.py`, `qd_jmap.py`.
-- Changed for qd-web: `application.py` (chat removed, one shared failure mapper), `live.py` (the state gate and the fixed event text), `server.py`.
-- Specific to qd-web: `webapp.py` (the router), `bundle.py`, `mounts.py`, `mailstate.py`, `package_plan.py`, `chat_api.py` (chat rows, threads, send, mark read) and `bot_list.py` (the `chat-bots.json` reader).
+- Shared with the approval app and taken unchanged: `auth_bridge.py`, `checker_adapter.py`, `mail_gateway.py`, `security.py`, `approval_app.py`, `approval_security.py`, `invite_prompt.py`, `door_policy.py`, `qd_cards.py`, `qd_jmap.py`.
+- Changed for qd-web: `application.py` (chat removed, one shared failure mapper), `cards.py` (chat receipts, answers, attachments), `live.py` (the state gate and the fixed event text), `server.py`.
+- Specific to qd-web: `webapp.py` (the router), `bundle.py`, `mailstate.py`, `package_plan.py`, `chat_api.py` (chat rows, threads, send, forward, mark read) and `bot_list.py` (the `chat-bots.json` reader).
+- The home store: `v2_store.py` (the two SQLite files and the state rules), `signer.py` (Ed25519 and the command envelope), `captain_v2.py` and `bot_routes.py` (the routes), `v2_http.py` (wiring, streaming and the media route), `v2_live.py`, `v2_media.py`, `media_rules.py`, `picture_clean.py`.
 
 `application.ApprovalGate` is the approval app's in-process session gate, kept byte for byte because the frozen sample generators and the frozen answer suite build it. `server.py` never builds it: sessions are checked only through `auth_bridge.SocketApprovalGate`, and a test pins both facts.
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -s apps/server/qd-web -p 'test_*.py'
+python3 -B -m unittest discover -s apps/server/qd-web/tests -p 'test_*.py'
+python3 -B deploy/server_lane.py qd-web
 ```
 
-The suites cover the routes, the static bundle, the server, the modules shared with the approval app, the mail budget, the package plan, the frozen answer samples and the cards. They use stand-ins for sign-in and mail.
+The first line runs the suites from the repository. `tests/lane_paths.py` builds the package layout once in a temporary folder, with the same `assemble_qd_web` that the second line, the CI lane, uses.
+
+The suites cover the routes, the static bundle, the server, the modules shared with the approval app, the mail budget, the package plan, the frozen answer samples and the cards. They use stand-ins for sign-in and mail. The `test_v2_*.py` suites cover the home store. `test_v2_properties.py` needs `hypothesis` and is skipped without it:
+
+```sh
+uvx --with hypothesis==6.170.36 python3 -B -m unittest apps/server/qd-web/tests/test_v2_properties.py
+```

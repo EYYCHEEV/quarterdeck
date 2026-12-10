@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -16,6 +17,8 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
+from typing import Any, Literal, TypeGuard
 from urllib.parse import urlsplit
 
 SCRYPT_N = 1 << 14
@@ -24,15 +27,15 @@ SCRYPT_P = 1
 MAX_SECRET_FILE_BYTES = 16_384
 
 
-class ApprovalRefused(RuntimeError):
+class ApprovalRefusedError(RuntimeError):
+    stage: str | None = None
+
+
+class ApprovalRateLimitedError(ApprovalRefusedError):
     pass
 
 
-class ApprovalRateLimited(ApprovalRefused):
-    pass
-
-
-class FreshSignInRequired(ApprovalRefused):
+class FreshSignInRequiredError(ApprovalRefusedError):
     pass
 
 
@@ -52,10 +55,10 @@ REFUSAL_STAGES = (
 )
 
 
-def refusal(text: str, stage: str) -> ApprovalRefused:
+def refusal(text: str, stage: str) -> ApprovalRefusedError:
     if stage not in REFUSAL_STAGES:
         raise ValueError("unknown refusal stage")
-    error = ApprovalRefused(text)
+    error = ApprovalRefusedError(text)
     error.stage = stage
     return error
 
@@ -73,12 +76,8 @@ def clear(value: bytearray | None) -> None:
 
 def _private_directory(path: Path) -> None:
     metadata = path.stat(follow_symlinks=False)
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != os.getuid()
-        or stat.S_IMODE(metadata.st_mode) != 0o700
-    ):
-        raise ApprovalRefused("approval secret storage is unsafe")
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+        raise ApprovalRefusedError("approval secret storage is unsafe")
 
 
 def _password_hash(password: bytearray, salt: bytes) -> bytes:
@@ -91,14 +90,14 @@ def _encode(value: bytes | bytearray) -> str:
 
 def _decode(value: object, size: int) -> bytearray:
     if not isinstance(value, str):
-        raise ApprovalRefused("approval enrollment is invalid")
+        raise ApprovalRefusedError("approval enrollment is invalid")
     try:
         decoded = bytearray(base64.b64decode(value, validate=True))
     except (ValueError, TypeError):
-        raise ApprovalRefused("approval enrollment is invalid") from None
+        raise ApprovalRefusedError("approval enrollment is invalid") from None
     if len(decoded) != size:
         clear(decoded)
-        raise ApprovalRefused("approval enrollment is invalid")
+        raise ApprovalRefusedError("approval enrollment is invalid")
     return decoded
 
 
@@ -107,7 +106,7 @@ def _write_all(descriptor: int, content: bytes) -> None:
     while offset < len(content):
         written = os.write(descriptor, content[offset:])
         if written <= 0:
-            raise ApprovalRefused("approval enrollment write did not progress")
+            raise ApprovalRefusedError("approval enrollment write did not progress")
         offset += written
 
 
@@ -122,10 +121,10 @@ def write_enrollment(
     destination = Path(path)
     try:
         if not isinstance(password, bytearray) or not password:
-            raise ApprovalRefused("approval password is invalid")
+            raise ApprovalRefusedError("approval password is invalid")
         _private_directory(destination.parent)
         if len(salt) != 16 or len(totp_secret) != 20 or len(session_key) != 32:
-            raise ApprovalRefused("approval entropy is invalid")
+            raise ApprovalRefusedError("approval entropy is invalid")
         verifier = _password_hash(password, salt)
         document = {
             "format": 1,
@@ -161,7 +160,7 @@ def write_enrollment(
                 or stat.S_IMODE(metadata.st_mode) != 0o600
                 or metadata.st_nlink != 1
             ):
-                raise ApprovalRefused("approval enrollment file is unsafe")
+                raise ApprovalRefusedError("approval enrollment file is unsafe")
         finally:
             os.close(descriptor)
         directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -180,7 +179,7 @@ class Enrollment:
     totp_secret: bytearray
     session_key: bytearray
 
-    def verify_password(self, password: bytearray) -> bool:
+    def verify_password(self, password: object) -> bool:
         try:
             if not isinstance(password, bytearray):
                 return False
@@ -190,9 +189,7 @@ class Enrollment:
             if isinstance(password, bytearray):
                 clear(password)
 
-    def verify_login(
-        self, password: bytearray, phone_code: str, *, now: float
-    ) -> int | None:
+    def verify_login(self, password: bytearray, phone_code: str, *, now: float) -> int | None:
         if (
             not isinstance(phone_code, str)
             or len(phone_code) != 6
@@ -207,9 +204,7 @@ class Enrollment:
         for step in (current_step - 1, current_step, current_step + 1):
             if step < 0:
                 continue
-            digest = hmac.new(
-                self.totp_secret, struct.pack(">Q", step), hashlib.sha1
-            ).digest()
+            digest = hmac.new(self.totp_secret, struct.pack(">Q", step), hashlib.sha1).digest()
             offset = digest[-1] & 0x0F
             value = int.from_bytes(digest[offset : offset + 4], "big") & 0x7FFF_FFFF
             expected = f"{value % 1_000_000:06d}"
@@ -229,7 +224,7 @@ def _read_private(path: Path) -> bytes:
             or stat.S_IMODE(metadata.st_mode) != 0o600
             or metadata.st_nlink != 1
         ):
-            raise ApprovalRefused("approval enrollment file is unsafe")
+            raise ApprovalRefusedError("approval enrollment file is unsafe")
         chunks: list[bytes] = []
         remaining = MAX_SECRET_FILE_BYTES + 1
         while remaining:
@@ -240,20 +235,19 @@ def _read_private(path: Path) -> bytes:
             remaining -= len(chunk)
         content = b"".join(chunks)
         if len(content) > MAX_SECRET_FILE_BYTES:
-            raise ApprovalRefused("approval enrollment file is too large")
+            raise ApprovalRefusedError("approval enrollment file is too large")
         return content
     finally:
         os.close(descriptor)
-
 
 
 def load_enrollment(path: str | os.PathLike[str]) -> Enrollment:
     try:
         document = json.loads(_read_private(Path(path)))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise ApprovalRefused("approval enrollment is invalid") from None
+        raise ApprovalRefusedError("approval enrollment is invalid") from None
     if not isinstance(document, dict) or set(document) != {"format", "password", "sessionKey", "totp"}:
-        raise ApprovalRefused("approval enrollment is invalid")
+        raise ApprovalRefusedError("approval enrollment is invalid")
     password = document.get("password")
     totp = document.get("totp")
     if (
@@ -268,7 +262,7 @@ def load_enrollment(path: str | os.PathLike[str]) -> Enrollment:
         or totp.get("digits") != 6
         or totp.get("period") != 30
     ):
-        raise ApprovalRefused("approval enrollment is invalid")
+        raise ApprovalRefusedError("approval enrollment is invalid")
     decoded: list[bytearray] = []
     try:
         decoded.append(_decode(password.get("salt"), 16))
@@ -281,7 +275,7 @@ def load_enrollment(path: str | os.PathLike[str]) -> Enrollment:
             totp_secret=decoded[2],
             session_key=decoded[3],
         )
-    except ApprovalRefused:
+    except ApprovalRefusedError:
         for value in decoded:
             clear(value)
         raise
@@ -293,7 +287,6 @@ OIDC_LIFETIME = 900
 SESSION_IDLE = 7 * 86400
 SESSION_ABSOLUTE = 30 * 86400
 CSRF_LIFETIME = 300
-MAX_PREAUTH = 32
 MAX_OIDC_STATES = 32
 MAX_SESSIONS = 8
 LOGIN_WINDOW = 900
@@ -303,8 +296,9 @@ CALLER_BAN = 3600
 GLOBAL_CLOSE = 900
 AUTH_WINDOW = 60
 AUTH_SESSION_LIMIT = 30
+AUTH_SESSION_READ_LIMIT = 300
 AUTH_GLOBAL_LIMIT = 120
-MAX_CSRF_PER_SESSION = 8
+MAX_CSRF_PER_POOL = 8
 CSRF_REFUSAL_REASONS = ("malformed", "unknown-or-used", "expired")
 AUTH_REFUSAL_REASONS = (
     "no-session",
@@ -354,23 +348,19 @@ _auth_refusal_log = _AuthRefusalLog()
 
 
 def _write_refusal_line(line: str) -> None:
-    try:
+    with contextlib.suppress(Exception):
         sys.stderr.write(line)
         sys.stderr.flush()
-    except Exception:
-        return
 
 
 def log_refusal_class(kind: str, reason: str) -> None:
     if kind not in REFUSAL_LINES or reason not in REFUSAL_LINES[kind][1]:
         raise ValueError("refusal class is not fixed")
-    try:
+    with contextlib.suppress(Exception):
         if kind == "auth":
             _auth_refusal_log.write(reason)
         else:
             _write_refusal_line(f"{REFUSAL_LINES[kind][0]} reason={reason}\n")
-    except Exception:
-        return
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,8 +379,16 @@ class OidcStart:
     challenge: str
 
 
+ROW_FACTORY = "row_factory"
+
+
 class _ClosingConnection(sqlite3.Connection):
-    def __exit__(self, exception_type, exception, traceback):
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
         try:
             return super().__exit__(exception_type, exception, traceback)
         finally:
@@ -412,13 +410,25 @@ DEVICE_SIGNOUT_PATH = DEVICES_PATH + "/sign-out"
 EVERYWHERE_PATH = DEVICES_PATH + "/sign-out-everywhere"
 SIGNED_OUT_PATH = "/captain/signed-out"
 _PAGE_ACTIVITY = frozenset({"/captain/pending", "/captain/chat", DEVICES_PATH})
-_POST_ACTIVITY = frozenset({
-    "/captain/api/chat", "/captain/approve", "/captain/refuse",
-    "/captain/invites/create", "/captain/invites/cancel",
-    "/captain/settings/approval-password", DEVICE_SIGNOUT_PATH, EVERYWHERE_PATH,
-})
+_POST_ACTIVITY = frozenset(
+    {
+        "/captain/api/chat",
+        "/captain/approve",
+        "/captain/refuse",
+        "/captain/invites/create",
+        "/captain/invites/cancel",
+        "/captain/settings/approval-password",
+        DEVICE_SIGNOUT_PATH,
+        EVERYWHERE_PATH,
+    }
+)
 _FRESH_POSTS = _POST_ACTIVITY - {"/captain/api/chat", DEVICE_SIGNOUT_PATH}
 _CARD_ACTION = re.compile(r"/captain/cards/[A-Za-z0-9][A-Za-z0-9-]{0,63}/(answer|comments)")
+_READ_METHODS = frozenset({"GET", "HEAD"})
+
+
+def is_read_only(method: str, path: str) -> bool:
+    return method in _READ_METHODS and urlsplit(path).path != STEP_UP_PATH
 
 
 def requires_fresh(method: str, path: str) -> bool:
@@ -437,7 +447,8 @@ def activity_allowed(method: str, path: str, headers: dict[str, str]) -> bool:
         return parsed.path in _POST_ACTIVITY or _CARD_ACTION.fullmatch(parsed.path) is not None
     lowered = {name.lower(): value for name, value in headers.items()}
     return (
-        method == "GET" and parsed.path in _PAGE_ACTIVITY
+        method == "GET"
+        and parsed.path in _PAGE_ACTIVITY
         and lowered.get("sec-fetch-dest") == "document"
         and "if-none-match" not in lowered
     )
@@ -465,7 +476,7 @@ class ApprovalState:
         self.clock = clock
         self.token_bytes = token_bytes
         if not isinstance(session_key, (bytes, bytearray)) or len(session_key) != 32:
-            raise ApprovalRefused("approval session key is invalid")
+            raise ApprovalRefusedError("approval session key is invalid")
         self.session_key = bytes(session_key)
         _private_directory(self.path.parent)
         self._prepare_database()
@@ -488,7 +499,7 @@ class ApprovalState:
                 or stat.S_IMODE(metadata.st_mode) != 0o600
                 or metadata.st_nlink != 1
             ):
-                raise ApprovalRefused("approval session state is unsafe")
+                raise ApprovalRefusedError("approval session state is unsafe")
         finally:
             os.close(descriptor)
 
@@ -500,7 +511,7 @@ class ApprovalState:
             factory=_ClosingConnection,
         )
         try:
-            database.row_factory = sqlite3.Row
+            setattr(database, ROW_FACTORY, sqlite3.Row)
             database.execute("PRAGMA synchronous = FULL")
             return database
         except Exception:
@@ -531,7 +542,8 @@ class ApprovalState:
                 CREATE TABLE IF NOT EXISTS csrf (
                     token_hash BLOB PRIMARY KEY,
                     owner_hash BLOB NOT NULL,
-                    expires REAL NOT NULL
+                    expires REAL NOT NULL,
+                    rotated INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS used_totp (
                     step INTEGER PRIMARY KEY,
@@ -556,6 +568,11 @@ class ApprovalState:
                     happened REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS auth_event_time ON auth_event(happened);
+                CREATE TABLE IF NOT EXISTS auth_read_event (
+                    session_hash BLOB NOT NULL,
+                    happened REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS auth_read_event_time ON auth_read_event(happened);
                 CREATE TABLE IF NOT EXISTS approval_password (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     salt BLOB NOT NULL CHECK (length(salt) = 16),
@@ -586,44 +603,50 @@ class ApprovalState:
                 ended = database.execute("SELECT count(*) FROM session").fetchone()[0]
                 database.execute("DELETE FROM csrf")
                 database.execute("DELETE FROM auth_event")
+                database.execute("DELETE FROM auth_read_event")
                 database.execute("DELETE FROM session")
                 if "fresh_until" not in columns:
                     database.execute("ALTER TABLE session ADD COLUMN fresh_until REAL NOT NULL DEFAULT 0")
                 if "device_id" not in columns:
                     database.execute("ALTER TABLE session ADD COLUMN device_id INTEGER")
-            database.execute("CREATE UNIQUE INDEX IF NOT EXISTS session_device ON session(device_id) WHERE device_id IS NOT NULL")
+            csrf_columns = {row["name"] for row in database.execute("PRAGMA table_info(csrf)")}
+            if "rotated" not in csrf_columns:
+                database.execute("ALTER TABLE csrf ADD COLUMN rotated INTEGER NOT NULL DEFAULT 0")
+            database.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS session_device ON session(device_id) WHERE device_id IS NOT NULL"
+            )
             database.execute("COMMIT")
         for _ in range(ended):
             _session_event("signed-out")
 
     def _digest(self, label: bytes, token: str) -> bytes:
         if TOKEN.fullmatch(token) is None:
-            raise ApprovalRefused("approval token is invalid")
+            raise ApprovalRefusedError("approval token is invalid")
         return hmac.new(self.session_key, label + b"\0" + token.encode("ascii"), hashlib.sha256).digest()
 
     def _token(self) -> str:
         raw = self.token_bytes(32)
         if not isinstance(raw, bytes) or len(raw) != 32:
-            raise ApprovalRefused("approval token source failed")
+            raise ApprovalRefusedError("approval token source failed")
         return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
     def oidc_material(self, state: str) -> OidcMaterial:
         if TOKEN.fullmatch(state) is None:
             raise refusal("Google sign-in state is invalid", "state-binding-unknown-state")
         encoded = state.encode("ascii")
-        nonce = base64.urlsafe_b64encode(
-            hmac.new(
-                self.session_key, b"oidc-nonce\0" + encoded, hashlib.sha256
-            ).digest()
-        ).decode("ascii").rstrip("=")
-        verifier = base64.urlsafe_b64encode(
-            hmac.new(
-                self.session_key, b"oidc-verifier\0" + encoded, hashlib.sha256
-            ).digest()
-        ).decode("ascii").rstrip("=")
-        challenge = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode("ascii")).digest()
-        ).decode("ascii").rstrip("=")
+        nonce = (
+            base64.urlsafe_b64encode(hmac.new(self.session_key, b"oidc-nonce\0" + encoded, hashlib.sha256).digest())
+            .decode("ascii")
+            .rstrip("=")
+        )
+        verifier = (
+            base64.urlsafe_b64encode(hmac.new(self.session_key, b"oidc-verifier\0" + encoded, hashlib.sha256).digest())
+            .decode("ascii")
+            .rstrip("=")
+        )
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+        )
         return OidcMaterial(nonce, verifier, challenge)
 
     def begin_oidc(self) -> OidcStart:
@@ -634,15 +657,11 @@ class ApprovalState:
         with self._connect() as database:
             database.execute("BEGIN IMMEDIATE")
             self._prune(database, now)
-            if (
-                database.execute("SELECT count(*) FROM oidc_state").fetchone()[0]
-                >= MAX_OIDC_STATES
-            ):
+            if database.execute("SELECT count(*) FROM oidc_state").fetchone()[0] >= MAX_OIDC_STATES:
                 database.execute("ROLLBACK")
-                raise ApprovalRefused("Google sign-in capacity reached")
+                raise ApprovalRefusedError("Google sign-in capacity reached")
             database.execute(
-                "INSERT INTO oidc_state (state_hash, browser_hash, expires) "
-                "VALUES (?, ?, ?)",
+                "INSERT INTO oidc_state (state_hash, browser_hash, expires) VALUES (?, ?, ?)",
                 (
                     self._digest(b"oidc-state", state),
                     self._digest(b"oidc-browser", browser),
@@ -667,20 +686,17 @@ class ApprovalState:
         now = self.clock()
         try:
             state_hash = self._digest(b"oidc-state", state)
-        except ApprovalRefused:
+        except ApprovalRefusedError:
             return "unknown-state"
         browser_hash = None
         if isinstance(browser, str):
-            try:
+            with contextlib.suppress(ApprovalRefusedError):
                 browser_hash = self._digest(b"oidc-browser", browser)
-            except ApprovalRefused:
-                pass
         with self._connect() as database:
             database.execute("BEGIN IMMEDIATE")
             self._prune(database, now)
             row = database.execute(
-                "SELECT browser_hash FROM oidc_state "
-                "WHERE state_hash = ? AND expires > ?",
+                "SELECT browser_hash FROM oidc_state WHERE state_hash = ? AND expires > ?",
                 (state_hash, now),
             ).fetchone()
             database.execute(
@@ -690,9 +706,7 @@ class ApprovalState:
             database.execute("COMMIT")
         if row is None:
             return "unknown-state"
-        if browser_hash is None or not hmac.compare_digest(
-            bytes(row["browser_hash"]), browser_hash
-        ):
+        if browser_hash is None or not hmac.compare_digest(bytes(row["browser_hash"]), browser_hash):
             return "cookie-mismatch"
         return "bound"
 
@@ -704,58 +718,13 @@ class ApprovalState:
         database.execute("DELETE FROM login_failure WHERE happened <= ?", (now - LOGIN_WINDOW,))
         database.execute("DELETE FROM caller_ban WHERE expires <= ?", (now,))
         database.execute("DELETE FROM auth_event WHERE happened <= ?", (now - AUTH_WINDOW,))
-
-    def new_preauth(self) -> tuple[str, str]:
-        now = self.clock()
-        preauth = self._token()
-        csrf = self._token()
-        owner_hash = self._digest(b"preauth", preauth)
-        with self._connect() as database:
-            database.execute("BEGIN IMMEDIATE")
-            self._prune(database, now)
-            if database.execute("SELECT count(*) FROM preauth").fetchone()[0] >= MAX_PREAUTH:
-                database.execute("ROLLBACK")
-                raise ApprovalRefused("approval preauth capacity reached")
-            database.execute(
-                "INSERT INTO preauth (token_hash, expires) VALUES (?, ?)",
-                (owner_hash, now + PREAUTH_LIFETIME),
-            )
-            database.execute(
-                "INSERT INTO csrf (token_hash, owner_hash, expires) VALUES (?, ?, ?)",
-                (self._digest(b"csrf", csrf), owner_hash, now + CSRF_LIFETIME),
-            )
-            database.execute("COMMIT")
-        return preauth, csrf
-
-    def consume_preauth(self, preauth: str, csrf: str) -> bool:
-        now = self.clock()
-        try:
-            owner_hash = self._digest(b"preauth", preauth)
-            csrf_hash = self._digest(b"csrf", csrf)
-        except ApprovalRefused:
-            return False
-        with self._connect() as database:
-            database.execute("BEGIN IMMEDIATE")
-            self._prune(database, now)
-            preauth_removed = database.execute(
-                "DELETE FROM preauth WHERE token_hash = ? AND expires > ?",
-                (owner_hash, now),
-            ).rowcount
-            csrf_removed = database.execute(
-                "DELETE FROM csrf WHERE token_hash = ? AND owner_hash = ? AND expires > ?",
-                (csrf_hash, owner_hash, now),
-            ).rowcount
-            if preauth_removed != 1 or csrf_removed != 1:
-                database.execute("ROLLBACK")
-                return False
-            database.execute("COMMIT")
-        return True
+        database.execute("DELETE FROM auth_read_event WHERE happened <= ?", (now - AUTH_WINDOW,))
 
     def _caller_hash(self, caller: str) -> bytes:
         try:
             encoded = caller.encode("ascii")
         except (AttributeError, UnicodeEncodeError):
-            raise ApprovalRefused("approval caller is invalid") from None
+            raise ApprovalRefusedError("approval caller is invalid") from None
         return hmac.new(self.session_key, b"caller\0" + encoded, hashlib.sha256).digest()
 
     def login_allowed(self, caller: str) -> bool:
@@ -764,9 +733,7 @@ class ApprovalState:
         with self._connect() as database:
             database.execute("BEGIN IMMEDIATE")
             self._prune(database, now)
-            closed = database.execute(
-                "SELECT login_closed_until FROM global_gate WHERE singleton = 1"
-            ).fetchone()[0]
+            closed = database.execute("SELECT login_closed_until FROM global_gate WHERE singleton = 1").fetchone()[0]
             banned = database.execute(
                 "SELECT 1 FROM caller_ban WHERE caller_hash = ? AND expires > ?",
                 (caller_hash, now),
@@ -784,11 +751,11 @@ class ApprovalState:
                 "INSERT INTO login_failure (caller_hash, happened) VALUES (?, ?)",
                 (caller_hash, now),
             )
-            caller_count = database.execute(
+            caller_count: int = database.execute(
                 "SELECT count(*) FROM login_failure WHERE caller_hash = ?",
                 (caller_hash,),
             ).fetchone()[0]
-            global_count = database.execute("SELECT count(*) FROM login_failure").fetchone()[0]
+            global_count: int = database.execute("SELECT count(*) FROM login_failure").fetchone()[0]
             if caller_count >= LOGIN_CALLER_LIMIT:
                 database.execute(
                     "INSERT INTO caller_ban (caller_hash, expires) VALUES (?, ?) "
@@ -802,7 +769,6 @@ class ApprovalState:
                 )
             database.execute("COMMIT")
         return caller_count >= LOGIN_CALLER_LIMIT or global_count >= LOGIN_GLOBAL_LIMIT
-
 
     def start_identity_session(self, subject: str) -> str | None:
         session = self.start_browser_session(subject, device_hash=None, kind="Other browser", fresh_from=None)
@@ -824,6 +790,7 @@ class ApprovalState:
         for row in rows:
             database.execute("DELETE FROM csrf WHERE owner_hash = ?", (row["token_hash"],))
             database.execute("DELETE FROM auth_event WHERE session_hash = ?", (row["token_hash"],))
+            database.execute("DELETE FROM auth_read_event WHERE session_hash = ?", (row["token_hash"],))
             database.execute("DELETE FROM session WHERE token_hash = ?", (row["token_hash"],))
             if not keep_device and row["device_id"] is not None:
                 database.execute("DELETE FROM device WHERE device_id = ? AND account_id = 1", (row["device_id"],))
@@ -839,7 +806,13 @@ class ApprovalState:
         return reasons
 
     def start_browser_session(
-        self, subject: str, *, device_hash: bytes | None, kind: str, fresh_from: float | None, replace_owner: bytes | None = None
+        self,
+        subject: str,
+        *,
+        device_hash: bytes | None,
+        kind: str,
+        fresh_from: float | None,
+        replace_owner: bytes | None = None,
     ) -> BrowserSession | None:
         now = self.clock()
         if (
@@ -848,8 +821,18 @@ class ApprovalState:
             or any(ord(character) < 0x20 for character in subject)
             or kind not in DEVICE_KINDS
             or (device_hash is not None and (not isinstance(device_hash, bytes) or len(device_hash) != 32))
-            or (fresh_from is not None and (isinstance(fresh_from, bool) or not isinstance(fresh_from, (int, float)) or not 0 <= fresh_from <= now))
-            or (replace_owner is not None and (not isinstance(replace_owner, bytes) or len(replace_owner) != 32 or fresh_from is None))
+            or (
+                fresh_from is not None
+                and (
+                    isinstance(fresh_from, bool)
+                    or not isinstance(fresh_from, (int, float))
+                    or not 0 <= fresh_from <= now
+                )
+            )
+            or (
+                replace_owner is not None
+                and (not isinstance(replace_owner, bytes) or len(replace_owner) != 32 or fresh_from is None)
+            )
         ):
             return None
         token = self._token()
@@ -866,7 +849,8 @@ class ApprovalState:
             old_session = None
             if replace_owner is not None:
                 old_session = database.execute(
-                    "SELECT token_hash, device_id FROM session WHERE token_hash = ? AND created + ? > ? AND last_seen + ? > ?",
+                    "SELECT token_hash, device_id FROM session "
+                    "WHERE token_hash = ? AND created + ? > ? AND last_seen + ? > ?",
                     (replace_owner, SESSION_ABSOLUTE, now, SESSION_IDLE, now),
                 ).fetchone()
                 if old_session is None:
@@ -876,23 +860,37 @@ class ApprovalState:
             self._prune(database, now)
             if identity is None:
                 database.execute("INSERT INTO identity (singleton, subject) VALUES (1, ?)", (subject,))
-                database.execute("INSERT INTO activity (happened, summary) VALUES (?, ?)", (now, "Google identity pinned"))
-            device = database.execute("SELECT device_id FROM device WHERE account_id = 1 AND handle_hash = ?", (device_hash,)).fetchone()
+                database.execute(
+                    "INSERT INTO activity (happened, summary) VALUES (?, ?)", (now, "Google identity pinned")
+                )
+            device = database.execute(
+                "SELECT device_id FROM device WHERE account_id = 1 AND handle_hash = ?", (device_hash,)
+            ).fetchone()
             if old_session is not None and (device is None or old_session["device_id"] != device["device_id"]):
                 self._end_rows(database, [old_session])
                 ended.append("device-replaced")
             if device is not None:
                 device_id = device["device_id"]
-                rows = database.execute("SELECT token_hash, device_id FROM session WHERE device_id = ?", (device_id,)).fetchall()
+                rows = database.execute(
+                    "SELECT token_hash, device_id FROM session WHERE device_id = ?", (device_id,)
+                ).fetchall()
                 self._end_rows(database, rows, keep_device=True)
                 ended.extend("device-replaced" for _ in rows)
-                database.execute("UPDATE device SET handle_hash = ?, kind = ?, created = ? WHERE device_id = ? AND account_id = 1", (handle_hash, kind, now, device_id))
+                database.execute(
+                    "UPDATE device SET handle_hash = ?, kind = ?, created = ? WHERE device_id = ? AND account_id = 1",
+                    (handle_hash, kind, now, device_id),
+                )
             else:
                 while database.execute("SELECT count(*) FROM session").fetchone()[0] >= MAX_SESSIONS:
-                    row = database.execute("SELECT token_hash, device_id FROM session ORDER BY last_seen, created, rowid LIMIT 1").fetchone()
+                    row = database.execute(
+                        "SELECT token_hash, device_id FROM session ORDER BY last_seen, created, rowid LIMIT 1"
+                    ).fetchone()
                     self._end_rows(database, [row])
                     ended.append("cap")
-                device_id = database.execute("INSERT INTO device (account_id, handle_hash, kind, created) VALUES (1, ?, ?, ?)", (handle_hash, kind, now)).lastrowid
+                device_id = database.execute(
+                    "INSERT INTO device (account_id, handle_hash, kind, created) VALUES (1, ?, ?, ?)",
+                    (handle_hash, kind, now),
+                ).lastrowid
             database.execute(
                 "INSERT INTO session (token_hash, created, last_seen, fresh_until, device_id) VALUES (?, ?, ?, ?, ?)",
                 (token_hash, now, now, fresh_until, device_id),
@@ -912,7 +910,7 @@ class ApprovalState:
             ).fetchone()
         return 0.0 if row is None else float(row["fresh_until"])
 
-    def devices(self, owner_hash: bytes) -> list[dict[str, object]]:
+    def devices(self, owner_hash: bytes) -> list[dict[str, Any]]:
         now = self.clock()
         with self._connect() as database:
             owner = database.execute(
@@ -920,14 +918,21 @@ class ApprovalState:
                 (owner_hash, SESSION_ABSOLUTE, now, SESSION_IDLE, now),
             ).fetchone()
             if owner is None:
-                raise ApprovalRefused("Captain session is invalid")
+                raise ApprovalRefusedError("Captain session is invalid")
             rows = database.execute(
                 "SELECT d.device_id, d.kind, s.created, s.last_seen FROM device d JOIN session s USING(device_id) "
-                "WHERE d.account_id = 1 AND s.created + ? > ? AND s.last_seen + ? > ? ORDER BY s.last_seen DESC, d.device_id",
+                "WHERE d.account_id = 1 AND s.created + ? > ? AND s.last_seen + ? > ? "
+                "ORDER BY s.last_seen DESC, d.device_id",
                 (SESSION_ABSOLUTE, now, SESSION_IDLE, now),
             ).fetchall()
         return [
-            {"id": row["device_id"], "kind": row["kind"], "signedIn": row["created"], "lastUsed": row["last_seen"], "current": row["device_id"] == owner["device_id"]}
+            {
+                "id": row["device_id"],
+                "kind": row["kind"],
+                "signedIn": row["created"],
+                "lastUsed": row["last_seen"],
+                "current": row["device_id"] == owner["device_id"],
+            }
             for row in rows
         ]
 
@@ -941,11 +946,11 @@ class ApprovalState:
             return "idle-expired"
         return "no-session"
 
-    def authorize_session(self, token: str) -> bytes | None:
+    def authorize_session(self, token: str, *, read_only: bool = False) -> bytes | None:
         now = self.clock()
         try:
             token_hash = self._digest(b"session", token)
-        except ApprovalRefused:
+        except ApprovalRefusedError:
             log_refusal_class("auth", "no-session")
             return None
         reason = None
@@ -959,8 +964,21 @@ class ApprovalState:
             self._prune(database, now)
             if database.execute("SELECT 1 FROM session WHERE token_hash = ?", (token_hash,)).fetchone() is None:
                 reason = self._session_refusal(seen, now)
+            elif read_only:
+                read_count = database.execute(
+                    "SELECT count(*) FROM auth_read_event WHERE session_hash = ?", (token_hash,)
+                ).fetchone()[0]
+                if read_count >= AUTH_SESSION_READ_LIMIT:
+                    reason = "rate-session"
+                    limited = True
+                else:
+                    database.execute(
+                        "INSERT INTO auth_read_event (session_hash, happened) VALUES (?, ?)", (token_hash, now)
+                    )
             else:
-                session_count = database.execute("SELECT count(*) FROM auth_event WHERE session_hash = ?", (token_hash,)).fetchone()[0]
+                session_count = database.execute(
+                    "SELECT count(*) FROM auth_event WHERE session_hash = ?", (token_hash,)
+                ).fetchone()[0]
                 global_count = database.execute("SELECT count(*) FROM auth_event").fetchone()[0]
                 if session_count >= AUTH_SESSION_LIMIT or global_count >= AUTH_GLOBAL_LIMIT:
                     reason = "rate-session" if session_count >= AUTH_SESSION_LIMIT else "rate-global"
@@ -973,20 +991,23 @@ class ApprovalState:
         if reason is not None:
             log_refusal_class("auth", reason)
             if limited:
-                raise ApprovalRateLimited("approval session rate limit")
+                raise ApprovalRateLimitedError("approval session rate limit")
             return None
         return token_hash
 
     def touch_session(self, owner_hash: bytes) -> bool:
         now = self.clock()
         with self._connect() as database:
-            return database.execute(
-                "UPDATE session SET last_seen = max(last_seen, ?) WHERE token_hash = ? "
-                "AND created + ? > ? AND last_seen + ? > ?",
-                (now, owner_hash, SESSION_ABSOLUTE, now, SESSION_IDLE, now),
-            ).rowcount == 1
+            return (
+                database.execute(
+                    "UPDATE session SET last_seen = max(last_seen, ?) WHERE token_hash = ? "
+                    "AND created + ? > ? AND last_seen + ? > ?",
+                    (now, owner_hash, SESSION_ABSOLUTE, now, SESSION_IDLE, now),
+                ).rowcount
+                == 1
+            )
 
-    def issue_csrf(self, owner_hash: bytes) -> str:
+    def issue_csrf(self, owner_hash: bytes, *, rotated: bool = False) -> str:
         now = self.clock()
         csrf = self._token()
         with self._connect() as database:
@@ -994,15 +1015,20 @@ class ApprovalState:
             self._prune(database, now)
             if database.execute("SELECT 1 FROM session WHERE token_hash = ?", (owner_hash,)).fetchone() is None:
                 database.execute("ROLLBACK")
-                raise ApprovalRefused("approval session is invalid")
+                raise ApprovalRefusedError("approval session is invalid")
             database.execute(
-                "INSERT INTO csrf (token_hash, owner_hash, expires) VALUES (?, ?, ?)",
-                (self._digest(b"csrf", csrf), owner_hash, now + CSRF_LIFETIME),
+                "INSERT INTO csrf (token_hash, owner_hash, expires, rotated) VALUES (?, ?, ?, ?)",
+                (
+                    self._digest(b"csrf", csrf),
+                    owner_hash,
+                    now + CSRF_LIFETIME,
+                    rotated,
+                ),
             )
             database.execute(
-                "DELETE FROM csrf WHERE owner_hash = ? AND rowid NOT IN "
-                "(SELECT rowid FROM csrf WHERE owner_hash = ? ORDER BY rowid DESC LIMIT ?)",
-                (owner_hash, owner_hash, MAX_CSRF_PER_SESSION),
+                "DELETE FROM csrf WHERE owner_hash = ? AND rotated = ? AND rowid NOT IN "
+                "(SELECT rowid FROM csrf WHERE owner_hash = ? AND rotated = ? ORDER BY rowid DESC LIMIT ?)",
+                (owner_hash, rotated, owner_hash, rotated, MAX_CSRF_PER_POOL),
             )
             database.execute("COMMIT")
         return csrf
@@ -1011,7 +1037,7 @@ class ApprovalState:
         now = self.clock()
         try:
             csrf_hash = self._digest(b"csrf", csrf)
-        except ApprovalRefused:
+        except ApprovalRefusedError:
             log_refusal_class("csrf", "malformed")
             return False
         with self._connect() as database:
@@ -1034,15 +1060,10 @@ class ApprovalState:
 
     def approval_password_required(self) -> bool:
         with self._connect() as database:
-            return (
-                database.execute(
-                    "SELECT 1 FROM approval_password WHERE singleton = 1"
-                ).fetchone()
-                is not None
-            )
+            return database.execute("SELECT 1 FROM approval_password WHERE singleton = 1").fetchone() is not None
 
     @staticmethod
-    def _valid_approval_password(value: object) -> bool:
+    def _valid_approval_password(value: object) -> TypeGuard[bytearray]:
         return isinstance(value, bytearray) and 1 <= len(value) <= 1024
 
     def verify_approval_password(self, password: bytearray) -> bool:
@@ -1050,9 +1071,7 @@ class ApprovalState:
             if not self._valid_approval_password(password):
                 return False
             with self._connect() as database:
-                row = database.execute(
-                    "SELECT salt, verifier FROM approval_password WHERE singleton = 1"
-                ).fetchone()
+                row = database.execute("SELECT salt, verifier FROM approval_password WHERE singleton = 1").fetchone()
             if row is None:
                 return False
             candidate = _password_hash(password, bytes(row["salt"]))
@@ -1066,34 +1085,32 @@ class ApprovalState:
         current: bytearray | None,
         replacement: bytearray | None,
         *,
-        enabled: bool,
+        enabled: object,
     ) -> None:
         if not isinstance(enabled, bool):
             clear(current)
             clear(replacement)
-            raise ApprovalRefused("approval password setting is invalid")
+            raise ApprovalRefusedError("approval password setting is invalid")
         try:
             with self._connect() as database:
                 database.execute("BEGIN IMMEDIATE")
-                row = database.execute(
-                    "SELECT salt, verifier FROM approval_password WHERE singleton = 1"
-                ).fetchone()
+                row = database.execute("SELECT salt, verifier FROM approval_password WHERE singleton = 1").fetchone()
                 if row is not None:
                     if not self._valid_approval_password(current):
                         database.execute("ROLLBACK")
-                        raise ApprovalRefused("approval password was refused")
+                        raise ApprovalRefusedError("approval password was refused")
                     candidate = _password_hash(current, bytes(row["salt"]))
                     if not hmac.compare_digest(candidate, bytes(row["verifier"])):
                         database.execute("ROLLBACK")
-                        raise ApprovalRefused("approval password was refused")
+                        raise ApprovalRefusedError("approval password was refused")
                 if enabled:
                     if not self._valid_approval_password(replacement):
                         database.execute("ROLLBACK")
-                        raise ApprovalRefused("approval password setting is invalid")
+                        raise ApprovalRefusedError("approval password setting is invalid")
                     salt = self.token_bytes(16)
                     if not isinstance(salt, bytes) or len(salt) != 16:
                         database.execute("ROLLBACK")
-                        raise ApprovalRefused("approval token source failed")
+                        raise ApprovalRefusedError("approval token source failed")
                     verifier = _password_hash(replacement, salt)
                     database.execute(
                         "INSERT INTO approval_password (singleton, salt, verifier) "
@@ -1101,18 +1118,12 @@ class ApprovalState:
                         "salt = excluded.salt, verifier = excluded.verifier",
                         (salt, verifier),
                     )
-                    summary = (
-                        "Approval password changed"
-                        if row is not None
-                        else "Approval password required"
-                    )
+                    summary = "Approval password changed" if row is not None else "Approval password required"
                 else:
                     if row is None:
                         database.execute("ROLLBACK")
-                        raise ApprovalRefused("approval password setting is invalid")
-                    database.execute(
-                        "DELETE FROM approval_password WHERE singleton = 1"
-                    )
+                        raise ApprovalRefusedError("approval password setting is invalid")
+                    database.execute("DELETE FROM approval_password WHERE singleton = 1")
                     summary = "Approval password not required"
                 database.execute(
                     "INSERT INTO activity (happened, summary) VALUES (?, ?)",
@@ -1129,31 +1140,29 @@ class ApprovalState:
             or not 1 <= len(summary) <= 256
             or any(ord(character) < 0x20 for character in summary)
         ):
-            raise ApprovalRefused("approval activity is invalid")
+            raise ApprovalRefusedError("approval activity is invalid")
         with self._connect() as database:
             database.execute(
                 "INSERT INTO activity (happened, summary) VALUES (?, ?)",
                 (self.clock(), summary),
             )
 
-    def recent_activity(self, limit: int = 100) -> list[dict[str, str | float]]:
+    def recent_activity(self, limit: int = 100) -> list[dict[str, Any]]:
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
-            raise ApprovalRefused("approval activity limit is invalid")
+            raise ApprovalRefusedError("approval activity limit is invalid")
         with self._connect() as database:
             rows = database.execute(
-                "SELECT happened, summary FROM activity "
-                "ORDER BY happened DESC, rowid DESC LIMIT ?",
+                "SELECT happened, summary FROM activity ORDER BY happened DESC, rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [
-            {"happened": float(row["happened"]), "summary": row["summary"]}
-            for row in rows
-        ]
+        return [{"happened": float(row["happened"]), "summary": row["summary"]} for row in rows]
 
     def revoke_session(self, token_hash: bytes) -> None:
         with self._connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            rows = database.execute("SELECT token_hash, device_id FROM session WHERE token_hash = ?", (token_hash,)).fetchall()
+            rows = database.execute(
+                "SELECT token_hash, device_id FROM session WHERE token_hash = ?", (token_hash,)
+            ).fetchall()
             self._end_rows(database, rows)
             database.execute("COMMIT")
         for _ in rows:
@@ -1166,16 +1175,23 @@ class ApprovalState:
         with self._connect() as database:
             database.execute("BEGIN IMMEDIATE")
             owner = database.execute(
-                "SELECT device_id, fresh_until FROM session WHERE token_hash = ? AND created + ? > ? AND last_seen + ? > ?",
+                "SELECT device_id, fresh_until FROM session "
+                "WHERE token_hash = ? AND created + ? > ? AND last_seen + ? > ?",
                 (owner_hash, SESSION_ABSOLUTE, now, SESSION_IDLE, now),
             ).fetchone()
-            if owner is None or ((device_id is None or device_id != owner["device_id"]) and owner["fresh_until"] <= now):
+            if owner is None or (
+                (device_id is None or device_id != owner["device_id"]) and owner["fresh_until"] <= now
+            ):
                 database.execute("ROLLBACK")
                 return False
             if device_id is None:
                 rows = database.execute("SELECT token_hash, device_id FROM session").fetchall()
             else:
-                rows = database.execute("SELECT s.token_hash, s.device_id FROM session s JOIN device d USING(device_id) WHERE d.account_id = 1 AND s.device_id = ?", (device_id,)).fetchall()
+                rows = database.execute(
+                    "SELECT s.token_hash, s.device_id FROM session s JOIN device d USING(device_id) "
+                    "WHERE d.account_id = 1 AND s.device_id = ?",
+                    (device_id,),
+                ).fetchall()
             self._end_rows(database, rows)
             database.execute("COMMIT")
         for _ in rows:

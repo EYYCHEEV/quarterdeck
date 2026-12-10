@@ -351,7 +351,7 @@ class ManifestSchemaTests(GuardCase):
                 document["bases"]["appRecord"] = value
                 path = self.manifest("manifest.json", document)
                 with mock.patch.object(module, "_digest", side_effect=lambda path: expected[path.name]):
-                    with self.assertRaises(module.PackageRefused):
+                    with self.assertRaises(module.PackageRefusedError):
                         module.verify_manifest(path)
 
     def test_both_service_verifiers_reject_boolean_format(self):
@@ -362,7 +362,7 @@ class ManifestSchemaTests(GuardCase):
             document["format"] = True
             path = self.manifest("manifest.json", document)
             with mock.patch.object(module, "_digest", side_effect=lambda path: expected[path.name]):
-                with self.assertRaises(module.PackageRefused):
+                with self.assertRaises(module.PackageRefusedError):
                     module.verify_manifest(path)
 
 

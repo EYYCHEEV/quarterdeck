@@ -78,7 +78,7 @@ class ActivityTests(SessionPageTests):
                 self.assertTrue(dict(response.headers)['Location'].startswith('/captain/step-up?next='))
                 self.assertFalse(self.state.consume_csrf(owner, csrf))
         gate = application.ApprovalGate(self.app)
-        with self.assertRaises(approval_security.FreshSignInRequired):
+        with self.assertRaises(approval_security.FreshSignInRequiredError):
             gate.authorize_post(self.web('POST', '/captain/cards/card-a/answer', token), self.state.issue_csrf(owner))
         self.assertEqual(self.backend.calls, [])
         self.assertFalse(self.state.approval_password_required())

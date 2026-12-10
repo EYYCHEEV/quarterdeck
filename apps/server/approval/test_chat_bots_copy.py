@@ -593,7 +593,7 @@ class RuntimeKeyTests(unittest.TestCase):
         }
         for label, value in invalid.items():
             with self.subTest(value=label):
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     self.load(chatBotsCopyFolder=value)
 
     def test_other_unknown_keys_are_still_refused_with_the_key_present(self):
@@ -603,7 +603,7 @@ class RuntimeKeyTests(unittest.TestCase):
             {"chatBotsCopy": "/run/x"},
         ):
             with self.subTest(extra=sorted(extra)):
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     self.load(**extra)
 
     def test_the_key_is_not_accepted_inside_another_section(self):
@@ -612,7 +612,7 @@ class RuntimeKeyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "runtime.json"
             path.write_text(json.dumps(document), encoding="utf-8")
-            with self.assertRaises(approval_security.ApprovalRefused):
+            with self.assertRaises(approval_security.ApprovalRefusedError):
                 server.load_runtime_config(path)
 
     def test_main_refuses_to_start_on_a_bad_key(self):

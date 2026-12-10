@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 
 import approval_app
 
-
 MAX_FILES = 4096
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_BYTES = 128 * 1024 * 1024
@@ -40,14 +39,14 @@ SEGMENT = r"[A-Za-z0-9._~%-]{1,128}"
 APP_PATH = re.compile(
     rf"/|/queue|/queue/{SEGMENT}|/lanes/{SEGMENT}|/projects|/projects/{SEGMENT}"
     rf"|/projects/{SEGMENT}/pages|/projects/{SEGMENT}/pages/{SEGMENT}"
-    rf"|/projects/{SEGMENT}/artifacts/{SEGMENT}|/chat/{SEGMENT}|/mail|/mail/{SEGMENT}"
+    rf"|/projects/{SEGMENT}/artifacts/{SEGMENT}|/chat/{SEGMENT}"
     rf"|/settings|/settings/{SEGMENT}|/settings/bots/{SEGMENT}"
 )
 INLINE_SCRIPT = re.compile(rb"<script\b([^>]*)>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
 SOURCE_ATTRIBUTE = re.compile(rb"(?:^|\s)src\s*=", re.IGNORECASE)
 
 
-class BundleRefused(RuntimeError):
+class BundleRefusedError(RuntimeError):
     pass
 
 
@@ -73,11 +72,7 @@ def _policy(page: bytes) -> str:
 
 def _offered(request: approval_app.Request) -> set[str]:
     value = next(
-        (
-            offered
-            for name, offered in request.headers.items()
-            if name.lower() == "if-none-match"
-        ),
+        (offered for name, offered in request.headers.items() if name.lower() == "if-none-match"),
         "",
     )
     return {item.strip().removeprefix("W/") for item in value.split(",")}
@@ -87,10 +82,10 @@ def _read(path: str, limit: int) -> bytes:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     with os.fdopen(descriptor, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise BundleRefused("bundle file is not a plain file")
+            raise BundleRefusedError("bundle file is not a plain file")
         data = handle.read(limit + 1)
     if len(data) > limit:
-        raise BundleRefused("bundle file is too large")
+        raise BundleRefusedError("bundle file is too large")
     return data
 
 
@@ -113,15 +108,15 @@ class Bundle:
         max_files: int = MAX_FILES,
         max_file_bytes: int = MAX_FILE_BYTES,
         max_total_bytes: int = MAX_TOTAL_BYTES,
-    ) -> "Bundle":
+    ) -> Bundle:
         if not isinstance(root, str) or not root.startswith("/") or "\0" in root:
-            raise BundleRefused("bundle folder is invalid")
+            raise BundleRefusedError("bundle folder is invalid")
         try:
             top = os.stat(root)
         except OSError:
-            raise BundleRefused("bundle folder is invalid") from None
+            raise BundleRefusedError("bundle folder is invalid") from None
         if not stat.S_ISDIR(top.st_mode):
-            raise BundleRefused("bundle folder is invalid")
+            raise BundleRefusedError("bundle folder is invalid")
         entries: dict[str, Entry] = {}
         skipped: list[str] = []
         seen = 0
@@ -139,7 +134,7 @@ class Bundle:
             for name in sorted(files):
                 seen += 1
                 if seen > max_files:
-                    raise BundleRefused("bundle has too many files")
+                    raise BundleRefusedError("bundle has too many files")
                 relative = prefix + name
                 full = os.path.join(folder, name)
                 metadata = os.lstat(full)
@@ -156,10 +151,10 @@ class Bundle:
                     skipped.append(relative)
                     continue
                 if metadata.st_size > max_file_bytes:
-                    raise BundleRefused("bundle file is too large")
+                    raise BundleRefusedError("bundle file is too large")
                 total += metadata.st_size
                 if total > max_total_bytes:
-                    raise BundleRefused("bundle is too large")
+                    raise BundleRefusedError("bundle is too large")
                 data = _read(full, max_file_bytes)
                 is_page = url == "/index.html"
                 if is_page:
@@ -170,7 +165,7 @@ class Bundle:
                 entries[url] = Entry(data, TYPES[extension], cache, etag)
         page = entries.get("/index.html")
         if page is None:
-            raise BundleRefused("bundle has no index.html")
+            raise BundleRefusedError("bundle has no index.html")
         return cls(entries, page, _policy(page.body), tuple(sorted(skipped)))
 
     def _find(self, path: str) -> Entry | None:

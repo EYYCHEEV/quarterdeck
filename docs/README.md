@@ -22,4 +22,3 @@ One line for each doc in this folder, and for the web app's own guide. The front
 - [internals/web-ux-rules.md](internals/web-ux-rules.md): the rules every screen follows, and the check for each rule.
 - [internals/chat-contract-v2.md](internals/chat-contract-v2.md): the agreed contract between the server and the web app for chat v2, a design note.
 - [internals/server-captain-app.md](internals/server-captain-app.md): what Backchannel (captain-app), the owner's older chat and approvals app, serves, how sign-in and sessions work, how it reaches the mailbox, and how it is contained.
-- [internals/server-mail-seam.md](internals/server-mail-seam.md): how qd-web and the Mail module fit together, who owns which files, and how errors map.

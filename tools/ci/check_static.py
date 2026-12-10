@@ -12,8 +12,10 @@ RUFF = ("uvx", "ruff==0.17.6")
 MYPY = ("uvx", "mypy==2.4.1")
 VULTURE = ("uvx", "vulture==2.16")
 SCRIPTS = ("tools/ci/check_static.py", "tools/ci/no-comments", "omp-quarterdeck/lock-holder.py")
-LINT_TARGETS = ("packages/qd-cli", *SCRIPTS)
-TYPE_TARGETS = ("packages/qd-cli/qd_cli", *SCRIPTS)
+QD_LOCAL = "apps/server/qd-local"
+QD_LOCAL_PROGRAM = "apps/server/qd-local/qd-local"
+LINT_TARGETS = ("packages/qd-cli", QD_LOCAL, *SCRIPTS)
+TYPE_TARGETS = ("packages/qd-cli/qd_cli", QD_LOCAL, *SCRIPTS)
 CONTRACTS_DIR = "apps/server/api/contracts-v1"
 TLC_RUNNER_ENV = "QD_TLC_RUNNER"
 TLC_RUNNER = "/data/poweruser/tools/tla/run-tlc"
@@ -76,11 +78,14 @@ def formatting(root: pathlib.Path) -> Outcome:
 
 
 def types(root: pathlib.Path) -> Outcome:
-    return run(root, (*MYPY, "--config-file", "pyproject.toml", *TYPE_TARGETS))
+    checked = run(root, (*MYPY, "--config-file", "pyproject.toml", *TYPE_TARGETS))
+    if checked.code != 0:
+        return checked
+    return run(root, (*MYPY, "--config-file", "pyproject.toml", QD_LOCAL_PROGRAM))
 
 
 def dead_code(root: pathlib.Path) -> Outcome:
-    return run(root, (*VULTURE, *TYPE_TARGETS, "--min-confidence", "60"))
+    return run(root, (*VULTURE, *TYPE_TARGETS, QD_LOCAL_PROGRAM, "--min-confidence", "60"))
 
 
 def secrets(root: pathlib.Path) -> Outcome:

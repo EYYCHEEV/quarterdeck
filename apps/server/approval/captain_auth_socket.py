@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -11,7 +12,6 @@ from typing import Any
 
 import approval_app
 import approval_security
-
 
 MAX_REQUEST_BYTES = 8192
 SOCKET_DIRECTORY_MODE = 0o2770
@@ -37,33 +37,26 @@ def _peer_uid(connection: socket.socket) -> int:
         "3i",
         connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size),
     )
-    return uid
+    return int(uid)
 
 
 def _receive(connection: socket.socket) -> bytearray:
     connection.settimeout(5)
     body = bytearray()
     while len(body) <= MAX_REQUEST_BYTES and b"\n" not in body:
-        chunk = connection.recv(
-            min(4096, MAX_REQUEST_BYTES + 1 - len(body))
-        )
+        chunk = connection.recv(min(4096, MAX_REQUEST_BYTES + 1 - len(body)))
         if not chunk:
             break
         body.extend(chunk)
-    if (
-        not body
-        or len(body) > MAX_REQUEST_BYTES
-        or not body.endswith(b"\n")
-        or body.count(b"\n") != 1
-    ):
+    if not body or len(body) > MAX_REQUEST_BYTES or not body.endswith(b"\n") or body.count(b"\n") != 1:
         _clear(body)
-        raise approval_security.ApprovalRefused(
-            "Captain auth request was refused"
-        )
+        raise approval_security.ApprovalRefusedError("Captain auth request was refused")
     return body
 
 
-def _send(connection: socket.socket, accepted: bool, csrf: str = "", fresh_until: float = 0.0, fresh_required: bool = False) -> None:
+def _send(
+    connection: socket.socket, accepted: bool, csrf: str = "", fresh_until: float = 0.0, fresh_required: bool = False
+) -> None:
     payload = bytearray(
         json.dumps(
             {"ok": accepted, "csrf": csrf, "freshUntil": fresh_until, "freshRequired": fresh_required},
@@ -99,9 +92,7 @@ class CaptainAuthSocketService:
             or isinstance(socket_gid, bool)
             or not 0 <= socket_gid <= 2_147_483_647
         ):
-            raise approval_security.ApprovalRefused(
-                "Captain auth configuration was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth configuration was refused")
         self.sign_in = sign_in
         self.application = application
         self.socket_path = Path(socket_path)
@@ -116,25 +107,19 @@ class CaptainAuthSocketService:
         try:
             metadata = self.socket_path.parent.stat(follow_symlinks=False)
         except OSError:
-            raise approval_security.ApprovalRefused(
-                "Captain auth socket storage was refused"
-            ) from None
+            raise approval_security.ApprovalRefusedError("Captain auth socket storage was refused") from None
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_uid != os.getuid()
             or metadata.st_gid != self.socket_gid
             or stat.S_IMODE(metadata.st_mode) != SOCKET_DIRECTORY_MODE
         ):
-            raise approval_security.ApprovalRefused(
-                "Captain auth socket storage was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth socket storage was refused")
 
     def listener(self) -> socket.socket:
         self._protected_directory()
         if self.socket_path.exists() or self.socket_path.is_symlink():
-            raise approval_security.ApprovalRefused(
-                "Captain auth socket path was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth socket path was refused")
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         bound = False
         try:
@@ -154,18 +139,14 @@ class CaptainAuthSocketService:
                 or metadata.st_gid != self.socket_gid
                 or stat.S_IMODE(metadata.st_mode) != self.socket_mode
             ):
-                raise approval_security.ApprovalRefused(
-                    "Captain auth socket path was refused"
-                )
+                raise approval_security.ApprovalRefusedError("Captain auth socket path was refused")
             listener.listen(16)
             return listener
         except Exception:
             listener.close()
             if bound:
-                try:
+                with contextlib.suppress(FileNotFoundError):
                     self.socket_path.unlink()
-                except FileNotFoundError:
-                    pass
             raise
 
     @staticmethod
@@ -178,32 +159,20 @@ class CaptainAuthSocketService:
             or not isinstance(facts.get("path"), str)
             or not isinstance(facts.get("headers"), dict)
             or not isinstance(facts.get("peer"), str)
-            or any(
-                not isinstance(name, str) or not isinstance(value, str)
-                for name, value in facts["headers"].items()
-            )
+            or any(not isinstance(name, str) or not isinstance(value, str) for name, value in facts["headers"].items())
         ):
-            raise approval_security.ApprovalRefused(
-                "Captain auth request was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         headers: dict[str, str] = {}
         lowered: set[str] = set()
         for name, value in facts["headers"].items():
             lower = name.lower()
             if lower not in _ALLOWED_HEADERS or lower in lowered:
-                raise approval_security.ApprovalRefused(
-                    "Captain auth request was refused"
-                )
+                raise approval_security.ApprovalRefusedError("Captain auth request was refused")
             lowered.add(lower)
             headers[name] = value
         session = document.get("session")
-        if (
-            not isinstance(session, str)
-            or approval_security.TOKEN.fullmatch(session) is None
-        ):
-            raise approval_security.ApprovalRefused(
-                "Captain auth request was refused"
-            )
+        if not isinstance(session, str) or approval_security.TOKEN.fullmatch(session) is None:
+            raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         headers["Cookie"] = f"__Host-qd-approval={session}"
         return approval_app.Request(
             facts["method"],
@@ -215,9 +184,7 @@ class CaptainAuthSocketService:
 
     def _authorize(self, document: dict[str, Any]) -> tuple[str, float]:
         if not isinstance(document, dict):
-            raise approval_security.ApprovalRefused(
-                "Captain auth request was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         operation = document.get("operation")
         expected = (
             {"operation", "session", "request"}
@@ -225,73 +192,63 @@ class CaptainAuthSocketService:
             else {"operation", "session", "csrf", "request"}
         )
         if set(document) != expected:
-            raise approval_security.ApprovalRefused(
-                "Captain auth request was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         request = self._request(document)
         self.application._caller(request)
         if operation == "authenticate":
             if request.method != "GET":
-                raise approval_security.ApprovalRefused(
-                    "Captain auth request was refused"
-                )
+                raise approval_security.ApprovalRefusedError("Captain auth request was refused")
             session = self.sign_in.require_captain(request)
         elif operation == "authorize-post":
             if request.method != "POST":
-                raise approval_security.ApprovalRefused(
-                    "Captain auth request was refused"
-                )
+                raise approval_security.ApprovalRefusedError("Captain auth request was refused")
             self.application._origin(request)
             session = self.sign_in.require_captain(request)
             if session is None or not self.sign_in.check_csrf(
                 session,
                 {"csrf": document.get("csrf")},
             ):
-                raise approval_security.ApprovalRefused(
-                    "Captain auth request was refused"
-                )
+                raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         else:
-            raise approval_security.ApprovalRefused(
-                "Captain auth request was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         if session is None:
-            raise approval_security.ApprovalRefused(
-                "Captain auth request was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth request was refused")
         fresh_until = self.sign_in.fresh_until(session)
-        if approval_security.requires_fresh(request.method, request.path) and fresh_until <= self.application.state.clock():
-            raise approval_security.FreshSignInRequired("Fresh sign-in is required")
+        if (
+            approval_security.requires_fresh(request.method, request.path)
+            and fresh_until <= self.application.state.clock()
+        ):
+            raise approval_security.FreshSignInRequiredError("Fresh sign-in is required")
         self.sign_in.record_use(session, request)
-        return self.sign_in.csrf_token(session), fresh_until
+        rotated = operation == "authorize-post"
+        return self.sign_in.csrf_token(session, rotated=rotated), fresh_until
 
-    def _handle(self, connection: socket.socket) -> None:
+    def _serve_request(self, connection: socket.socket) -> bool:
         body = bytearray()
         try:
             if _peer_uid(connection) != self.expected_uid:
-                raise approval_security.ApprovalRefused(
-                    "Captain auth peer was refused"
-                )
+                raise approval_security.ApprovalRefusedError("Captain auth peer was refused")
             body = _receive(connection)
             try:
                 document = json.loads(body)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                raise approval_security.ApprovalRefused(
-                    "Captain auth request was refused"
-                ) from None
+                raise approval_security.ApprovalRefusedError("Captain auth request was refused") from None
             csrf, fresh_until = self._authorize(document)
             _send(connection, True, csrf, fresh_until)
-        except approval_security.FreshSignInRequired:
-            try:
+        except approval_security.FreshSignInRequiredError:
+            with contextlib.suppress(OSError):
                 _send(connection, False, fresh_required=True)
-            except OSError:
-                pass
-        except Exception:
-            try:
-                _send(connection, False)
-            except OSError:
-                pass
         finally:
             _clear(body)
+        return True
+
+    def _handle(self, connection: socket.socket) -> None:
+        answered = False
+        with contextlib.suppress(Exception):
+            answered = self._serve_request(connection)
+        if not answered:
+            with contextlib.suppress(OSError):
+                _send(connection, False)
 
     def serve_once(self, ready: threading.Event | None = None) -> None:
         listener = self.listener()
@@ -303,10 +260,8 @@ class CaptainAuthSocketService:
                 self._handle(connection)
         finally:
             listener.close()
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 self.socket_path.unlink()
-            except FileNotFoundError:
-                pass
 
     def _serve(self) -> None:
         assert self._listener is not None
@@ -324,9 +279,7 @@ class CaptainAuthSocketService:
 
     def start(self) -> None:
         if self._thread is not None:
-            raise approval_security.ApprovalRefused(
-                "Captain auth service was refused"
-            )
+            raise approval_security.ApprovalRefusedError("Captain auth service was refused")
         self._listener = self.listener()
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -347,7 +300,5 @@ class CaptainAuthSocketService:
             listener.close()
         if thread is not None:
             thread.join(5)
-        try:
+        with contextlib.suppress(FileNotFoundError):
             self.socket_path.unlink()
-        except FileNotFoundError:
-            pass

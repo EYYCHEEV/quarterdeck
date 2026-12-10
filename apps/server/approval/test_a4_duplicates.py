@@ -45,12 +45,12 @@ class NoEqualsCallbackTests(callback.SessionCallbackTests):
             with self.subTest(header=header):
                 state, valid_header, _ = self.begin()
                 browser = SimpleCookie(valid_header)[LOGIN].value
-                with self.assertRaises(approval_security.ApprovalRefused) as caught:
+                with self.assertRaises(approval_security.ApprovalRefusedError) as caught:
                     self.finish(state, header)
                 self.assertEqual(approval_security.refusal_stage(caught.exception), "state-binding-cookie-mismatch")
-                self.assertNotIn(state, captain_auth._authority._returns)
+                self.assertNotIn(state, captain_auth._Installed.authority._returns)
                 self.assertFalse(self.state.consume_oidc(state, browser))
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     self.finish(state, valid_header)
                 self.assertEqual(self.provider.calls, [])
 
@@ -58,12 +58,12 @@ class NoEqualsCallbackTests(callback.SessionCallbackTests):
         for header in (None, "other=1", f"{LOGIN}="):
             with self.subTest(header=header):
                 state, valid_header, _ = self.begin()
-                before = dict(captain_auth._authority._returns)
+                before = dict(captain_auth._Installed.authority._returns)
                 calls = len(self.provider.calls)
-                with self.assertRaises(approval_security.ApprovalRefused) as caught:
+                with self.assertRaises(approval_security.ApprovalRefusedError) as caught:
                     self.finish(state, header)
                 self.assertEqual(approval_security.refusal_stage(caught.exception), "state-binding-no-cookie")
-                self.assertEqual(captain_auth._authority._returns, before)
+                self.assertEqual(captain_auth._Installed.authority._returns, before)
                 self.assertEqual(len(self.provider.calls), calls)
                 response = self.finish(state, valid_header)
                 self.assertEqual(response.status, 303)

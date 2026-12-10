@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gzip
 import json
 import os
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import approval_app
-import approval_security
-
 import application
+import approval_app
 import auth_bridge
 import bot_list
 import bundle
@@ -23,10 +23,9 @@ import checker_adapter
 import live
 import mail_gateway
 import mailstate
-import mounts
 import qd_jmap
+import v2_http
 import webapp
-
 
 DEFAULT_BUNDLE_DIR = "/opt/quarterdeck/qd-web/static"
 RUNTIME_KEYS = frozenset(
@@ -40,9 +39,8 @@ RUNTIME_KEYS = frozenset(
         "authSocket",
     }
 )
-OPTIONAL_KEYS = frozenset(
-    {"bundleDir", "mailStatePath", "chatBotsPath", "botNames", "commanders"}
-)
+OPTIONAL_KEYS = frozenset({"bundleDir", "chatBotsPath", "botNames", "commanders", "stateDir"})
+VERBS = ("GET", "POST", "HEAD")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,10 +52,10 @@ class RuntimeConfig:
     registry_path: str
     auth_socket: str
     bundle_dir: str = DEFAULT_BUNDLE_DIR
-    mail_state_path: str | None = None
     chat_bots_path: str | None = None
     bot_names: tuple[tuple[str, str], ...] = ()
     commanders: tuple[str, ...] = ()
+    state_dir: str | None = None
 
 
 def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
@@ -81,17 +79,11 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
     ]
     optional = [
         document.get("bundleDir", DEFAULT_BUNDLE_DIR),
-        document.get("mailStatePath", "/"),
         document.get("chatBotsPath", "/"),
+        document.get("stateDir", "/"),
     ]
-    if (
-        any(
-            not isinstance(value, str)
-            or not value
-            or "\0" in value
-            for value in values + optional
-        )
-        or not all(value.startswith("/") for value in values[1:] + optional)
+    if any(not isinstance(value, str) or not value or "\0" in value for value in values + optional) or not all(
+        value.startswith("/") for value in values[1:] + optional
     ):
         raise RuntimeError("Captain runtime configuration is invalid")
     try:
@@ -102,14 +94,19 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
         commanders = cards.check_commanders(document.get("commanders", []))
     except ValueError:
         raise RuntimeError("Captain runtime configuration is invalid") from None
+    session_url, key_path, readback_path, registry_path, auth_socket = values
     return RuntimeConfig(
         8080,
-        *values,
+        session_url,
+        key_path,
+        readback_path,
+        registry_path,
+        auth_socket,
         optional[0],
-        document.get("mailStatePath"),
         document.get("chatBotsPath"),
         names,
         commanders,
+        document.get("stateDir"),
     )
 
 
@@ -123,7 +120,7 @@ def _load_object(path: str) -> dict[str, Any]:
     return document
 
 
-class Answered(Exception):
+class AnsweredError(Exception):
     def __init__(self, response: approval_app.Response) -> None:
         super().__init__()
         self.response = response
@@ -132,7 +129,7 @@ class Answered(Exception):
 class Handler(BaseHTTPRequestHandler):
     application: webapp.QdWeb
 
-    def log_message(self, format, *args):
+    def _stay_silent(self, _format: str, *_args: object) -> None:
         return
 
     def _body(self) -> bytearray:
@@ -149,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > application.MAX_BODY_BYTES:
             refusal = self.application.large_body_refusal(Handler._request(self, bytearray()))
             if refusal is not None:
-                raise Answered(refusal)
+                raise AnsweredError(refusal)
         self.connection.settimeout(5)
         body = bytearray(length)
         offset = 0
@@ -167,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         return approval_app.Request(
             self.command,
             self.path,
-            {name: value for name, value in self.headers.items()},
+            dict(self.headers.items()),
             body,
             self.client_address[0],
         )
@@ -199,18 +196,10 @@ class Handler(BaseHTTPRequestHandler):
         body = response.body
         headers = list(response.headers)
         content_type = next(
-            (
-                value.lower()
-                for name, value in headers
-                if name.lower() == "content-type"
-            ),
+            (value.lower() for name, value in headers if name.lower() == "content-type"),
             "",
         )
-        if (
-            body
-            and content_type.startswith("application/json")
-            and self._accepts_gzip()
-        ):
+        if body and content_type.startswith("application/json") and self._accepts_gzip():
             body = gzip.compress(body, compresslevel=6, mtime=0)
             vary = [
                 token.strip()
@@ -219,16 +208,12 @@ class Handler(BaseHTTPRequestHandler):
                 for token in value.split(",")
                 if token.strip()
             ]
-            if "accept-encoding" not in {
-                token.lower()
-                for token in vary
-            }:
+            if "accept-encoding" not in {token.lower() for token in vary}:
                 vary.append("Accept-Encoding")
             headers = [
                 (name, value)
                 for name, value in headers
-                if name.lower()
-                not in {"content-encoding", "content-length", "vary"}
+                if name.lower() not in {"content-encoding", "content-length", "vary"}
             ]
             headers.extend(
                 (
@@ -246,37 +231,38 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _handle_events(self, request: approval_app.Request) -> None:
-        try:
+        with cards.Caught() as caught:
             response = self.application.open_events(
                 request,
                 last_event_id=self.headers.get("Last-Event-ID"),
             )
-        except Exception as error:
-            self._send(application.CardApplication._failure(error))
+        if caught.error is not None:
+            self._send(application.CardApplication._failure(caught.error))
             return
         self.send_response_only(response.status)
         for name, value in response.headers:
             self.send_header(name, value)
         self.end_headers()
-        try:
+        with contextlib.suppress(Exception):
             for event in response.events:
                 self.wfile.write(event.encode("utf-8"))
                 self.wfile.flush()
-        except Exception:
-            return
 
     def _handle(self) -> None:
         body = bytearray()
-        try:
+        with cards.Caught() as caught:
+            hosted = getattr(self.application, "v2", None)
+            if hosted is not None and hosted.intercept(self):
+                return
             body = self._body()
             request = self._request(body)
             if self.application.is_events(request):
                 self._handle_events(request)
                 return
             self._send(self.application.handle(request))
-        except Answered as answered:
-            self._send(answered.response)
-        except Exception:
+        if isinstance(caught.error, AnsweredError):
+            self._send(caught.error.response)
+        elif caught.error is not None:
             body[:] = b"\x00" * len(body)
             body.clear()
             self._send(
@@ -286,14 +272,24 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
 
-    do_GET = _handle
-    do_POST = _handle
-    do_HEAD = _handle
-
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Callable[[], None]:
         if name.startswith("do_"):
             return self._handle
         raise AttributeError(name)
+
+
+def _attach(owner: type, members: Mapping[str, object]) -> None:
+    for name, member in members.items():
+        setattr(owner, name, member)
+
+
+_attach(
+    Handler,
+    {
+        "log_message": Handler._stay_silent,
+        **{f"do_{verb}": Handler._handle for verb in VERBS},
+    },
+)
 
 
 def handler_for(app: webapp.QdWeb) -> type[Handler]:
@@ -312,11 +308,16 @@ def serve(
     port: int,
 ) -> None:
     server = PrivateServer(("", port), handler_for(app))
+    hosted = getattr(app, "v2", None)
     try:
         updates.start()
+        if hosted is not None:
+            hosted.start()
         server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close()
+        if hosted is not None:
+            hosted.stop()
         updates.stop()
         mailbox.close()
 
@@ -324,18 +325,15 @@ def serve(
 def assemble(
     config: RuntimeConfig,
     *,
-    mailbox: mail_gateway.CaptainMailbox,
+    mailbox: cards.MailGateway,
     checker: Any,
     gate: application.SessionGate,
     state: live.StateReader,
-    clock=time.time,
+    clock: Callable[[], float] = time.time,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[webapp.QdWeb, live.LiveUpdates]:
     site = bundle.Bundle.load(config.bundle_dir)
-    bot_source = (
-        None
-        if config.chat_bots_path is None
-        else bot_list.BotList(config.chat_bots_path)
-    )
+    bot_source = None if config.chat_bots_path is None else bot_list.BotList(config.chat_bots_path)
     service = cards.CardService(
         mailbox,
         checker,
@@ -344,27 +342,31 @@ def assemble(
         commanders=config.commanders,
         clock=clock,
     )
-    mail = mounts.load_mail(
-        mailbox,
-        gate,
-        clock,
-        config.mail_state_path,
-        state.token,
-    )
     updates = live.LiveUpdates(
         service,
         state,
         clock=clock,
         due=service.quiet_due,
     )
+    hosted = None
+    if config.state_dir is not None:
+        hosted = v2_http.Hosted(
+            config.state_dir,
+            gate,
+            updates,
+            addressed=service.chat_addressed,
+            command_signer=v2_http.load_signer(os.environ if environment is None else environment),
+            clock=clock,
+        )
+        service.receipts = hosted.store
     cards_app = application.CardApplication(
         gate,
         service,
-        updates,
+        updates if hosted is None else hosted.events,
         clock=clock,
     )
     chat = chat_api.ChatApi(gate, service, clock=clock)
-    return webapp.QdWeb(cards_app, site, mail=mail, chat=chat), updates
+    return webapp.QdWeb(cards_app, site, chat=chat, v2=hosted), updates
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -387,9 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         patient=budget.patient,
     )
     try:
-        gate = auth_bridge.SocketApprovalGate(
-            auth_bridge.ApprovalAuthClient(config.auth_socket)
-        )
+        gate = auth_bridge.SocketApprovalGate(auth_bridge.ApprovalAuthClient(config.auth_socket))
         app, updates = assemble(
             config,
             mailbox=mailbox,

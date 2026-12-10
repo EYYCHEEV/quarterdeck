@@ -71,10 +71,10 @@ tools/ci/install-hooks.sh
 | Flag | What it runs |
 |---|---|
 | `--no-comments` | `python3 -B tools/ci/no-comments` |
-| `--lint` | `uvx ruff==0.17.6 check packages/qd-cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
-| `--format` | `uvx ruff==0.17.6 format --check packages/qd-cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
-| `--types` | `uvx mypy==2.4.1 --config-file pyproject.toml packages/qd-cli/qd_cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
-| `--dead-code` | `uvx vulture==2.16 packages/qd-cli/qd_cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py --min-confidence 60` |
+| `--lint` | `uvx ruff==0.17.6 check packages/qd-cli apps/server/qd-local tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
+| `--format` | `uvx ruff==0.17.6 format --check packages/qd-cli apps/server/qd-local tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
+| `--types` | `uvx mypy==2.4.1 --config-file pyproject.toml packages/qd-cli/qd_cli apps/server/qd-local tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py`, then the same command on `apps/server/qd-local/qd-local` alone, because two programs without a `.py` ending cannot share one mypy run |
+| `--dead-code` | `uvx vulture==2.16 packages/qd-cli/qd_cli apps/server/qd-local tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py apps/server/qd-local/qd-local --min-confidence 60` |
 | `--secrets` | `gitleaks detect --source . --no-git --config tools/ci/gitleaks.toml --ignore-gitleaks-allow --gitleaks-ignore-path <a path that does not exist> --redact --exit-code 1 --no-banner --verbose`. It fails before gitleaks runs if a `.gitleaksignore` file exists |
 | `--contracts` | The sha256 sums and golden vectors in `apps/server/api/contracts-v1` |
 | `--omp` | `bun test` in `omp-quarterdeck` |
@@ -90,6 +90,15 @@ Formal model (`formal/`), from the repository root. The first run must exit `0` 
 ```
 
 Set `QD_TLC_RUNNER` to another TLC wrapper with the same arguments if that path does not exist. [formal/CODE_MAPPING.md](formal/CODE_MAPPING.md) maps each variable and action to its Python function. Change the model and the code in the same pull request.
+
+Two more models sit in `formal/` and are run by hand, not by `check_static.py`. `CrossMachineLedger` covers which machine owns a ledger across restores and handoffs, and `HoldTokensAndOffline` covers one-way approvals, hold tokens and the offline fence. Each model must exit `0` with no error. `CrossMachineLedgerBroken` must exit non-zero on `Invariant ExclusiveOwnerOrClaimedTwice is violated` and `HoldTokensAndOfflineBroken` on `Invariant NoApplyAfterVoidFence is violated`:
+
+```sh
+/data/poweruser/tools/tla/run-tlc formal/CrossMachineLedger.tla -config CrossMachineLedger.cfg -metadir /tmp/qd-tlc
+/data/poweruser/tools/tla/run-tlc formal/CrossMachineLedgerBroken.tla -config CrossMachineLedgerBroken.cfg -metadir /tmp/qd-tlc
+/data/poweruser/tools/tla/run-tlc formal/HoldTokensAndOffline.tla -config HoldTokensAndOffline.cfg -metadir /tmp/qd-tlc
+/data/poweruser/tools/tla/run-tlc formal/HoldTokensAndOfflineBroken.tla -config HoldTokensAndOfflineBroken.cfg -metadir /tmp/qd-tlc
+```
 
 New app, from `apps/quarterdeck`: `npm ci --ignore-scripts`, then the one that fits your change:
 
@@ -109,7 +118,7 @@ New app, from `apps/quarterdeck`: `npm ci --ignore-scripts`, then the one that f
 - `signup/`, `mail/`, `golive/connect/`, `qd-client-wheel/`, `omp-quarterdeck/`: the bot tools.
 - `packages/qd-cli/`: the Plane A seat runtime and the `qd` command (`qd_cli/`), the `agy` hook pack (`agent-hooks/agy/hooks.json`) and their tests.
 - `apps/server/api/contracts-v1/`: the versioned contract samples and their `SHA256SUMS`.
-- `formal/`: the TLA+ model of the spool, waiter and receipts, its broken variant, and the code mapping.
+- `formal/`: the TLA+ models (spool, waiter and receipts; cross-machine ledger ownership; hold tokens and offline approvals), their broken variants, and the code mapping.
 - `tools/ci/`: the pins and scripts that CI uses, and `check_static.py`.
 - `.agents/skills/verify-quarterdeck/`: how an agent proves a change from a clean checkout.
 - `docs/operations/`: [LIFECYCLE.md](docs/operations/LIFECYCLE.md), [CI.md](docs/operations/CI.md), [RELEASES.md](docs/operations/RELEASES.md).
