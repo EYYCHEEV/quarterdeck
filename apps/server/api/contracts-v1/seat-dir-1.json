@@ -1,0 +1,1 @@
+{"entries":{"arm_failed":"file","beat":"file","gen":"file","grace":"file","journal":"file","outbox":"dir","owner":"file","spool":"dir","waiter.lock":"lock"},"format":"seat-dir/1","mode_dir":"0700","mode_file":"0600"}
