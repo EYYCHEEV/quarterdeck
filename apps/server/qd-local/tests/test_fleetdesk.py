@@ -1,0 +1,713 @@
+import hashlib
+import json
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+
+import support
+from fleetbridge import SockFailed
+
+TOKEN = "hold-token-7f3a9c1e5b2d4f60"
+CARD_ID = f"fleet:{support.LEDGER_A}:3:card-a42-3"
+ASK_ID = f"{support.LEDGER_A}:3:a42"
+KEY = "request-key-0001"
+
+
+class DeskCase(unittest.TestCase):
+    read_only = False
+
+    def setUp(self) -> None:
+        self.home = support.Home(read_only=self.read_only)
+        self.addCleanup(self.home.close)
+        self.home.login()
+        self.card = support.card()
+        self.fleet_dir = self._project()
+
+    def _project(self, **changes: Any) -> Path:
+        asks = changes.pop("asks", [support.ask(held=self.card)])
+        document = support.snapshot(asks=asks, **changes)
+        fleet_dir = support.write_projection(self.home.sfleet, "main", document)
+        self.home.fleet.tick()
+        return fleet_dir
+
+    def _tokens(self) -> None:
+        row = {
+            "raw_card_id": "card-a42-3",
+            "rev": 3,
+            "offer_hash": self.card["offer_hash"],
+            "hold_token": TOKEN,
+        }
+        support.write_tokens(self.fleet_dir, {"tokens": [row]})
+
+    def _answer(
+        self,
+        pick: str = "A",
+        key: str = KEY,
+        *,
+        rev: int = 3,
+        note: str = "",
+        card_id: str = CARD_ID,
+        offer_hash: str | None = None,
+    ) -> support.Reply:
+        body = {
+            "rev": rev,
+            "offerHash": self.card["offer_hash"] if offer_hash is None else offer_hash,
+            "pick": pick,
+            "note": note,
+            "requestKey": key,
+        }
+        return self.home.call("POST", f"/captain/cards/{card_id}/answer", body)
+
+    def _fleets(self) -> dict[str, Any]:
+        reply = self.home.call("GET", "/captain/fleets")
+        self.assertEqual(reply.status, 200)
+        fleets: dict[str, Any] = reply.json
+        return fleets
+
+    def _plan(self, *replies: dict[str, Any] | Exception) -> None:
+        self.home.transport.replies = list(replies)
+
+
+class ViewTest(DeskCase):
+    def test_asks_cards_projects_and_machines_are_built_from_the_projection(
+        self,
+    ) -> None:
+        fleets = self._fleets()
+        ask = fleets["asks"][0]
+        self.assertEqual(ask["id"], ASK_ID)
+        self.assertEqual((ask["askId"], ask["ledgerId"]), ("a42", support.LEDGER_A))
+        self.assertEqual(ask["sort"], [1, 1, -2, 1796847000])
+        self.assertEqual((ask["cardId"], ask["ledgerState"]), (CARD_ID, "current"))
+        self.assertEqual((ask["stageName"], ask["waitingOn"]), ("review", "captain"))
+        card = fleets["cards"][0]
+        self.assertEqual((card["id"], card["answerState"]), (CARD_ID, "pending"))
+        self.assertEqual((card["rev"], card["offerHash"]), (3, self.card["offer_hash"]))
+        self.assertIsNone(card["answer"])
+        self.assertEqual(card["origin"]["commander"], "bot-a")
+        self.assertEqual(card["origin"]["commanderHome"], "local")
+        self.assertEqual(card["origin"]["rawCardId"], "card-a42-3")
+        self.assertEqual(card["origin"]["askId"], "a42")
+        self.assertEqual(card["options"][0]["door"], "one_way")
+        machine = fleets["machines"][0]
+        self.assertEqual(machine["machineState"], "connected")
+        self.assertEqual(machine["machineUid"], card["origin"]["machineUid"])
+        self.assertEqual(
+            machine["ledgers"],
+            [
+                {
+                    "ledgerId": support.LEDGER_A,
+                    "fleet": "main",
+                    "ledgerState": "current",
+                    "epoch": 3,
+                    "seq": 10,
+                    "actionableCount": 1,
+                }
+            ],
+        )
+        self.assertEqual(
+            fleets["projects"],
+            [
+                {
+                    "project": "workstation",
+                    "counts": {"active": 0, "waiting": 1, "stalled": 0, "done": 0},
+                    "lanes": [ASK_ID],
+                }
+            ],
+        )
+
+    def test_the_machine_uid_is_kept_in_a_private_file(self) -> None:
+        first = self._fleets()["machines"][0]["machineUid"]
+        path = self.home.home / "machine.json"
+        self.assertEqual(json.loads(path.read_text())["machineUid"], first)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.home.reopen()
+        self.home.login()
+        self.assertEqual(self._fleets()["machines"][0]["machineUid"], first)
+
+    def test_the_queue_is_sorted_by_the_exported_tuple_then_ask_and_ledger(
+        self,
+    ) -> None:
+        self.home.register("bot-b")
+        seat_card = {
+            "op": "card",
+            "seat_id": "bot-b",
+            "card_id": "q1",
+            "title": "Pick a colour",
+            "body": "Which one?",
+            "options": [{"key": "A", "label": "Red"}, {"key": "B", "label": "Blue"}],
+            "sent_at_unix": 1_700_000_000,
+        }
+        self.assertTrue(self.home.seat(seat_card)["ok"])
+        asks = [
+            support.ask("b2", held=support.card("card-b2-1"), sort=[1, 1, 0, 50]),
+            support.ask("b1", held=support.card("card-b1-1"), sort=[1, 1, 0, 50]),
+            support.ask("z9", held=support.card("card-z9-1"), sort=[0, 9, 9, 9]),
+            support.ask("w1", held=support.card("card-w1-1"), waiting_on="worker"),
+            support.ask("n1", lifecycle="active", waiting_on="none"),
+            support.ask("r1", held=support.card("card-r1-1"), sort=[1, 0, 5, 1]),
+            support.ask("m1", held=support.card("card-m1-1"), sort=[1, 1, -3, 1]),
+        ]
+        self._project(asks=asks, seq=11)
+        fleets = self._fleets()
+        order = [entry["askId"] or entry["cardId"] for entry in fleets["queue"]]
+        prefix = f"{support.LEDGER_A}:3:"
+        self.assertEqual(
+            order,
+            [
+                prefix + "z9",
+                prefix + "r1",
+                prefix + "m1",
+                prefix + "b1",
+                prefix + "b2",
+                "seat:bot-b:q1",
+            ],
+        )
+        seat_entry = fleets["queue"][-1]
+        self.assertEqual(
+            seat_entry,
+            {
+                "cardId": "seat:bot-b:q1",
+                "kind": "seat",
+                "sort": [1, 1, 0, 1_700_000_000],
+                "askId": None,
+                "ledgerId": None,
+                "actionable": True,
+            },
+        )
+        self.assertTrue(all(entry["actionable"] for entry in fleets["queue"]))
+        self.assertEqual(fleets["machines"][0]["ledgers"][0]["actionableCount"], 5)
+        self.assertEqual(len(fleets["cards"]), 6)
+        counts = fleets["projects"][0]["counts"]
+        self.assertEqual(counts, {"active": 1, "waiting": 6, "stalled": 0, "done": 0})
+
+    def test_a_ledger_that_is_not_current_has_nothing_actionable(self) -> None:
+        self._project(lifecycle="paused", seq=11)
+        fleets = self._fleets()
+        self.assertEqual(fleets["queue"][0]["actionable"], False)
+        ledger = fleets["machines"][0]["ledgers"][0]
+        self.assertEqual(
+            (ledger["ledgerState"], ledger["actionableCount"]), ("down", 0)
+        )
+        self.assertEqual(fleets["cards"][0]["ledgerState"], "down")
+
+    def test_a_second_claim_of_a_ledger_shows_once_and_is_never_actionable(
+        self,
+    ) -> None:
+        support.write_projection(self.home.sfleet, "copy", support.snapshot())
+        self.home.fleet.tick()
+        fleets = self._fleets()
+        states = [row["ledgerState"] for row in fleets["machines"][0]["ledgers"]]
+        self.assertEqual(states, ["claimed_twice", "claimed_twice"])
+        self.assertEqual(len(fleets["asks"]), 1)
+        self.assertEqual(fleets["queue"][0]["actionable"], False)
+
+    def test_a_tick_adds_a_fleets_event_only_on_change(self) -> None:
+        before = self.home.store.newest_seq()
+        self.home.fleet.tick()
+        self.assertEqual(self.home.store.newest_seq(), before)
+        self._project(seq=11)
+        newest = self.home.store.event(self.home.store.newest_seq())
+        self.assertIsNotNone(newest)
+        if newest is not None:
+            self.assertEqual(newest.kind, "fleets")
+
+
+class NotCurrentTest(DeskCase):
+    def test_answer_rank_and_fetch_proof_need_a_current_ledger(self) -> None:
+        self._project(
+            lifecycle="restarting", grace_until=self.home.clock() + 60, seq=11
+        )
+        rank = {"captainRank": 2, "requestKey": KEY}
+        proof = {"proofSha256": "a" * 64, "requestKey": KEY}
+        replies = (
+            self._answer(),
+            self.home.call("POST", f"/captain/asks/{ASK_ID}/rank", rank),
+            self.home.call("POST", f"/captain/asks/{ASK_ID}/fetch-proof", proof),
+        )
+        for reply in replies:
+            self.assertEqual(reply.status, 409)
+            self.assertEqual(
+                reply.json,
+                {"error": "ledger_not_current", "ledgerState": "restarting"},
+            )
+        self.assertEqual(self.home.transport.calls, [])
+
+    def test_every_other_state_refuses_too(self) -> None:
+        self._project(lifecycle="down", seq=11)
+        self.assertEqual(self._answer().json["ledgerState"], "down")
+        document = {**support.snapshot(seq=12), "seq": 13}
+        support.write_projection(self.home.sfleet, "main", document)
+        self.assertEqual(self._answer().json["ledgerState"], "mismatch")
+        (self.fleet_dir / "projection" / "fleet-1.json").unlink()
+        self.assertEqual(self._answer().json["ledgerState"], "mismatch")
+        self.assertEqual(self.home.transport.calls, [])
+
+    def test_an_unknown_ledger_ask_or_card_is_not_found(self) -> None:
+        other = CARD_ID.replace(support.LEDGER_A, support.LEDGER_B)
+        self.assertEqual(self._answer(card_id=other).status, 404)
+        gone = f"fleet:{support.LEDGER_A}:3:card-zz-1"
+        self.assertEqual(self._answer(card_id=gone).status, 404)
+        old_epoch = f"fleet:{support.LEDGER_A}:2:card-a42-3"
+        self.assertEqual(self._answer(card_id=old_epoch).status, 404)
+        rank = {"captainRank": 2, "requestKey": KEY}
+        target = f"/captain/asks/{support.LEDGER_A}:3:zz/rank"
+        self.assertEqual(self.home.call("POST", target, rank).status, 404)
+        self.assertEqual(self.home.transport.calls, [])
+
+
+class AnswerTest(DeskCase):
+    def test_an_answer_goes_to_the_fleet_socket_and_is_recorded(self) -> None:
+        self._tokens()
+        self._plan({"result": "applied"})
+        reply = self._answer(note="ship it")
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(
+            reply.json,
+            {
+                "requestKey": KEY,
+                "answerState": "applied",
+                "detail": {},
+                "csrf": self.home.csrf,
+            },
+        )
+        self.assertEqual(
+            self.home.transport.calls,
+            [
+                {
+                    "op": "card_resolve",
+                    "ledger_id": support.LEDGER_A,
+                    "epoch": 3,
+                    "ask_id": "a42",
+                    "raw_card_id": "card-a42-3",
+                    "expected_rev": 3,
+                    "expected_offer_hash": self.card["offer_hash"],
+                    "local_hold_token": TOKEN,
+                    "option_key": "A",
+                    "note_sha256": hashlib.sha256(b"ship it").hexdigest(),
+                    "request_key": KEY,
+                }
+            ],
+        )
+        card = self._fleets()["cards"][0]
+        self.assertEqual(card["answerState"], "applied")
+        self.assertEqual(card["answer"]["requestKey"], KEY)
+        self.assertEqual(card["answer"]["commandKind"], "card_resolve")
+        self.assertEqual(card["answer"]["at"], int(self.home.clock()))
+        self.assertEqual(self._fleets()["queue"], [])
+        newest = self.home.store.event(self.home.store.newest_seq())
+        self.assertIsNotNone(newest)
+        if newest is not None:
+            self.assertEqual(
+                (newest.kind, newest.entity_id), ("answer", KEY + ":applied")
+            )
+
+    def test_a_missing_token_is_sent_as_null(self) -> None:
+        self._plan({"result": "applied"})
+        self._answer()
+        self.assertIsNone(self.home.transport.calls[0]["local_hold_token"])
+        self.assertIn("local_hold_token", self.home.transport.calls[0])
+
+    def test_the_same_key_and_payload_replays_without_a_second_call(self) -> None:
+        self._plan({"result": "applied"})
+        first = self._answer()
+        again = self._answer()
+        self.assertEqual(again.json, first.json)
+        self.assertEqual(len(self.home.transport.calls), 1)
+
+    def test_the_same_key_with_another_payload_is_a_conflict(self) -> None:
+        self._plan({"result": "applied"})
+        self._answer()
+        for reply in (self._answer("B"), self._answer(note="changed")):
+            self.assertEqual(
+                (reply.status, reply.json), (409, {"error": "key_conflict"})
+            )
+        self.assertEqual(len(self.home.transport.calls), 1)
+
+    def test_a_conflict_named_by_the_fleet_is_a_409(self) -> None:
+        self._plan({"result": "key_conflict"})
+        reply = self._answer()
+        self.assertEqual((reply.status, reply.json), (409, {"error": "key_conflict"}))
+        self.assertEqual(self._answer().status, 409)
+        self.assertEqual(len(self.home.transport.calls), 1)
+
+    def test_a_terminal_outcome_survives_a_restart(self) -> None:
+        self._plan({"result": "applied"})
+        first = self._answer().json
+        self.home.reopen()
+        self.home.login()
+        self.home.fleet.tick()
+        again = self._answer().json
+        self.assertEqual(again["answerState"], first["answerState"])
+        self.assertEqual(self.home.transport.calls[1:], [])
+        self.assertEqual(self._fleets()["cards"][0]["answerState"], "applied")
+
+    def test_an_old_rev_or_offer_is_superseded_before_any_call(self) -> None:
+        for reply in (self._answer(rev=2), self._answer(offer_hash="0" * 64)):
+            self.assertEqual(reply.status, 409)
+            self.assertEqual(reply.json, {"error": "hold_superseded", "currentRev": 3})
+        self.assertEqual(self.home.transport.calls, [])
+        self.assertEqual(self._fleets()["cards"][0]["answerState"], "pending")
+
+    def test_a_superseded_reply_is_a_409_and_is_recorded(self) -> None:
+        self._plan({"result": "hold_superseded", "current_rev": 4})
+        reply = self._answer()
+        self.assertEqual(reply.status, 409)
+        self.assertEqual(reply.json, {"error": "hold_superseded", "currentRev": 4})
+        stored = self.home.store.card(CARD_ID)
+        self.assertIsNotNone(stored)
+        if stored is not None:
+            self.assertEqual(stored.state, "superseded")
+        self.assertEqual(self._answer().json, reply.json)
+        self.assertEqual(len(self.home.transport.calls), 1)
+        self.card = support.card(rev=4)
+        self._project(seq=11)
+        shown = self._fleets()["cards"][0]
+        self.assertEqual((shown["rev"], shown["answerState"]), (4, "pending"))
+        self._plan({"result": "applied"})
+        fresh = self._answer(key="request-key-0002", rev=4)
+        self.assertEqual(fresh.json["answerState"], "applied")
+
+    def test_already_resolved_names_the_first_resolver(self) -> None:
+        self._plan(
+            {"result": "already_resolved", "by": "cli", "option": "B", "at": "14:05"}
+        )
+        reply = self._answer()
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.json["answerState"], "already_resolved")
+        self.assertEqual(
+            reply.json["detail"], {"by": "cli", "option": "B", "at": "14:05"}
+        )
+        self.assertEqual(self._fleets()["cards"][0]["answerState"], "already_resolved")
+
+    def test_a_second_key_on_an_applied_card_is_already_resolved_locally(self) -> None:
+        self._plan({"result": "applied"})
+        self._answer()
+        reply = self._answer("B", "request-key-0002")
+        self.assertEqual(reply.json["answerState"], "already_resolved")
+        self.assertEqual(reply.json["detail"]["option"], "A")
+        self.assertEqual(len(self.home.transport.calls), 1)
+        self.assertEqual(self._answer().json["answerState"], "applied")
+
+    def test_expired_voided_and_other_results_are_reported_as_such(self) -> None:
+        results = (
+            ("expired", "expired"),
+            ("voided", "voided"),
+            ("refused_by_policy", "rejected"),
+        )
+        for number, (result, state) in enumerate(results):
+            self._plan({"result": result})
+            reply = self._answer(key=f"request-key-1{number:03d}")
+            self.assertEqual((reply.status, reply.json["answerState"]), (200, state))
+
+    def test_a_dropped_connection_is_fenced_and_the_fence_result_recorded(self) -> None:
+        self._plan(SockFailed("dropped"), {"result": "voided"})
+        reply = self._answer()
+        self.assertEqual((reply.status, reply.json["answerState"]), (200, "voided"))
+        self.assertEqual(
+            self.home.transport.calls[1],
+            {
+                "op": "card_resolve_fence",
+                "target_request_key": KEY,
+                "void_if_absent": True,
+            },
+        )
+        self._plan(SockFailed("dropped"), {"result": "applied"})
+        late = self._answer(key="request-key-0002")
+        self.assertEqual(late.json["answerState"], "applied")
+        self.assertEqual(len(self.home.transport.calls), 4)
+
+    def test_an_unknown_outcome_is_settled_by_a_fence_on_retry(self) -> None:
+        self._plan(SockFailed("dropped"), SockFailed("dropped"))
+        reply = self._answer()
+        self.assertEqual((reply.status, reply.json["answerState"]), (200, "unknown"))
+        self.assertEqual(self._fleets()["cards"][0]["answerState"], "unknown")
+        self.assertEqual(self._fleets()["queue"], [])
+        self._plan({"result": "applied"})
+        settled = self._answer()
+        self.assertEqual(settled.json["answerState"], "applied")
+        self.assertEqual(self.home.transport.calls[-1]["op"], "card_resolve_fence")
+        self.assertEqual(
+            [call["op"] for call in self.home.transport.calls].count("card_resolve"), 1
+        )
+
+    def test_a_pick_that_is_no_option_or_a_bad_field_is_refused(self) -> None:
+        self.assertEqual(self._answer("Z").status, 400)
+        self.assertEqual(self._answer(key="short").status, 400)
+        self.assertEqual(self._answer(note="x" * 4001).status, 400)
+        body = {
+            "rev": "3",
+            "offerHash": self.card["offer_hash"],
+            "pick": "A",
+            "note": "",
+            "requestKey": KEY,
+        }
+        target = f"/captain/cards/{CARD_ID}/answer"
+        self.assertEqual(self.home.call("POST", target, body).status, 400)
+        self.assertEqual(self.home.transport.calls, [])
+
+
+class HoldTokenLeakTest(DeskCase):
+    def _everything(self) -> bytes:
+        self.home.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        seen = [
+            path.read_bytes() for path in self.home.home.rglob("*") if path.is_file()
+        ]
+        for table in ("cards", "stream_events", "messages", "preferences", "kv"):
+            rows = self.home.store._db.execute(f"SELECT * FROM {table}").fetchall()
+            seen.append(json.dumps(rows).encode("utf-8"))
+        return b"\n".join(seen)
+
+    def test_the_hold_token_reaches_only_the_fleet_socket(self) -> None:
+        self._tokens()
+        echoed = {"result": "hold_superseded", "current_rev": 3, "hold_token": TOKEN}
+        self._plan(
+            echoed,
+            {"result": TOKEN, "local_hold_token": TOKEN},
+            {"result": "expired", "by": TOKEN, "option": {"t": TOKEN}},
+            SockFailed(TOKEN),
+            {"result": "applied", "detail": TOKEN},
+        )
+        replies = [
+            self._answer(key=f"request-key-2{number:03d}") for number in range(4)
+        ]
+        self.assertEqual(
+            [call.get("local_hold_token") for call in self.home.transport.calls],
+            [TOKEN, TOKEN, TOKEN, TOKEN, None],
+        )
+        replies.append(self.home.call("GET", "/captain/fleets"))
+        replies.append(self.home.call("GET", "/captain/cards"))
+        replies.append(self.home.call("GET", "/captain/api/meta"))
+        for reply in replies:
+            self.assertNotIn(TOKEN.encode(), reply.body)
+            self.assertNotIn(TOKEN, json.dumps(reply.headers))
+        self.assertNotIn(TOKEN.encode(), self._everything())
+        frames = self.home.feed.frames("1", threading.Event())
+        heard = b"".join(next(frames) for _ in range(4))
+        self.assertIn(b"event: answer", heard)
+        self.assertNotIn(TOKEN.encode(), heard)
+
+
+class ReadOnlyTest(DeskCase):
+    read_only = True
+
+    def test_the_policy_is_read_only(self) -> None:
+        meta = self.home.call("GET", "/captain/api/meta").json
+        self.assertEqual(meta["oneWayPolicy"], "read-only")
+
+    def test_a_one_way_option_is_refused_without_a_call(self) -> None:
+        self._tokens()
+        reply = self._answer("A")
+        self.assertEqual(reply.status, 403)
+        self.assertEqual(reply.json, {"error": "read_only_decisions"})
+        self.assertEqual(self.home.transport.calls, [])
+        self.assertIsNone(self.home.store.card(CARD_ID))
+
+    def test_a_two_way_option_still_works(self) -> None:
+        self._plan({"result": "applied"})
+        reply = self._answer("B")
+        self.assertEqual((reply.status, reply.json["answerState"]), (200, "applied"))
+        self.assertEqual(self.home.transport.calls[0]["option_key"], "B")
+
+    def test_an_option_without_a_door_takes_the_door_of_its_ask(self) -> None:
+        options = [{"key": "A", "label": "Go"}]
+        self.card = {**support.card(), "options": options}
+        self._project(seq=11)
+        self.assertEqual(self._answer("A").status, 403)
+
+
+class PolicyTest(DeskCase):
+    def test_the_default_policy_is_deterministic_local(self) -> None:
+        meta = self.home.call("GET", "/captain/api/meta").json
+        self.assertEqual(meta["oneWayPolicy"], "deterministic-local")
+
+
+class RankTest(DeskCase):
+    def _rank(self, rank: Any = 2, key: str = KEY) -> support.Reply:
+        body = {"captainRank": rank, "requestKey": key}
+        return self.home.call("POST", f"/captain/asks/{ASK_ID}/rank", body)
+
+    def test_a_rank_edit_goes_to_the_fleet_socket(self) -> None:
+        self._plan({"result": "applied"})
+        reply = self._rank()
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(
+            reply.json,
+            {
+                "requestKey": KEY,
+                "answerState": "applied",
+                "detail": {},
+                "csrf": self.home.csrf,
+            },
+        )
+        self.assertEqual(
+            self.home.transport.calls,
+            [
+                {
+                    "op": "rank_edit",
+                    "ledger_id": support.LEDGER_A,
+                    "epoch": 3,
+                    "ask_id": "a42",
+                    "captain_rank": 2,
+                    "request_key": KEY,
+                }
+            ],
+        )
+
+    def test_a_dropped_rank_edit_is_fenced(self) -> None:
+        self._plan(SockFailed("dropped"), {"result": "voided"})
+        self.assertEqual(self._rank().json["answerState"], "voided")
+        self._plan(SockFailed("dropped"), SockFailed("dropped"))
+        self.assertEqual(
+            self._rank(key="request-key-0002").json["answerState"], "unknown"
+        )
+
+    def test_a_conflict_or_a_bad_rank_is_refused(self) -> None:
+        self._plan({"result": "key_conflict"})
+        self.assertEqual(self._rank().status, 409)
+        for rank in ("2", 2.5, True, None, 2**40):
+            self.assertEqual(self._rank(rank).status, 400)
+        self.assertEqual(len(self.home.transport.calls), 1)
+
+
+class FetchProofTest(DeskCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.data = support.png()
+        self.sha256 = hashlib.sha256(self.data).hexdigest()
+        self.card = support.card(proofs=[support.proof(self.data)])
+        self._project(seq=11)
+        self.proofs = self.fleet_dir / "bucket" / "tasks" / "a42" / "proofs"
+        self.proofs.mkdir(parents=True)
+
+    def _fetch(self, sha256: str | None = None, key: str = KEY) -> support.Reply:
+        body = {"proofSha256": sha256 or self.sha256, "requestKey": key}
+        return self.home.call("POST", f"/captain/asks/{ASK_ID}/fetch-proof", body)
+
+    def test_a_listed_proof_is_stored_byte_exact_without_the_fleet_socket(self) -> None:
+        (self.proofs / f"shot-{self.sha256[:12]}.png").write_bytes(self.data)
+        self.assertFalse(self._fleets()["cards"][0]["proof"][0]["available"])
+        reply = self._fetch()
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(
+            reply.json,
+            {
+                "requestKey": KEY,
+                "answerState": "applied",
+                "detail": {"sha256": self.sha256, "available": True},
+                "csrf": self.home.csrf,
+            },
+        )
+        self.assertEqual(self.home.transport.calls, [])
+        self.assertTrue(
+            self.home.store.has_grant(self.sha256, f"fleet:{support.LEDGER_A}")
+        )
+        self.assertTrue(self._fleets()["cards"][0]["proof"][0]["available"])
+        served = self.home.call("GET", f"/captain/media/{self.sha256}")
+        self.assertEqual(served.content(), self.data)
+        self.assertEqual(
+            self._fetch(key="request-key-0002").json["answerState"], "applied"
+        )
+
+    def test_a_proof_that_is_not_in_the_manifest_is_not_found(self) -> None:
+        other = hashlib.sha256(b"other").hexdigest()
+        (self.proofs / f"x-{other[:12]}.txt").write_bytes(b"other")
+        reply = self._fetch(other)
+        self.assertEqual((reply.status, reply.json), (404, {"error": "not_found"}))
+        self.assertIsNone(self.home.store.blob(other))
+
+    def test_an_absent_or_altered_file_is_rejected(self) -> None:
+        absent = self._fetch()
+        self.assertEqual(absent.json["answerState"], "rejected")
+        self.assertEqual(absent.json["detail"], {"reason": "absent"})
+        (self.proofs / f"shot-{self.sha256[:12]}.png").write_bytes(self.data + b"x")
+        altered = self._fetch(key="request-key-0002")
+        self.assertEqual(altered.json["answerState"], "rejected")
+        self.assertEqual(altered.json["detail"], {"reason": "proof_mismatch"})
+        self.assertIsNone(self.home.store.blob(self.sha256))
+        self.assertFalse(self._fleets()["cards"][0]["proof"][0]["available"])
+        self.assertEqual(self.home.transport.calls, [])
+
+    def test_a_path_in_place_of_a_hash_is_refused(self) -> None:
+        for value in ("../../../etc/hosts", "/etc/hosts", "a" * 63, 5):
+            body = {"proofSha256": value, "requestKey": KEY}
+            target = f"/captain/asks/{ASK_ID}/fetch-proof"
+            self.assertEqual(self.home.call("POST", target, body).status, 400)
+        extra = {"proofSha256": self.sha256, "requestKey": KEY, "path": "/etc/hosts"}
+        target = f"/captain/asks/{ASK_ID}/fetch-proof"
+        self.assertEqual(self.home.call("POST", target, extra).status, 400)
+
+
+class SeatCardTest(DeskCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.home.register("bot-b")
+        request = {
+            "op": "card",
+            "seat_id": "bot-b",
+            "card_id": "q1",
+            "title": "Pick a colour",
+            "body": "Which one?",
+            "options": [{"key": "A", "label": "Red"}, {"key": "B", "label": "Blue"}],
+            "sent_at_unix": 1_700_000_000,
+        }
+        self.assertEqual(
+            self.home.seat(request), {"ok": True, "card_id": "seat:bot-b:q1"}
+        )
+        self.assertEqual(self.home.seat(request)["ok"], True)
+
+    def _pick(self, pick: str, key: str = KEY, note: str = "") -> support.Reply:
+        return self._answer(
+            pick, key, rev=1, note=note, card_id="seat:bot-b:q1", offer_hash=""
+        )
+
+    def test_the_card_is_listed_once(self) -> None:
+        cards = self.home.call("GET", "/captain/cards").json["cards"]
+        self.assertEqual(
+            cards,
+            [
+                {
+                    "id": "seat:bot-b:q1",
+                    "answerState": "pending",
+                    "seatId": "bot-b",
+                    "sentAt": 1_700_000_000,
+                    "sort": [1, 1, 0, 1_700_000_000],
+                    "title": "Pick a colour",
+                    "body": "Which one?",
+                    "options": [
+                        {"key": "A", "label": "Red"},
+                        {"key": "B", "label": "Blue"},
+                    ],
+                }
+            ],
+        )
+
+    def test_an_answer_marks_the_card_and_tells_the_seat(self) -> None:
+        reply = self._pick("B", note="the darker one")
+        self.assertEqual((reply.status, reply.json["answerState"]), (200, "applied"))
+        cards = self.home.call("GET", "/captain/cards").json["cards"]
+        self.assertEqual(cards[0]["answerState"], "applied")
+        inbox = self.home.seat({"op": "inbox", "seat_id": "bot-b"})["messages"]
+        self.assertEqual(len(inbox), 1)
+        self.assertIn("B (Blue)", inbox[0]["text"])
+        self.assertIn("Pick a colour", inbox[0]["text"])
+        self.assertIn("the darker one", inbox[0]["text"])
+        self.assertEqual(self.home.transport.calls, [])
+        self.assertEqual(self._pick("B", note="the darker one").json, reply.json)
+        self.assertEqual(self._pick("A").status, 409)
+        late = self._pick("A", "request-key-0002")
+        self.assertEqual(late.json["answerState"], "already_resolved")
+        self.assertEqual(late.json["detail"]["option"], "B")
+        inbox = self.home.seat({"op": "inbox", "seat_id": "bot-b"})["messages"]
+        self.assertEqual(len(inbox), 1)
+        seat_queue = [e for e in self._fleets()["queue"] if e["kind"] == "seat"]
+        self.assertEqual(seat_queue, [])
+
+    def test_an_unknown_pick_or_card_is_refused(self) -> None:
+        self.assertEqual(self._pick("Z").status, 400)
+        reply = self._answer("A", card_id="seat:bot-b:q2", rev=1)
+        self.assertEqual(reply.status, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

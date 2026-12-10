@@ -12,9 +12,11 @@ from collections import Counter
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import live
@@ -657,7 +659,7 @@ class EndToEndTests(MailCase):
         self.assertEqual(env.read_status("bot-b", message_id("b1"))[0], 200)
         self.assertEqual(len(source.http), http)
 
-    def test_a_valid_note_before_the_mark_is_set_too_and_forged_later_and_other_mail_is_not(self):
+    def test_no_chat_seen_note_is_set_by_a_mark_and_other_mail_is_not(self):
         source = JmapServer()
         captain_mail(source, "bot-b", "hello", "c1")
         bot_mail(source, "bot-b", "one", "b1")
@@ -672,9 +674,9 @@ class EndToEndTests(MailCase):
         self.assertEqual(env.read_status("bot-b", message_id("b2"))[0], 200)
         self.assertEqual(
             self.calls_since(source, posts),
-            [("Email/set", {"accountId": ACCOUNT_ID, "update": {"j-b1": SEEN, "j-note1": SEEN, "j-b2": SEEN}})],
+            [("Email/set", {"accountId": ACCOUNT_ID, "update": {"j-b1": SEEN, "j-b2": SEEN}})],
         )
-        for name in ("j-forged", "j-note2", "j-b3"):
+        for name in ("j-note1", "j-forged", "j-note2", "j-b3"):
             self.assertEqual(source.keywords_of(name), {})
         self.assertEqual(source.keywords_of("j-c1"), {"$seen": True})
 

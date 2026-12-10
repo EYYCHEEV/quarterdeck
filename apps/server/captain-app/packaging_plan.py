@@ -249,7 +249,7 @@ def render_door_diff(
     _require(
         isinstance(base, dict)
         and isinstance(base.get("frontProxy", {}).get("routes"), list)
-        and len(base["frontProxy"]["routes"]) == 20,
+        and len(base["frontProxy"]["routes"]) == 26,
         "door baseline",
     )
     _require(

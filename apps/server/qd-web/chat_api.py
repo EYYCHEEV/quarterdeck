@@ -24,6 +24,10 @@ CHAT_PATH = application.CHAT_SEND_PATH
 READ_PATH = "/captain/api/chat/read"
 SEND_FIELDS = {"bot", "text", "clientId", "csrf"}
 SEND_OPTIONAL = frozenset({"quote"})
+SEAT_SEND_OPTIONAL = frozenset({"quote", "attachments", "forwardedFrom"})
+FORWARD_FIELDS = {"fromSeatId", "messageId", "clientId", "csrf"}
+SEAT_THREAD = re.compile(r"/captain/api/chat/([a-z][a-z0-9-]{0,31})")
+SEAT_POST = re.compile(r"/captain/api/chat/([a-z][a-z0-9-]{0,31})/(send|forward)")
 READ_FIELDS = {"bot", "upTo", "csrf"}
 THREAD_FIELDS = {"bot", "before", "after"}
 BEFORE = re.compile(r"[\x21-\x7e]{1,256}")
@@ -41,6 +45,26 @@ ROUTES = {
 }
 ERROR_CODE = re.compile(r"[A-Za-z0-9 _-]{1,40}")
 CHAIN_LIMIT = 8
+
+
+def route_name(method: str, path: str) -> str | None:
+    route = ROUTES.get((method, path))
+    if route is not None:
+        return route
+    if method == "GET" and SEAT_THREAD.fullmatch(path) is not None:
+        return "thread"
+    form = SEAT_POST.fullmatch(path)
+    return form[2] if method == "POST" and form is not None else None
+
+
+def origin_of(seat: str, source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "seatId": seat,
+        "messageId": source["id"],
+        "from": source["from"],
+        "at": source["at"],
+        "textSha256": hashlib.sha256(source["text"].encode("utf-8")).hexdigest(),
+    }
 
 
 class ChatRateLimited(RuntimeError):
@@ -87,6 +111,10 @@ class ChatApi:
             return ChatApi._response(422, {"error": "read"})
         if isinstance(error, cards.ChatCursorRefused):
             return ChatApi._response(409, {"error": "cursor"})
+        if isinstance(error, cards.ChatForwardRefused):
+            return ChatApi._response(422, {"error": "forward"})
+        if isinstance(error, cards.ChatAttachmentRefused):
+            return ChatApi._response(422, {"error": "attachment"})
         if isinstance(error, ChatMailFailed):
             return ChatApi._response(502, {"error": "mail"})
         return application.CardApplication._failure(error)
@@ -139,10 +167,18 @@ class ChatApi:
             return self._send(request)
         if request.method == "POST" and path == READ_PATH:
             return self._read(request)
+        seat = SEAT_THREAD.fullmatch(path)
+        if request.method == "GET" and seat is not None:
+            return self._thread(request, seat[1])
+        form = SEAT_POST.fullmatch(path)
+        if request.method == "POST" and form is not None:
+            if form[2] == "send":
+                return self._send(request, form[1])
+            return self._forward(request, form[1])
         raise application.NotFound("chat route is unknown")
 
     def handle(self, request: approval_app.Request, path: str) -> approval_app.Response:
-        route = ROUTES.get((request.method, path))
+        route = route_name(request.method, path)
         started = time.monotonic()
         cause = "-"
         try:
@@ -172,8 +208,13 @@ class ChatApi:
             raise cards.CardRefused("chat query is invalid")
         return self._response(200, self.service.chat_rows())
 
-    def _thread(self, request: approval_app.Request) -> approval_app.Response:
+    def _thread(
+        self,
+        request: approval_app.Request,
+        seat: str | None = None,
+    ) -> approval_app.Response:
         self.sessions.authenticate(request)
+        allowed = THREAD_FIELDS if seat is None else THREAD_FIELDS - {"bot"}
         try:
             pairs = parse_qsl(
                 urlsplit(request.path).query,
@@ -186,8 +227,8 @@ class ChatApi:
         names = [name for name, value in pairs]
         if (
             len(set(names)) != len(names)
-            or not set(names) <= THREAD_FIELDS
-            or "bot" not in names
+            or not set(names) <= allowed
+            or (seat is None and "bot" not in names)
             or ("before" in names and "after" in names)
         ):
             raise cards.CardRefused("chat query is invalid")
@@ -198,7 +239,11 @@ class ChatApi:
                 raise cards.CardRefused("chat cursor is invalid")
         return self._response(
             200,
-            self.service.chat_thread(fields["bot"], fields.get("before"), fields.get("after")),
+            self.service.chat_thread(
+                fields["bot"] if seat is None else seat,
+                fields.get("before"),
+                fields.get("after"),
+            ),
         )
 
     def _take(
@@ -236,6 +281,7 @@ class ChatApi:
         text: str,
         fresh: bool,
         quote: Any = None,
+        extra: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         with self._lock:
             kept = self._sent.get((bot, client_id))
@@ -247,7 +293,7 @@ class ChatApi:
             at, text = known["at"], known["text"]
         else:
             at = self._stamp()
-            self.service.keep_sent(identifier, bot, text, client_id, fresh, at, quote)
+            self.service.keep_sent(identifier, bot, text, client_id, fresh, at, quote, extra)
         with self._lock:
             self._sent[(bot, client_id)] = (identifier, at, text)
             self._sent.move_to_end((bot, client_id))
@@ -255,35 +301,43 @@ class ChatApi:
                 self._sent.popitem(last=False)
         return at, text
 
-    def _send(self, request: approval_app.Request) -> approval_app.Response:
-        if urlsplit(request.path).query:
-            raise cards.CardRefused("chat query is invalid")
-        payload = application.CardApplication._json(
-            request,
-            SEND_FIELDS,
-            SEND_OPTIONAL,
-            application.CHAT_SEND_BODY_BYTES,
+    def _origin(self, claimed: Any, text: str) -> dict[str, Any]:
+        origin = cards.chat_origin(claimed)
+        source = (
+            None
+            if origin is None
+            else self.service.chat_source(origin["seatId"], origin["messageId"])
         )
-        csrf = payload["csrf"]
-        if not isinstance(csrf, str):
-            raise cards.CardRefused("chat csrf is invalid")
-        owner = self.sessions.authorize_post(request, csrf)
-        bot, client_id = self.service.check_chat_send(
-            payload["bot"],
-            payload["text"],
-            payload["clientId"],
-        )
-        quote = payload.get("quote")
-        if "quote" in payload:
-            self.service.check_chat_quote(bot, quote)
+        if (
+            source is None
+            or origin_of(origin["seatId"], source) != origin
+            or source["text"] != text
+        ):
+            raise cards.ChatForwardRefused("chat forward source is invalid")
+        return origin
+
+    def _deliver(
+        self,
+        request: approval_app.Request,
+        owner: object,
+        bot: str,
+        client_id: str,
+        text: str,
+        quote: Any,
+        extra: dict[str, Any] | None,
+    ) -> approval_app.Response:
         self._take(request, self._sends, SEND_LIMIT, SEND_WINDOW)
         try:
-            identifier, fresh = self.service.send_chat(bot, payload["text"], client_id, quote=quote)
+            if extra is not None and "attachments" in extra:
+                self.service.grant_chat_attachments(bot, extra["attachments"])
+            identifier, fresh = self.service.send_chat(
+                bot, text, client_id, quote=quote, extra=extra
+            )
         except (cards.CardRefused, approval_security.ApprovalRefused):
             raise
         except Exception:
             raise ChatMailFailed("chat mail was not sent") from None
-        at, text = self._settled(bot, client_id, identifier, payload["text"], fresh, quote)
+        at, text = self._settled(bot, client_id, identifier, text, fresh, quote, extra)
         return self._response(
             200,
             {
@@ -294,9 +348,75 @@ class ChatApi:
                 "refs": [],
                 "clientId": client_id,
                 "uploadVerdicts": [],
+                **({} if extra is None else extra),
                 "csrf": self.sessions.issue_csrf(owner),
                 "freshUntil": self.sessions.fresh_until(owner),
             },
+        )
+
+    def _send(
+        self,
+        request: approval_app.Request,
+        seat: str | None = None,
+    ) -> approval_app.Response:
+        if urlsplit(request.path).query:
+            raise cards.CardRefused("chat query is invalid")
+        payload = application.CardApplication._json(
+            request,
+            SEND_FIELDS if seat is None else SEND_FIELDS - {"bot"},
+            SEND_OPTIONAL if seat is None else SEAT_SEND_OPTIONAL,
+            application.CHAT_SEND_BODY_BYTES,
+        )
+        csrf = payload["csrf"]
+        if not isinstance(csrf, str):
+            raise cards.CardRefused("chat csrf is invalid")
+        owner = self.sessions.authorize_post(request, csrf)
+        bot, client_id = self.service.check_chat_send(
+            payload["bot"] if seat is None else seat,
+            payload["text"],
+            payload["clientId"],
+        )
+        quote = payload.get("quote")
+        if "quote" in payload:
+            self.service.check_chat_quote(bot, quote)
+        extra: dict[str, Any] = {}
+        if "attachments" in payload:
+            extra["attachments"] = self.service.check_chat_attachments(
+                payload["attachments"]
+            )
+        if "forwardedFrom" in payload:
+            extra["forwardedFrom"] = self._origin(
+                payload["forwardedFrom"], payload["text"]
+            )
+        return self._deliver(
+            request, owner, bot, client_id, payload["text"], quote, extra or None
+        )
+
+    def _forward(self, request: approval_app.Request, seat: str) -> approval_app.Response:
+        if urlsplit(request.path).query:
+            raise cards.CardRefused("chat query is invalid")
+        payload = application.CardApplication._json(request, FORWARD_FIELDS)
+        csrf = payload["csrf"]
+        if not isinstance(csrf, str):
+            raise cards.CardRefused("chat csrf is invalid")
+        owner = self.sessions.authorize_post(request, csrf)
+        origin_seat = payload["fromSeatId"]
+        source = (
+            self.service.chat_source(origin_seat, payload["messageId"])
+            if isinstance(origin_seat, str)
+            and SEAT_THREAD.fullmatch(f"{CHAT_PATH}/{origin_seat}") is not None
+            else None
+        )
+        if source is None:
+            raise cards.ChatForwardRefused("chat forward source is invalid")
+        bot, client_id = self.service.check_chat_send(
+            seat, source["text"], payload["clientId"]
+        )
+        extra: dict[str, Any] = {"forwardedFrom": origin_of(origin_seat, source)}
+        if "attachments" in source:
+            extra["attachments"] = source["attachments"]
+        return self._deliver(
+            request, owner, bot, client_id, source["text"], None, extra
         )
 
     def _read(self, request: approval_app.Request) -> approval_app.Response:

@@ -5,6 +5,7 @@ import gzip
 import json
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,8 +24,8 @@ import checker_adapter
 import live
 import mail_gateway
 import mailstate
-import mounts
 import qd_jmap
+import v2_http
 import webapp
 
 
@@ -41,7 +42,7 @@ RUNTIME_KEYS = frozenset(
     }
 )
 OPTIONAL_KEYS = frozenset(
-    {"bundleDir", "mailStatePath", "chatBotsPath", "botNames", "commanders"}
+    {"bundleDir", "chatBotsPath", "botNames", "commanders", "stateDir"}
 )
 
 
@@ -54,10 +55,10 @@ class RuntimeConfig:
     registry_path: str
     auth_socket: str
     bundle_dir: str = DEFAULT_BUNDLE_DIR
-    mail_state_path: str | None = None
     chat_bots_path: str | None = None
     bot_names: tuple[tuple[str, str], ...] = ()
     commanders: tuple[str, ...] = ()
+    state_dir: str | None = None
 
 
 def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
@@ -81,8 +82,8 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
     ]
     optional = [
         document.get("bundleDir", DEFAULT_BUNDLE_DIR),
-        document.get("mailStatePath", "/"),
         document.get("chatBotsPath", "/"),
+        document.get("stateDir", "/"),
     ]
     if (
         any(
@@ -106,10 +107,10 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
         8080,
         *values,
         optional[0],
-        document.get("mailStatePath"),
         document.get("chatBotsPath"),
         names,
         commanders,
+        document.get("stateDir"),
     )
 
 
@@ -268,6 +269,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self) -> None:
         body = bytearray()
         try:
+            hosted = getattr(self.application, "v2", None)
+            if hosted is not None and hosted.intercept(self):
+                return
             body = self._body()
             request = self._request(body)
             if self.application.is_events(request):
@@ -312,11 +316,16 @@ def serve(
     port: int,
 ) -> None:
     server = PrivateServer(("", port), handler_for(app))
+    hosted = getattr(app, "v2", None)
     try:
         updates.start()
+        if hosted is not None:
+            hosted.start()
         server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close()
+        if hosted is not None:
+            hosted.stop()
         updates.stop()
         mailbox.close()
 
@@ -329,6 +338,7 @@ def assemble(
     gate: application.SessionGate,
     state: live.StateReader,
     clock=time.time,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[webapp.QdWeb, live.LiveUpdates]:
     site = bundle.Bundle.load(config.bundle_dir)
     bot_source = (
@@ -344,27 +354,33 @@ def assemble(
         commanders=config.commanders,
         clock=clock,
     )
-    mail = mounts.load_mail(
-        mailbox,
-        gate,
-        clock,
-        config.mail_state_path,
-        state.token,
-    )
     updates = live.LiveUpdates(
         service,
         state,
         clock=clock,
         due=service.quiet_due,
     )
+    hosted = None
+    if config.state_dir is not None:
+        hosted = v2_http.Hosted(
+            config.state_dir,
+            gate,
+            updates,
+            addressed=service.chat_addressed,
+            command_signer=v2_http.load_signer(
+                os.environ if environment is None else environment
+            ),
+            clock=clock,
+        )
+        service.receipts = hosted.store
     cards_app = application.CardApplication(
         gate,
         service,
-        updates,
+        updates if hosted is None else hosted.events,
         clock=clock,
     )
     chat = chat_api.ChatApi(gate, service, clock=clock)
-    return webapp.QdWeb(cards_app, site, mail=mail, chat=chat), updates
+    return webapp.QdWeb(cards_app, site, chat=chat, v2=hosted), updates
 
 
 def main(argv: list[str] | None = None) -> int:

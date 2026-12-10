@@ -11,10 +11,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-PKG = ROOT / "qd-web"
+PKG = lane_paths.PKG
 sys.path[:0] = [str(PKG), str(ROOT), str(HERE)]
 
 import application
@@ -24,8 +26,6 @@ import qd_jmap
 import server
 from r3_helpers import CARRIES, READ_PATH, REPLY, CardChecker, R3Env, R3Mail, captured, chat_body, lines_of, note_body
 from test_chat_server import ACCOUNT, BASE_TIME, FILES, STEWARD, Checker, Gate, answer, clean, request, stamp
-from test_mail_api import MailCase
-import mail_standins as standins
 
 SAMPLES = Path(os.environ.get("QD_SAMPLES") or ROOT.parent / "golive" / "chat-v2-samples")
 REFUSED = (400, {"error": "request refused"})
@@ -171,7 +171,7 @@ class ConfigNameTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), "Captain runtime configuration is invalid")
 
     def test_the_runtime_config_keeps_its_old_positional_shape(self):
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", "/site", "/state")
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", "/site")
         self.assertEqual(dict(config.bot_names), {})
 
     def test_assemble_gives_the_service_the_configured_names(self):
@@ -190,9 +190,8 @@ class ConfigNameTests(unittest.TestCase):
                 return "t"
 
         names = (("bot-a", "The Steward"),)
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), None, None, names)
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            app, updates = server.assemble(config, mailbox=R3Mail(), checker=Checker(), gate=Gate(), state=State(), clock=lambda: BASE_TIME)
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), None, names)
+        app, updates = server.assemble(config, mailbox=R3Mail(), checker=Checker(), gate=Gate(), state=State(), clock=lambda: BASE_TIME)
         updates.check_once()
         status, rows = answer(app.handle(request("GET", "/captain/api/chats")))
         self.assertEqual((status, [row["bot"] for row in rows]), (200, [{"id": STEWARD, "name": "The Steward"}]))
@@ -213,43 +212,18 @@ class SeenTests(unittest.TestCase):
         body = seed(R3Env(self), *script).thread()
         return body["seenUpTo"], body["seenAt"]
 
-    def test_nothing_is_seen_without_a_note_or_a_bot_message_after_his(self):
+    def test_nothing_is_seen_without_a_read_receipt(self):
         self.assertEqual(self.seen(), (None, None))
         self.assertEqual(self.seen(("c", "c1", 1)), (None, None))
         self.assertEqual(self.seen(("b", "b1", 1), ("c", "c1", 2)), (None, None))
+        self.assertEqual(self.seen(("c", "c1", 1), ("b", "b1", 2)), (None, None))
+        self.assertEqual(self.seen(("c", "c1", 1), ("c", "c2", 2), ("n", "n1", 3, "c1")), (None, None))
 
-    def test_a_bot_message_after_his_marks_it_seen_at_the_bot_message_time(self):
-        self.assertEqual(self.seen(("c", "c1", 1), ("b", "b1", 2)), (mid("c1"), stamp(2)))
-
-    def test_his_newest_message_before_the_newest_bot_message_is_the_one(self):
-        self.assertEqual(self.seen(("c", "c1", 1), ("b", "b1", 2), ("c", "c2", 3), ("b", "b2", 4)), (mid("c2"), stamp(4)))
-        self.assertEqual(self.seen(("c", "c1", 1), ("c", "c2", 2), ("b", "b1", 3)), (mid("c2"), stamp(3)))
-        self.assertEqual(self.seen(("c", "c1", 1), ("b", "b1", 2), ("c", "c2", 3), ("b", "b2", 4), ("c", "c3", 5)), (mid("c2"), stamp(4)))
-
-    def test_a_note_sets_seen_up_to_and_is_not_a_message_or_a_reply(self):
+    def test_a_chat_seen_note_is_not_a_message(self):
         env = seed(R3Env(self), ("c", "c1", 1), ("c", "c2", 2), ("n", "n1", 3, "c1"))
         body = env.thread()
-        self.assertEqual((body["seenUpTo"], body["seenAt"]), (mid("c1"), stamp(3)))
         self.assertEqual([message["id"] for message in body["messages"]], [mid("c1"), mid("c2")])
         self.assertEqual(row_of(env)["last"], mid("c2"))
-
-    def test_the_later_of_the_note_and_the_reply_wins(self):
-        cases = {
-            "note later": ((("c", "c1", 1), ("b", "b1", 2), ("c", "c2", 3), ("n", "n1", 4, "c2")), (mid("c2"), stamp(4))),
-            "reply later": ((("c", "c1", 1), ("n", "n1", 2, "c1"), ("c", "c2", 3), ("b", "b1", 4)), (mid("c2"), stamp(4))),
-            "note earlier target": ((("c", "c1", 1), ("c", "c2", 2), ("b", "b1", 3), ("n", "n1", 4, "c1")), (mid("c2"), stamp(3))),
-            "same target": ((("c", "c1", 1), ("n", "n1", 2, "c1"), ("b", "b1", 3)), (mid("c1"), stamp(2))),
-        }
-        for name, (script, expected) in cases.items():
-            with self.subTest(name):
-                self.assertEqual(self.seen(*script), expected)
-
-    def test_seen_at_is_the_earliest_item_that_covers_it(self):
-        self.assertEqual(self.seen(("c", "c1", 1), ("b", "b1", 2), ("n", "n1", 3, "c1")), (mid("c1"), stamp(2)))
-        self.assertEqual(self.seen(("c", "c1", 1), ("n", "n1", 2, "c1"), ("b", "b1", 3)), (mid("c1"), stamp(2)))
-
-    def test_the_newest_note_names_seen_up_to_even_when_an_older_note_named_a_later_message(self):
-        self.assertEqual(self.seen(("c", "c1", 1), ("c", "c2", 2), ("n", "n1", 3, "c2"), ("n", "n2", 4, "c1")), (mid("c1"), stamp(3)))
 
     def test_a_note_from_another_address_is_ignored(self):
         for sender in ("bot-c", ACCOUNT, STEWARD):
@@ -319,15 +293,6 @@ class SeenTests(unittest.TestCase):
         env.refresh()
         self.assertEqual(env.thread()["messages"], [])
         self.assertEqual((row_of(env)["last"], row_of(env)["unread"]), ("", False))
-
-    def test_a_note_for_one_bot_does_not_touch_another_bots_thread(self):
-        env = R3Env(self)
-        env.mail.captain_says("bot-b", "one", 1, identifier=mid("c1"))
-        env.mail.captain_says("bot-c", "one", 2, identifier=mid("c2"))
-        env.mail.note("bot-b", mid("c1"), 3)
-        env.refresh()
-        self.assertEqual(env.thread("bot-b")["seenUpTo"], mid("c1"))
-        self.assertEqual(env.thread("bot-c")["seenUpTo"], None)
 
 
 class UnreadTests(unittest.TestCase):
@@ -431,19 +396,7 @@ class RevTests(unittest.TestCase):
         env.mail.captain_says("bot-b", "reply", 3, identifier=mid("c1"))
         env.refresh()
         seen.append(rev_of(env))
-        env.mail.note("bot-b", mid("c1"), 4)
-        env.refresh()
-        seen.append(rev_of(env))
         self.assertEqual(len(set(seen)), len(seen), seen)
-
-    def test_a_note_that_changes_only_seen_up_to_and_seen_at_changes_rev(self):
-        env = seed(R3Env(self), ("c", "c1", 1), ("c", "c2", 2))
-        before = (rev_of(env), row_of(env)["unread"], env.thread()["firstUnread"], row_of(env)["last"])
-        env.mail.note("bot-b", mid("c1"), 3)
-        env.refresh()
-        after = (rev_of(env), row_of(env)["unread"], env.thread()["firstUnread"], row_of(env)["last"])
-        self.assertNotEqual(before[0], after[0])
-        self.assertEqual(before[1:], after[1:])
 
     def test_a_change_of_the_first_unread_alone_changes_rev(self):
         env = seed(R3Env(self), ("b", "b1", 1, False), ("b", "b2", 2, False))
@@ -474,15 +427,6 @@ class RevTests(unittest.TestCase):
         after = rev_of(env)
         self.assertNotEqual(after, before)
 
-    def test_the_stream_fires_for_a_chat_when_only_rev_changes(self):
-        env = seed(R3Env(self), ("c", "c1", 1), ("c", "c2", 2))
-        env.updates.check_once()
-        version = env.updates.version
-        self.assertFalse(env.updates.check_once())
-        env.mail.note("bot-b", mid("c1"), 3)
-        self.assertTrue(env.updates.check_once())
-        self.assertGreater(env.updates.version, version)
-
 
 class MarkReadTests(unittest.TestCase):
     def full(self):
@@ -503,25 +447,25 @@ class MarkReadTests(unittest.TestCase):
         self.assertEqual(env.read_status("bot-b", mid("b2")), (200, {"csrf": "csrf-next", "freshUntil": 5000.0}))
         self.assertEqual(env.mail.marked, [[mid("b1"), mid("b2")]])
 
-    def test_a_note_up_to_the_target_is_set_too_and_in_thread_order(self):
+    def test_a_chat_seen_note_up_to_the_target_is_never_set(self):
         env = self.full()
         self.assertEqual(env.read_status("bot-b", mid("b3"))[0], 200)
-        self.assertEqual(env.mail.marked, [[mid("b1"), mid("b2"), mid("n1"), mid("b3")]])
+        self.assertEqual(env.mail.marked, [[mid("b1"), mid("b2"), mid("b3")]])
 
     def test_a_mail_that_already_has_the_mark_is_left_out(self):
         env = self.full()
         env.mail.set_seen(mid("b1"), True)
         env.refresh()
         env.read_status("bot-b", mid("b3"))
-        self.assertEqual(env.mail.marked, [[mid("b2"), mid("n1"), mid("b3")]])
+        self.assertEqual(env.mail.marked, [[mid("b2"), mid("b3")]])
 
-    def test_his_messages_other_bots_and_forged_notes_are_never_set(self):
+    def test_his_messages_other_bots_and_notes_are_never_set(self):
         env = self.full()
         env.read_status("bot-b", mid("b3"))
         every = {identifier for call in env.mail.marked for identifier in call}
-        self.assertTrue(every.isdisjoint({mid("c0"), mid("c1"), mid("x1"), mid("f1")}))
+        self.assertTrue(every.isdisjoint({mid("c0"), mid("c1"), mid("x1"), mid("f1"), mid("n1")}))
         unseen = {message.id for message in env.mail.inbox if not message.seen}
-        self.assertEqual(unseen, {mid("c0"), mid("x1"), mid("f1")})
+        self.assertEqual(unseen, {mid("c0"), mid("x1"), mid("f1"), mid("n1")})
 
     def test_nothing_to_set_makes_no_mail_call_and_still_answers_200(self):
         env = self.full()
@@ -685,7 +629,7 @@ class MarkReadTests(unittest.TestCase):
         response = env.get(READ_PATH)
         self.assertEqual(response.status, 405)
         self.assertEqual(dict(response.headers)["Allow"], "POST")
-        self.assertEqual(env.get(READ_PATH + "x").status, 404)
+        self.assertEqual(env.get(READ_PATH + "/x").status, 404)
         for method in ("PUT", "DELETE"):
             self.assertEqual(env.web.handle(request(method, READ_PATH)).status, 405)
 
@@ -850,7 +794,7 @@ class SampleReplayTests(unittest.TestCase):
     def test_the_thread_of_the_filled_sample_comes_back_with_the_same_values_where_it_is_built(self):
         env = self.build()
         body = env.thread("bot-a")
-        left_out = ("rev", "features", "working", "bot", "messages")
+        left_out = ("rev", "features", "working", "bot", "messages", "seenUpTo", "seenAt")
         self.assertEqual({key: value for key, value in body.items() if key not in left_out}, {key: value for key, value in self.thread.items() if key not in left_out})
         self.assertEqual(body["messages"], [{**message, "files": []} for message in self.thread["messages"]])
         self.assertEqual(body["bot"]["id"], "bot-a")
@@ -880,13 +824,13 @@ class SampleReplayTests(unittest.TestCase):
         self.assertEqual(set(body), set(json.loads((SAMPLES / "read-answer.json").read_text())))
         self.assertEqual(env.mail.marked, [[payload["upTo"]]])
 
-    def test_the_seen_note_of_the_sample_sets_seen_up_to(self):
+    def test_the_seen_note_of_the_sample_sets_nothing(self):
         env = self.build(count=3)
         note = json.loads((SAMPLES / "mail-chat-seen-1.json").read_text())
         env.mail.inbox.append(cards.MailMessage("Mn0a1", "bot-a", "CHAT: bot-a", json.dumps(note), "2026-11-06T15:45:30-05:00", False))
         env.refresh()
         body = env.thread("bot-a")
-        self.assertEqual((body["seenUpTo"], body["seenAt"]), (note["upTo"], "2026-11-06T15:45:30-05:00"))
+        self.assertEqual((body["seenUpTo"], body["seenAt"]), (None, None))
         self.assertEqual([message["id"] for message in body["messages"]], ["Mc0a1", "Mb0a2", "Mc0a3"])
 
     def test_the_mail_of_the_sample_with_a_quote_and_a_file_shows_the_quote_and_no_file(self):
@@ -922,21 +866,6 @@ class LogTests(unittest.TestCase):
         text = buffer.getvalue()
         for word in ("qd.invalid", "text a1", "bot-b", "csrf"):
             self.assertNotIn(word, text)
-
-
-class NoteOnTheMailScreenTests(MailCase):
-    def test_a_seen_note_is_not_mail_on_the_screen_or_in_a_thread(self):
-        messages = [
-            standins.message(1, subject="CHAT: bot-a"),
-            standins.message(2, subject="ASK: a real question"),
-        ]
-        api, _ = self.build(messages)
-        response, _ = self.fetch(api, "/captain/mail")
-        self.assertEqual(response.status, 200)
-        threads = self.body_of(response)["threads"]
-        self.assertEqual([item["subject"] for item in threads], ["ASK: a real question"])
-        for item in threads:
-            self.assertEqual(self.fetch(api, "/captain/mail/" + item["ref"])[0].status, 200)
 
 
 class NoCommentsTests(unittest.TestCase):

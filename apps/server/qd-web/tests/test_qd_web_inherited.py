@@ -16,9 +16,11 @@ import types
 import unittest
 from pathlib import Path
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import application
@@ -1045,6 +1047,43 @@ class CommandLineTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             config.port = 1
         self.assertFalse(hasattr(config, "__dict__"))
+
+
+class PackagePlanTests(unittest.TestCase):
+    def fragment(self):
+        return json.loads((PKG / "compose-fragment.json").read_text(encoding="utf-8"))
+
+    def test_the_shipped_fragment_passes_the_plan(self):
+        package_plan.validate_fragment(self.fragment())
+
+    def test_the_fragment_holds_the_limits_the_signing_key_and_one_writable_mount(self):
+        definition = self.fragment()["service"]["definition"]
+        self.assertEqual((definition["mem_limit"], definition["memswap_limit"], definition["cpus"]), ("1g", "1g", "1.5"))
+        self.assertEqual([entry for entry in definition["volumes"] if entry.endswith(":rw")], ["${QD_ROOT}/volumes/qd-web-state:/var/lib/quarterdeck-qd-web:rw"])
+        self.assertEqual(definition["volumes"][-1], "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:ro")
+        self.assertEqual(definition["environment"]["QD_SIGNING_KEY_FILE"], "/run/quarterdeck-qd-web-signing/ed25519.key")
+        self.assertEqual(definition["environment"]["QD_SIGNING_KEY_ID"], "qd-web-1")
+
+    def test_a_changed_limit_mount_or_signing_setting_is_refused(self):
+        changes = {
+            "old memory": lambda definition: definition.update(mem_limit="384m", memswap_limit="384m"),
+            "swap above memory": lambda definition: definition.update(memswap_limit="2g"),
+            "old cpus": lambda definition: definition.update(cpus="0.75"),
+            "no signing mount": lambda definition: definition["volumes"].pop(),
+            "writable signing mount": lambda definition: definition["volumes"].__setitem__(-1, "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:rw"),
+            "no key file": lambda definition: definition["environment"].pop("QD_SIGNING_KEY_FILE"),
+            "other key id": lambda definition: definition["environment"].update(QD_SIGNING_KEY_ID="qd-web-2"),
+        }
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                document = self.fragment()
+                change(document["service"]["definition"])
+                with self.assertRaises(package_plan.PackageRefused):
+                    package_plan.validate_fragment(document)
+
+    def test_the_shipped_runtime_template_is_a_config_the_server_accepts(self):
+        config = server.load_runtime_config(PKG / "runtime-config.template.json")
+        self.assertEqual((config.port, config.bundle_dir), (8080, "/opt/quarterdeck/qd-web/static"))
 
 
 if __name__ == "__main__":

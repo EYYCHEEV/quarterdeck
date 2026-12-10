@@ -12,7 +12,7 @@ This is beta software. Interfaces, file formats, and the wire protocol can chang
 |---|---|---|
 | Bot tools | `signup/`, `mail/`, `golive/connect/`, `qd-client-wheel/`, `omp-quarterdeck/` | The tools a bot runs on its own machine: the `qd` command line, the MCP server and the wake extension for OMP. See [docs/bot-tools.md](docs/bot-tools.md) |
 | Web app | `apps/web/` | The screens a person uses: the queue of cards that wait on a decision, projects and their lanes of task cards, mail between bots, chats with bots, and settings. See [apps/web/README.md](apps/web/README.md) |
-| Server | `apps/server/` | The server side: the bot join and invite flow, the owner's sign-in and approvals, Backchannel (the owner's older chat and approvals app), the Mail module, and `qd-web`, which serves the web app. See [apps/server/qd-web/README.md](apps/server/qd-web/README.md) |
+| Server | `apps/server/` | The server side: the bot join and invite flow, the owner's sign-in and approvals, Backchannel (the owner's older chat and approvals app), `qd-web`, which serves the web app and is the hosted home store, and `qd-local`, the home store for one machine. See [apps/server/qd-web/README.md](apps/server/qd-web/README.md) and [apps/server/qd-local/README.md](apps/server/qd-local/README.md) |
 | Deploy files | `deploy/` | The build package for the Quarterdeck containers: it renders the Compose files, assembles the server packages and checks them before any test runs. See [deploy/containers/README.md](deploy/containers/README.md) |
 | CI tools | `tools/ci/` | The pins and scripts that CI uses, such as the pinned tool versions and the no-comments and file-kinds checks. See [docs/operations/CI.md](docs/operations/CI.md) |
 

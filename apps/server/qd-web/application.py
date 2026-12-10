@@ -19,10 +19,13 @@ CHAT_SEND_BODY_BYTES = 131_072
 CARD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 CHAT_PAGE_PATH = "/captain/chat"
 CHAT_SEND_PATH = "/captain/api/chat"
+CHAT_SEAT_SEND = re.compile(r"/captain/api/chat/[a-z][a-z0-9-]{0,31}/send")
 
 
 def body_limit(method: str, path: str) -> int:
-    if method == "POST" and path == CHAT_SEND_PATH:
+    if method == "POST" and (
+        path == CHAT_SEND_PATH or CHAT_SEAT_SEND.fullmatch(path) is not None
+    ):
         return CHAT_SEND_BODY_BYTES
     return MAX_BODY_BYTES
 

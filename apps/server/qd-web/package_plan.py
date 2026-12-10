@@ -21,7 +21,9 @@ SHIPPED_FILES = frozenset(
         "approval_security.py",
         "auth_bridge.py",
         "bot_list.py",
+        "bot_routes.py",
         "bundle.py",
+        "captain_v2.py",
         "cards.py",
         "chat_api.py",
         "checker_adapter.py",
@@ -31,17 +33,22 @@ SHIPPED_FILES = frozenset(
         "live.py",
         "mail_gateway.py",
         "mailstate.py",
-        "mounts.py",
+        "media_rules.py",
         "package_plan.py",
+        "picture_clean.py",
         "qd_cards.py",
         "qd_jmap.py",
         "runtime-config.template.json",
         "security.py",
         "server.py",
+        "signer.py",
+        "v2_http.py",
+        "v2_live.py",
+        "v2_media.py",
+        "v2_store.py",
         "webapp.py",
     }
 )
-OPTIONAL_FILES = frozenset({"mail_api.py"})
 VOLUMES = (
     "${QD_PACKAGE}/qd-web:/opt/quarterdeck/qd-web:ro",
     "${QD_ROOT}/qd-web-config:/etc/quarterdeck-qd-web:ro",
@@ -49,6 +56,7 @@ VOLUMES = (
     "${QD_ROOT}/volumes/captain-state:/var/lib/quarterdeck-captain:ro",
     "${QD_ROOT}/volumes/qd-web-state:/var/lib/quarterdeck-qd-web:rw",
     "${QD_ROOT}/volumes/qd-auth:/run/quarterdeck-qd-auth:ro",
+    "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:ro",
 )
 COMMAND = [
     "python3",
@@ -60,6 +68,8 @@ ENVIRONMENT = {
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
     "PYTHONPATH": "/opt/quarterdeck/qd-web",
+    "QD_SIGNING_KEY_FILE": "/run/quarterdeck-qd-web-signing/ed25519.key",
+    "QD_SIGNING_KEY_ID": "qd-web-1",
 }
 EXCEPTIONS = [
     {
@@ -143,10 +153,10 @@ def validate_fragment(document: dict[str, Any]) -> None:
     )
     _require(definition.get("pids_limit") == 96, "process bound")
     _require(
-        definition.get("mem_limit") == definition.get("memswap_limit") == "384m",
+        definition.get("mem_limit") == definition.get("memswap_limit") == "1g",
         "memory bound",
     )
-    _require(definition.get("cpus") == "0.75", "CPU bound")
+    _require(definition.get("cpus") == "1.5", "CPU bound")
     _require(
         definition.get("ulimits") == {"nofile": {"soft": 1024, "hard": 1024}},
         "file bound",
@@ -191,7 +201,7 @@ def validate_manifest_document(document: Any) -> None:
         and isinstance(document["bases"]["appRecord"], str)
         and re.fullmatch(r"[0-9a-f]{64}", document["bases"]["appRecord"]) is not None
         and isinstance(document.get("files"), dict)
-        and SHIPPED_FILES <= set(document["files"]) <= SHIPPED_FILES | OPTIONAL_FILES
+        and set(document["files"]) == SHIPPED_FILES
         and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None for value in document["files"].values()),
         "manifest shape",
     )
@@ -233,7 +243,7 @@ def write_new(path: Path, content: bytes) -> None:
 def render_manifest(folder: Path, app_record: Path) -> bytes:
     present = {
         name
-        for name in SHIPPED_FILES | OPTIONAL_FILES
+        for name in SHIPPED_FILES
         if (folder / name).exists() or (folder / name).is_symlink()
     }
     _require(SHIPPED_FILES <= present, "shipped files are missing")

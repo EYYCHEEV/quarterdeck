@@ -11,10 +11,12 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-PKG = ROOT / "qd-web"
+PKG = lane_paths.PKG
 sys.path[:0] = [str(PKG), str(ROOT), str(HERE)]
 
 import cards
@@ -473,7 +475,7 @@ class QuietConfigTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), INVALID)
 
     def test_the_runtime_config_keeps_its_old_positional_shape(self):
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", "/site", "/state", None, (("bot-a", "x"),))
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", "/site", None, (("bot-a", "x"),))
         self.assertEqual(config.commanders, ())
 
     def test_the_service_refuses_a_bad_list(self):
@@ -492,9 +494,8 @@ class QuietConfigTests(unittest.TestCase):
         mail = R3Mail()
         mail.captain_says(STEWARD, "Are you there?", 0, identifier=mid("c1"))
         wall = Wall(BASE_TIME + 600)
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), None, None, (), (STEWARD,))
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            app, updates = server.assemble(config, mailbox=mail, checker=Checker(), gate=Gate(), state=OnceState(), clock=wall)
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), None, (), (STEWARD,))
+        app, updates = server.assemble(config, mailbox=mail, checker=Checker(), gate=Gate(), state=OnceState(), clock=wall)
 
         def steward_row():
             status, rows = answer(app.handle(request("GET", "/captain/api/chats")))

@@ -134,7 +134,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_both_door_consumers_accept_the_synthetic_identity(self):
         expected = hashlib.sha256(b"quarterdeck-public-synthetic-door-base-v1").hexdigest()
-        base = {"frontProxy": {"routes": [{} for _ in range(20)]}}
+        base = {"frontProxy": {"routes": [{} for _ in range(26)]}}
         diff = json.loads((ROOT / "door-policy.diff.json").read_text())
         diff["baseSha256"] = expected
         packaging_plan.render_door_diff(base, diff)
@@ -148,7 +148,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_both_door_consumers_refuse_a_different_made_up_identity(self):
         wrong = hashlib.sha256(b"quarterdeck-rejected-door-base-v1").hexdigest()
-        base = {"frontProxy": {"routes": [{} for _ in range(20)]}}
+        base = {"frontProxy": {"routes": [{} for _ in range(26)]}}
         diff = json.loads((ROOT / "door-policy.diff.json").read_text())
         diff["baseSha256"] = wrong
         with self.assertRaises(packaging_plan.PackageRefused):

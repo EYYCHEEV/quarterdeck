@@ -1,0 +1,526 @@
+import importlib
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+support: Any = importlib.import_module("v2_support")
+v2_store: Any = support.v2_store
+LEDGER = support.LEDGER
+SIBLING = support.SIBLING
+NOW = int(support.START)
+
+
+class StoreCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = support.Clock()
+        self.root = support.folder(self)
+        self.store, self.heard = support.open_store(self, self.clock, self.root)
+        for machine_uid in ("m-1", "m-2"):
+            support.enrol(self.store, machine_uid)
+
+    def take(
+        self, seq: int, machine: str = "m-1", nonce: str = "nonce-one", **more: Any
+    ) -> Any:
+        return self.store.ingest_snapshot(machine, nonce, support.snapshot(seq, **more))
+
+    def states(self) -> dict[str, str]:
+        return {
+            ledger["ledgerId"]: ledger["ledgerState"]
+            for machine in self.store.fleets()["machines"]
+            for ledger in machine["ledgers"]
+        }
+
+
+class ClaimedTwiceTests(StoreCase):
+    def test_a_second_machine_at_any_seq_freezes_the_ledger_and_moves_nothing(
+        self,
+    ) -> None:
+        for name, seq in (("lower", 3), ("equal", 5), ("higher", 9)):
+            with self.subTest(name):
+                self.setUp()
+                self.take(5)
+                taken = self.take(seq, machine="m-2", nonce="nonce-two")
+                bound = self.store.binding(LEDGER)
+                self.assertEqual(
+                    (taken.outcome, taken.reason), ("claimed_twice", "second_machine")
+                )
+                self.assertEqual(
+                    (bound.machine_uid, bound.epoch, bound.seq, bound.claimed_twice_by),
+                    ("m-1", 3, 5, "m-2"),
+                )
+                self.assertEqual(self.states(), {LEDGER: "claimed_twice"})
+                self.assertFalse(self.store.fleets()["queue"][0]["actionable"])
+                self.assertEqual(
+                    taken.acknowledgement()["highestSeen"], {"epoch": 3, "seq": 5}
+                )
+
+    def test_the_owner_cannot_clear_it_and_a_fence_of_the_other_machine_does(
+        self,
+    ) -> None:
+        self.take(5)
+        self.take(9, machine="m-2", nonce="nonce-two")
+        still = self.take(6)
+        self.assertEqual(
+            (still.outcome, still.reason), ("claimed_twice", "awaiting_fence")
+        )
+        self.assertEqual(self.store.binding(LEDGER).seq, 5)
+        fenced = self.store.fence_machine("m-2")
+        self.assertEqual(
+            (fenced["revokedCredentials"], fenced["releasedLedgers"]), (1, 1)
+        )
+        self.assertEqual(self.store.ledger_status(LEDGER), "current")
+        after = self.take(7)
+        self.assertEqual((after.outcome, after.ledger_state), ("advance", "current"))
+
+    def test_a_fenced_machine_can_no_longer_authenticate(self) -> None:
+        bearer = support.enrol(self.store, "m-3")
+        self.assertEqual(self.store.authenticate(bearer).machine_uid, "m-3")
+        self.store.fence_machine("m-3")
+        self.assertIsNone(self.store.authenticate(bearer))
+
+
+class HistoryTests(StoreCase):
+    def test_an_older_snapshot_in_the_same_session_is_only_late(self) -> None:
+        self.take(5)
+        late = self.take(4)
+        self.assertEqual((late.outcome, late.ledger_state), ("late", "current"))
+        self.assertEqual(self.store.binding(LEDGER).seq, 5)
+
+    def test_a_rewind_on_a_new_session_is_a_sticky_mismatch(self) -> None:
+        self.take(5)
+        rewound = self.take(4, nonce="nonce-new")
+        self.assertEqual(
+            (rewound.outcome, rewound.reason), ("mismatch", "history_rewound")
+        )
+        later = self.take(8, nonce="nonce-new")
+        self.assertEqual((later.outcome, later.ledger_state), ("mismatch", "mismatch"))
+        self.assertEqual(self.store.binding(LEDGER).seq, 5)
+        self.assertFalse(self.store.fleets()["queue"][0]["actionable"])
+
+    def test_only_an_assigned_epoch_clears_a_rewind(self) -> None:
+        self.take(5)
+        self.take(4, nonce="nonce-new")
+        self.assertEqual(self.store.assign_epoch(LEDGER), 4)
+        below = self.take(9, nonce="nonce-new")
+        self.assertEqual(below.outcome, "mismatch")
+        cleared = self.take(1, nonce="nonce-new", epoch=4)
+        self.assertEqual(
+            (cleared.outcome, cleared.reason, cleared.ledger_state),
+            ("advance", "epoch_assigned", "current"),
+        )
+        bound = self.store.binding(LEDGER)
+        self.assertEqual((bound.epoch, bound.seq, bound.mismatch_reason), (4, 1, None))
+
+    def test_the_same_epoch_and_seq_with_another_digest_is_a_mismatch(self) -> None:
+        self.take(5)
+        same = self.take(5)
+        self.assertEqual(same.outcome, "refresh")
+        other = self.take(5, fleet="renamed")
+        self.assertEqual((other.outcome, other.reason), ("mismatch", "digest_diverged"))
+        self.assertEqual(self.states(), {LEDGER: "mismatch"})
+
+    def test_an_unknown_format_is_a_mismatch_that_a_valid_snapshot_clears(self) -> None:
+        self.take(5)
+        strange = dict(support.snapshot(6), format="fleet/9")
+        taken = self.store.ingest_snapshot("m-1", "nonce-one", strange)
+        self.assertEqual(
+            (taken.outcome, taken.reason), ("mismatch", "unsupported_format")
+        )
+        self.assertEqual(self.store.ledger_status(LEDGER), "mismatch")
+        self.assertEqual(self.take(6).ledger_state, "current")
+
+    def test_a_wrong_digest_or_shape_is_refused_and_changes_nothing(self) -> None:
+        self.take(5)
+        bad = dict(support.snapshot(6), digest="0" * 64)
+        extra = dict(support.snapshot(6), surprise=1)
+        for document in (bad, extra):
+            with self.assertRaises(v2_store.StoreRefused):
+                self.store.ingest_snapshot("m-1", "nonce-one", document)
+        with self.assertRaises(v2_store.StoreRefused):
+            self.store.ingest_snapshot("m-1", "x", support.snapshot(6))
+        self.assertEqual(self.store.binding(LEDGER).seq, 5)
+
+
+class SiblingTests(StoreCase):
+    def test_a_frozen_ledger_leaves_its_sibling_on_the_same_machine_current(
+        self,
+    ) -> None:
+        self.take(5)
+        self.take(5, ledger=SIBLING)
+        self.take(4, nonce="nonce-new")
+        self.assertEqual(self.states(), {LEDGER: "mismatch", SIBLING: "current"})
+        queue = {
+            entry["ledgerId"]: entry["actionable"]
+            for entry in self.store.fleets()["queue"]
+        }
+        self.assertEqual(queue, {LEDGER: False, SIBLING: True})
+        advanced = self.take(6, ledger=SIBLING, nonce="nonce-new")
+        self.assertEqual(
+            (advanced.outcome, advanced.ledger_state), ("advance", "current")
+        )
+
+    def test_a_double_claim_on_one_ledger_leaves_the_other_alone(self) -> None:
+        self.take(5)
+        self.take(5, ledger=SIBLING)
+        self.take(5, machine="m-2", nonce="nonce-two")
+        self.assertEqual(self.states(), {LEDGER: "claimed_twice", SIBLING: "current"})
+
+    def test_the_same_raw_card_id_in_two_ledgers_gives_two_cards(self) -> None:
+        self.take(5)
+        self.take(5, ledger=SIBLING)
+        ids = sorted(card["id"] for card in self.store.fleets()["cards"])
+        self.assertEqual(
+            ids, [f"fleet:{LEDGER}:3:card-a42-3", f"fleet:{SIBLING}:3:card-a42-3"]
+        )
+
+
+class LifecycleTests(StoreCase):
+    def test_restarting_holds_until_its_grace_ends_and_then_is_down(self) -> None:
+        taken = self.take(5, lifecycle="restarting", grace_until=NOW + 60)
+        self.assertEqual(taken.ledger_state, "restarting")
+        self.clock.now += 59
+        self.assertEqual(self.store.ledger_status(LEDGER), "restarting")
+        self.clock.now += 1
+        self.assertEqual(self.store.ledger_status(LEDGER), "down")
+        self.assertFalse(self.store.fleets()["queue"][0]["actionable"])
+
+    def test_restarting_without_a_grace_and_paused_and_moved_are_down(self) -> None:
+        self.assertEqual(self.take(5, lifecycle="restarting").ledger_state, "down")
+        self.assertEqual(self.take(6, lifecycle="paused").ledger_state, "down")
+        self.assertEqual(self.take(7, lifecycle="moved").ledger_state, "down")
+        self.assertEqual(self.take(8).ledger_state, "current")
+
+    def test_a_silent_machine_goes_stale_then_offline(self) -> None:
+        self.take(5)
+        self.store.heard("m-1")
+        self.clock.now += v2_store.STALE_AFTER
+        self.assertEqual(self.store.ledger_status(LEDGER), "stale")
+        self.clock.now += v2_store.OFFLINE_AFTER
+        self.assertEqual(self.store.ledger_status(LEDGER), "offline")
+
+    def test_the_pure_rule_never_calls_a_frozen_ledger_current(self) -> None:
+        for frozen in ({"claimed_twice": True}, {"mismatch": True}):
+            facts = {
+                "claimed_twice": False,
+                "mismatch": False,
+                "lifecycle": "running",
+                "grace_until": None,
+                "now": 10.0,
+                "machine": "connected",
+                "installed": True,
+                "fences_pending": False,
+            }
+            self.assertEqual(v2_store.ledger_state(**facts), "current")
+            facts.update(frozen)
+            self.assertNotEqual(v2_store.ledger_state(**facts), "current")
+
+
+class ProjectionTests(StoreCase):
+    def test_a_dropped_projection_keeps_receipts_and_preferences(self) -> None:
+        self.take(5)
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        self.store.record_receipt("m-1", support.answer_receipt("req-0001", "applied"))
+        self.store.set_theme("dark")
+        self.store.drop_projection()
+        self.assertEqual(self.store.fleets()["cards"], [])
+        self.assertEqual(self.states(), {LEDGER: "syncing"})
+        self.assertEqual(self.store.theme()[0], "dark")
+        self.assertEqual(self.store.receipt("req-0001").answer_state, "applied")
+
+    def test_the_next_snapshot_repopulates_it_with_the_recorded_answer(self) -> None:
+        self.take(5)
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        self.store.record_receipt("m-1", support.answer_receipt("req-0001", "applied"))
+        self.store.drop_projection()
+        again = self.take(5)
+        self.assertEqual((again.outcome, again.ledger_state), ("refresh", "current"))
+        card = self.store.fleets()["cards"][0]
+        self.assertEqual(
+            (card["answerState"], card["answer"]["requestKey"]), ("applied", "req-0001")
+        )
+
+    def test_a_projection_one_snapshot_behind_shows_syncing_until_it_catches_up(
+        self,
+    ) -> None:
+        self.take(5)
+        self.store.drop_projection()
+        self.assertEqual(self.store.ledger_status(LEDGER), "syncing")
+        self.assertEqual(self.store.binding(LEDGER).seq, 5)
+        self.assertEqual(self.take(6).ledger_state, "current")
+        self.assertEqual(len(self.store.fleets()["cards"]), 1)
+
+    def test_both_files_survive_a_reopen(self) -> None:
+        self.take(5)
+        self.store.set_theme("light")
+        self.store.close()
+        store, _ = support.open_store(self, self.clock, self.root)
+        store.stream_opened("m-1")
+        self.assertEqual(store.theme()[0], "light")
+        self.assertEqual(store.binding(LEDGER).seq, 5)
+        self.assertEqual(len(store.fleets()["cards"]), 1)
+
+
+class CommandTests(StoreCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.take(5)
+
+    def test_an_unanswered_command_is_fenced_once_after_it_expires(self) -> None:
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        self.assertEqual(self.store.expired_fences(), [])
+        self.clock.now += 31
+        ((machine, fence),) = self.store.expired_fences()
+        self.assertEqual(
+            (
+                machine,
+                fence["header"]["command_kind"],
+                fence["payload"]["target_request_key"],
+            ),
+            ("m-1", "card_resolve_fence", "req-0001"),
+        )
+        self.assertEqual(self.store.expired_fences(), [])
+        self.assertEqual(self.store.ledger_status(LEDGER), "syncing")
+
+    def test_a_voided_fence_blocks_a_delayed_copy_of_the_command(self) -> None:
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        self.clock.now += 31
+        self.store.expired_fences()
+        voided = self.store.record_receipt(
+            "m-1", support.answer_receipt("req-0001", "voided")
+        )
+        self.assertEqual(voided.answer_state, "voided")
+        delayed = self.store.record_receipt(
+            "m-1", support.answer_receipt("req-0001", "applied")
+        )
+        self.assertEqual(delayed.answer_state, "voided")
+        self.assertEqual(self.store.receipt("req-0001").answer_state, "voided")
+        self.assertEqual(self.store.ledger_status(LEDGER), "current")
+        self.assertIn(
+            ("answer", {"requestKey": "req-0001", "answerState": "voided"}), self.heard
+        )
+
+    def test_a_snapshot_reply_carries_the_fences_a_machine_still_owes(self) -> None:
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        self.assertEqual(self.take(6).fences, ())
+        reconnected = self.take(7, nonce="nonce-new")
+        self.assertEqual(
+            [fence["payload"]["target_request_key"] for fence in reconnected.fences],
+            ["req-0001"],
+        )
+        self.clock.now += 30
+        expired = self.take(8, nonce="nonce-new")
+        self.assertEqual(len(expired.fences), 1)
+        self.store.record_receipt("m-1", support.answer_receipt("req-0001", "voided"))
+        self.assertEqual(self.take(9, nonce="nonce-new").fences, ())
+
+    def test_a_proof_fetch_has_no_fence_and_settles_when_the_bytes_arrive(self) -> None:
+        payload = {"ask_id": "a42", "proof_sha256": support.PROOF}
+        _, fence = support.record(
+            self.store, "fetch_proof", "req-0002", payload, NOW + 30
+        )
+        self.assertIsNone(fence)
+        settled = self.store.put_blob(
+            support.PROOF,
+            "text/plain; charset=utf-8",
+            20,
+            f"fleet:{LEDGER}",
+            request_key="req-0002",
+        )
+        self.assertEqual(
+            (settled.answer_state, settled.detail),
+            ("applied", {"available": True, "sha256": support.PROOF}),
+        )
+        self.clock.now += 31
+        self.assertEqual(self.store.expired_fences(), [])
+        self.assertEqual(self.store.ledger_status(LEDGER), "current")
+        proof = self.store.fleets()["cards"][0]["proof"][0]
+        self.assertTrue(proof["available"])
+
+    def test_a_proof_fetch_that_never_arrives_expires_without_a_fence(self) -> None:
+        payload = {"ask_id": "a42", "proof_sha256": support.PROOF}
+        support.record(self.store, "fetch_proof", "req-0002", payload, NOW + 30)
+        self.assertEqual(self.store.settle_fetches(NOW + 29), [])
+        self.assertEqual(self.store.settle_fetches(NOW + 30), ["req-0002"])
+        self.assertEqual(self.store.receipt("req-0002").answer_state, "expired")
+        self.assertEqual(self.store.expired_fences(), [])
+
+    def test_a_request_key_is_bound_to_its_first_payload(self) -> None:
+        primary, _ = support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        digest = primary.header["payload_sha256"]
+        self.assertEqual(
+            self.store.settled("req-0001", "card_resolve", digest).request_key,
+            "req-0001",
+        )
+        with self.assertRaises(v2_store.KeyConflict):
+            self.store.settled("req-0001", "card_resolve", "d" * 64)
+        with self.assertRaises(v2_store.KeyConflict):
+            self.store.settled("req-0001", "rank_edit", digest)
+        self.assertIsNone(self.store.settled("req-0009", "card_resolve", digest))
+
+    def test_a_receipt_from_another_machine_or_for_no_command_is_refused(self) -> None:
+        support.record(
+            self.store, "card_resolve", "req-0001", support.resolve_payload(), NOW + 30
+        )
+        with self.assertRaises(v2_store.StoreRefused):
+            self.store.record_receipt(
+                "m-2", support.answer_receipt("req-0001", "applied")
+            )
+        with self.assertRaises(v2_store.StoreRefused):
+            self.store.record_receipt(
+                "m-1", support.answer_receipt("req-0404", "applied")
+            )
+        with self.assertRaises(v2_store.StoreRefused):
+            self.store.record_receipt(
+                "m-1", support.answer_receipt("req-0001", "made_up")
+            )
+        self.assertIsNone(self.store.receipt("req-0001"))
+
+
+class GrantTests(StoreCase):
+    def test_a_grant_is_per_realm(self) -> None:
+        self.store.put_blob(
+            support.PROOF, "text/plain; charset=utf-8", 20, "seat:bot-a"
+        )
+        self.assertTrue(self.store.granted(support.PROOF, "seat:bot-a"))
+        self.assertFalse(self.store.granted(support.PROOF, "seat:bot-b"))
+        self.assertFalse(self.store.granted(support.PROOF, f"fleet:{LEDGER}"))
+        self.assertTrue(self.store.granted(support.PROOF))
+        self.assertFalse(self.store.granted(support.PAGE))
+
+
+class MarkTests(StoreCase):
+    def test_marks_only_move_forward(self) -> None:
+        marks = v2_store.Marks()
+        self.assertEqual(marks.state, "sent")
+        read = v2_store.advance_marks(marks, "read", 20)
+        self.assertEqual(
+            (read.delivered_at, read.read_at, read.state), (20, 20, "read")
+        )
+        later = v2_store.advance_marks(read, "delivered", 30)
+        self.assertEqual(later, read)
+        delivered = v2_store.advance_marks(marks, "delivered", 10)
+        self.assertEqual((delivered.state, delivered.read_at), ("delivered", None))
+        answered = v2_store.advance_marks(delivered, "answered", 40)
+        self.assertEqual(
+            (answered.delivered_at, answered.read_at, answered.answered_at),
+            (10, 40, 40),
+        )
+
+    def test_receipts_are_kept_per_seat_and_message(self) -> None:
+        self.store.record_chat_receipt("bot-a", "m1@example.test", "delivered", 10)
+        self.store.record_chat_receipt("bot-a", "m1@example.test", "read", 20)
+        self.store.record_chat_receipt("bot-a", "m1@example.test", "delivered", 30)
+        self.store.advance_answers("bot-a", ["m2@example.test"], 40)
+        marks = self.store.chat_marks("bot-a")
+        self.assertEqual(
+            (marks["m1@example.test"].delivered_at, marks["m1@example.test"].read_at),
+            (10, 20),
+        )
+        self.assertEqual(marks["m2@example.test"].answered_at, 40)
+        self.assertEqual(self.store.chat_marks("bot-b"), {})
+        with self.assertRaises(v2_store.StoreRefused):
+            self.store.record_chat_receipt("bot-a", "m1@example.test", "answered", 50)
+
+
+class PreferenceTests(StoreCase):
+    def test_the_theme_starts_at_system_and_keeps_only_the_three_values(self) -> None:
+        self.assertEqual(self.store.theme(), ("system", None))
+        self.assertEqual(self.store.set_theme("dark"), ("dark", NOW))
+        self.assertEqual(self.store.theme(), ("dark", NOW))
+        with self.assertRaises(v2_store.StoreRefused):
+            self.store.set_theme("sepia")
+        self.assertIn(("preferences", {"theme": "dark"}), self.heard)
+
+
+class CredentialTests(StoreCase):
+    def test_a_bearer_is_shown_once_and_only_its_digest_is_stored(self) -> None:
+        identifier, bearer = self.store.mint_credential(
+            "plain", label="Bot A", seat_id="bot-a"
+        )
+        self.assertTrue(bearer.startswith("qdb_"))
+        found = self.store.authenticate(bearer)
+        self.assertEqual(
+            (found.credential_id, found.seat_id, found.realm),
+            (identifier, "bot-a", "seat:bot-a"),
+        )
+        self.store.close()
+        for name in ("state.db", "state.db-wal"):
+            path = self.root / name
+            if path.exists():
+                self.assertNotIn(bearer.encode(), path.read_bytes())
+
+    def test_a_revoked_or_unknown_bearer_does_not_authenticate(self) -> None:
+        identifier, bearer = self.store.mint_credential(
+            "plain", label="Bot A", seat_id="bot-a"
+        )
+        self.assertIsNone(self.store.authenticate(bearer + "x"))
+        self.assertIsNone(self.store.authenticate("not-a-bearer"))
+        self.assertTrue(self.store.revoke_credential(identifier))
+        self.assertIsNone(self.store.authenticate(bearer))
+        self.assertIsNone(self.store.enrolment("bot-a"))
+
+    def test_a_credential_needs_the_subject_its_kind_names(self) -> None:
+        for arguments in (
+            {"kind": "plain", "machine_uid": "m-9"},
+            {"kind": "machine", "seat_id": "bot-a"},
+            {"kind": "root", "seat_id": "bot-a"},
+            {"kind": "plain", "seat_id": "bot-a", "push_tier": "Z"},
+        ):
+            with self.subTest(arguments), self.assertRaises(v2_store.StoreRefused):
+                self.store.mint_credential(label="x", **arguments)
+
+    def test_the_enrolment_names_the_newest_tier_and_the_first_day(self) -> None:
+        support.seat(self.store, "bot-a", "B")
+        self.clock.now += 100
+        support.seat(self.store, "bot-a", "A")
+        self.assertEqual(self.store.enrolment("bot-a"), ("A", NOW))
+
+
+class QueueTests(StoreCase):
+    def test_the_queue_is_ordered_by_the_four_numbers_then_ask_then_ledger(
+        self,
+    ) -> None:
+        entries = [
+            {"sort": [1, 1, 0, 50], "askId": f"{SIBLING}:3:a9", "ledgerId": SIBLING},
+            {"sort": [1, 1, 0, 50], "askId": f"{LEDGER}:3:a9", "ledgerId": LEDGER},
+            {"sort": [1, 1, 0, 50], "askId": f"{SIBLING}:3:a10", "ledgerId": SIBLING},
+            {"sort": [1, 1, -2, 90], "askId": f"{LEDGER}:3:a42", "ledgerId": LEDGER},
+            {"sort": [0, 2, 0, 99], "askId": f"{LEDGER}:3:a8", "ledgerId": LEDGER},
+            {"sort": [1, 1, 0, 50], "askId": None, "ledgerId": None, "cardId": "a95"},
+        ]
+        ordered = sorted(entries, key=v2_store.queue_key)
+        names = [
+            (entry["askId"] or entry["cardId"]).rsplit(":", 1)[-1]
+            + "@"
+            + str(entry["ledgerId"])[-1]
+            for entry in ordered
+        ]
+        self.assertEqual(names, ["a8@1", "a42@1", "a10@2", "a9@1", "a9@2", "a95@e"])
+
+    def test_seat_cards_join_the_fleet_cards_in_one_queue(self) -> None:
+        self.take(5, asks=[support.ask("a42"), support.ask("a7", sort=(2, 1, 0, 10))])
+        queue = self.store.fleets([("card-bot-b-7", 1_796_847_600)])["queue"]
+        self.assertEqual(
+            [(entry["kind"], entry["cardId"].rsplit(":", 1)[-1]) for entry in queue],
+            [("fleet", "card-a42-3"), ("seat", "card-bot-b-7"), ("fleet", "card-a7-3")],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

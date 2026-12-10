@@ -6,9 +6,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import cards
@@ -78,21 +80,6 @@ class AliasedMessageIdTests(gateway.MailCase):
         self.assertEqual(env.read_status("bot-b", message_id("dup")), (422, {"error": "read"}))
         self.assertEqual(self.calls_since(source, posts), [])
         self.assertEqual([source.keywords_of(name) for name in ("j-valid", "j-later", "j-other-bot", "j-plain")], [{}, {}, {}, {}])
-
-    def test_a_note_that_shares_its_id_with_other_mail_marks_only_itself(self):
-        source = gateway.JmapServer()
-        gateway.captain_mail(source, "bot-b", "hello", "c1")
-        gateway.bot_mail(source, "bot-b", "one", "b1")
-        gateway.note_mail(source, "bot-b", "bot-b", message_id("c1"), "dup")
-        gateway.bot_mail(source, "bot-c", "elsewhere", "dup", identifier="j-other-bot")
-        gateway.bot_mail(source, "bot-b", "two", "b2")
-        env = gateway.RealEnv(self, source)
-        env.refresh()
-        posts = len(source.posts)
-        self.assertEqual(env.read_status("bot-b", message_id("b2"))[0], 200)
-        [(name, arguments)] = self.calls_since(source, posts)
-        self.assertEqual(sorted(arguments["update"]), ["j-b1", "j-b2", "j-dup"])
-        self.assertEqual(source.keywords_of("j-other-bot"), {})
 
 
 class DuplicateCopyTests(gateway.MailCase):
@@ -218,7 +205,7 @@ class CarriedIdsServiceTests(unittest.TestCase):
     def test_the_mark_hands_the_mail_the_carried_ids_of_the_validated_rows_in_thread_order(self):
         env = self.world()
         self.assertEqual(env.read_status("bot-b", "b2@qd.invalid")[0], 200)
-        self.assertEqual(env.mail.marked, [["j-b1-copy-1", "j-b1-copy-2", "j-n1", "j-b2"]])
+        self.assertEqual(env.mail.marked, [["j-b1-copy-1", "j-b1-copy-2", "j-b2"]])
 
     def test_the_copy_shows_the_validated_rows_read_and_the_row_after_them_unread(self):
         env = self.world()
@@ -230,7 +217,7 @@ class CarriedIdsServiceTests(unittest.TestCase):
         env.mail.set_seen("b1@qd.invalid", True)
         env.refresh()
         self.assertEqual(env.read_status("bot-b", "b2@qd.invalid")[0], 200)
-        self.assertEqual(env.mail.marked, [["j-n1", "j-b2"]])
+        self.assertEqual(env.mail.marked, [["j-b2"]])
 
     def test_an_unread_row_that_carries_no_mail_id_is_502_mail_and_changes_nothing(self):
         env = R3Env(self)

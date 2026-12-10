@@ -1,7 +1,10 @@
 import json
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
+
+import lane_paths
+
+PKG = lane_paths.PKG
 
 import cards
 import live
@@ -616,7 +619,7 @@ class CardInboxTests(unittest.TestCase):
         ).encode()
 
         self.assertLess(len(encoded), 8 * 1024)
-        readme = (Path(__file__).resolve().parent.parent / "qd-web" / "README.md").read_text(encoding="utf-8")
+        readme = (PKG / "README.md").read_text(encoding="utf-8")
         self.assertIn(f"is {len(encoded)} bytes uncompressed", readme)
         for project in listing["projects"]:
             for lane in project["lanes"]:

@@ -40,7 +40,7 @@ SEGMENT = r"[A-Za-z0-9._~%-]{1,128}"
 APP_PATH = re.compile(
     rf"/|/queue|/queue/{SEGMENT}|/lanes/{SEGMENT}|/projects|/projects/{SEGMENT}"
     rf"|/projects/{SEGMENT}/pages|/projects/{SEGMENT}/pages/{SEGMENT}"
-    rf"|/projects/{SEGMENT}/artifacts/{SEGMENT}|/chat/{SEGMENT}|/mail|/mail/{SEGMENT}"
+    rf"|/projects/{SEGMENT}/artifacts/{SEGMENT}|/chat/{SEGMENT}"
     rf"|/settings|/settings/{SEGMENT}|/settings/bots/{SEGMENT}"
 )
 INLINE_SCRIPT = re.compile(rb"<script\b([^>]*)>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)

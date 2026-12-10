@@ -8,10 +8,12 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-PKG = ROOT / "qd-web"
+PKG = lane_paths.PKG
 sys.path[:0] = [str(PKG), str(ROOT), str(HERE)]
 
 import cards

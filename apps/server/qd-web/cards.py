@@ -8,7 +8,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -17,6 +17,7 @@ MAX_LIST_CARDS = 200
 MAX_LIST_PLAIN_MAIL = 20
 KEPT_SENT = 64
 QUIET_SECONDS = 3600
+ALERT_SECONDS = 60
 
 
 class CardRefused(RuntimeError):
@@ -40,12 +41,20 @@ QUOTE_SHOWN = 4000
 NAME_LIMIT = 40
 UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"})
 BOT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+RECEIPT_FEATURES = ("delivered", "answers", "attachments", "forward")
 PRODUCT_NAMES = {
     "stronkbot": "StronkBot",
     "quarterdeck": "Quarterdeck",
     "messdeck": "Messdeck",
 }
-NOTE_KEYS = frozenset({"qd", "bot", "upTo"})
+MAX_ANSWERS = 64
+MAX_ATTACHMENTS = 8
+ATTACHMENT_KEYS = frozenset({"sha256", "mime", "size", "name"})
+ORIGIN_KEYS = frozenset({"seatId", "messageId", "from", "at", "textSha256"})
+DIGEST = re.compile(r"[0-9a-f]{64}")
+MIME = re.compile(
+    r"[a-z0-9][a-z0-9.+-]{0,40}/[a-z0-9][a-z0-9.+-]{0,40}(?:; charset=utf-8)?"
+)
 LIST_NUMBER = re.compile(r"^[ \t]*\d{1,9}[.)](?=\s|$)", re.MULTILINE)
 
 
@@ -58,6 +67,14 @@ class ChatReadRefused(CardRefused):
 
 
 class ChatCursorRefused(CardRefused):
+    pass
+
+
+class ChatForwardRefused(CardRefused):
+    pass
+
+
+class ChatAttachmentRefused(CardRefused):
     pass
 
 
@@ -127,6 +144,102 @@ def next_quiet_due(
         if (waiting := _waiting_since(events)) is not None
     )
     return min((due for due in dues if due > now), default=None)
+
+
+def stamp(at: int) -> str:
+    return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def receipt_alerts(
+    events: list[dict[str, Any]],
+    marks: Mapping[str, Any],
+    tier: str,
+    since: float,
+    now: float,
+    owed: bool,
+) -> tuple[str | None, str | None, str | None, float | None]:
+    quiet = undelivered = unread = None
+    dues: list[float] = []
+    for event in events:
+        if event["from"] != "account":
+            continue
+        sent = datetime.fromisoformat(event["at"]).timestamp()
+        if sent < since:
+            continue
+        mark = marks.get(event["id"])
+        if owed and (mark is None or mark.answered_at is None):
+            owed = False
+            if sent + QUIET_SECONDS <= now:
+                quiet = event["at"]
+            else:
+                dues.append(sent + QUIET_SECONDS)
+        if mark is not None and mark.read_at is not None:
+            continue
+        delivered = None if mark is None else mark.delivered_at
+        if delivered is None:
+            if tier == "A" and undelivered is None:
+                if sent + ALERT_SECONDS <= now:
+                    undelivered = event["at"]
+                else:
+                    dues.append(sent + ALERT_SECONDS)
+        elif unread is None:
+            if delivered + ALERT_SECONDS <= now:
+                unread = stamp(delivered)
+            else:
+                dues.append(delivered + ALERT_SECONDS)
+    return quiet, undelivered, unread, min(dues, default=None)
+
+
+def chat_answers(value: Any) -> list[str] | None:
+    if (
+        not isinstance(value, list)
+        or not 1 <= len(value) <= MAX_ANSWERS
+        or any(
+            not isinstance(item, str) or not 1 <= len(item) <= 200
+            for item in value
+        )
+    ):
+        return None
+    return value
+
+
+def chat_attachments(value: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_ATTACHMENTS:
+        return None
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or set(item) != ATTACHMENT_KEYS
+            or not isinstance(item["sha256"], str)
+            or DIGEST.fullmatch(item["sha256"]) is None
+            or not isinstance(item["mime"], str)
+            or MIME.fullmatch(item["mime"]) is None
+            or type(item["size"]) is not int
+            or item["size"] < 0
+            or not isinstance(item["name"], str)
+            or not 1 <= len(item["name"]) <= 200
+            or any(unicodedata.category(mark) == "Cc" for mark in item["name"])
+        ):
+            return None
+    return value
+
+
+def chat_origin(value: Any) -> dict[str, Any] | None:
+    if (
+        not isinstance(value, dict)
+        or set(value) != ORIGIN_KEYS
+        or not isinstance(value["seatId"], str)
+        or BOT_ID.fullmatch(value["seatId"]) is None
+        or not isinstance(value["messageId"], str)
+        or not 1 <= len(value["messageId"]) <= 200
+        or value["from"] not in ("captain", "bot")
+        or not isinstance(value["at"], str)
+        or not 1 <= len(value["at"]) <= 40
+        or not isinstance(value["textSha256"], str)
+        or DIGEST.fullmatch(value["textSha256"]) is None
+    ):
+        return None
+    return value
 
 
 def display_name(bot: str, names: Mapping[str, str]) -> str | None:
@@ -309,6 +422,8 @@ class CardService:
         self._marks: dict[str, int] = {}
         self._mark_serial = 0
         self._copy_lock = threading.Lock()
+        self.receipts: Any = None
+        self._answered: set[str] = set()
 
 
     @staticmethod
@@ -615,6 +730,7 @@ class CardService:
             self._kept = [kept for kept in self._kept if kept.id not in listed]
             self._base = messages
             self._messages = [*messages, *self._kept] if self._kept else messages
+        self._settle_answers(self._messages)
         return {
             "projects": shown_projects,
             "plainMail": plain_mail[:MAX_LIST_PLAIN_MAIL],
@@ -878,7 +994,89 @@ class CardService:
             event["clientId"] = client_id
         if message.sender == self.account_name and isinstance(document.get("fresh"), bool):
             event["fresh"] = document["fresh"]
+        if message.sender == bot:
+            answers = chat_answers(document.get("answers"))
+            if answers is not None:
+                event["answers"] = answers
+        else:
+            origin = chat_origin(document.get("forwardedFrom"))
+            if origin is not None:
+                event["forwardedFrom"] = origin
+        attachments = chat_attachments(document.get("attachments"))
+        if attachments is not None:
+            event["attachments"] = attachments
         return event, document
+
+    def _settle_answers(self, messages: list[MailMessage]) -> None:
+        receipts = self.receipts
+        if receipts is None:
+            return
+        allowed = self._chat_set()
+        mine: dict[str, set[str]] = {}
+        fresh: list[tuple[str, MailMessage]] = []
+        heard: set[str] = set()
+        for message in messages:
+            if not message.subject.startswith("CHAT: "):
+                continue
+            bot = message.subject.removeprefix("CHAT: ")
+            if bot not in allowed:
+                continue
+            if message.sender == self.account_name:
+                mine.setdefault(bot, set()).add(message.id)
+            elif message.sender == bot:
+                heard.add(message.id)
+                if message.id not in self._answered:
+                    fresh.append((bot, message))
+        for bot, message in fresh:
+            event = self._chat_event(message, bot)
+            if event is None:
+                continue
+            known = mine.get(bot, ())
+            named = [item for item in event.get("answers", ()) if item in known]
+            if named:
+                receipts.advance_answers(
+                    bot,
+                    named,
+                    int(datetime.fromisoformat(message.sent).timestamp()),
+                )
+        self._answered = heard
+
+    def chat_addressed(self, bot: str, message_id: str) -> bool:
+        return bot in self._chat_set() and any(
+            message.id == message_id
+            and message.sender == self.account_name
+            and self._chat_event(message, bot) is not None
+            for message in self._messages
+        )
+
+    def chat_source(self, bot: str, message_id: Any) -> dict[str, Any] | None:
+        if bot not in self._chat_set() or not isinstance(message_id, str):
+            return None
+        return self.chat_sent(bot, message_id)
+
+    def check_chat_attachments(self, value: Any) -> list[dict[str, Any]]:
+        receipts = self.receipts
+        shown = chat_attachments(value)
+        if receipts is None or shown is None:
+            raise ChatAttachmentRefused("chat attachment is invalid")
+        for item in shown:
+            blob = receipts.blob(item["sha256"])
+            if (
+                blob is None
+                or blob.mime != item["mime"]
+                or blob.size_bytes != item["size"]
+                or not receipts.granted(item["sha256"])
+            ):
+                raise ChatAttachmentRefused("chat attachment is invalid")
+        return shown
+
+    def grant_chat_attachments(
+        self,
+        bot: str,
+        attachments: Iterable[Mapping[str, Any]],
+    ) -> None:
+        for item in attachments:
+            self.receipts.grant(f"seat:{bot}", item["sha256"])
 
     def _chat_event(
         self,
@@ -914,80 +1112,45 @@ class CardService:
         subject = f"CHAT: {bot}"
         return [message for message in messages if message.subject == subject]
 
-    @staticmethod
-    def _chat_note(message: MailMessage, bot: str) -> str | None:
-        if message.sender != bot:
-            return None
-        try:
-            document = json.loads(message.body)
-        except (ValueError, RecursionError):
-            return None
-        if (
-            not isinstance(document, dict)
-            or set(document) != NOTE_KEYS
-            or document["qd"] != "chat-seen/1"
-            or document["bot"] != bot
-            or not isinstance(document["upTo"], str)
-        ):
-            return None
-        return document["upTo"]
-
     def _chat_view(self, bot: str, mails: list[MailMessage]) -> dict[str, Any]:
         entries: list[tuple[MailMessage, dict[str, Any], dict[str, Any]]] = []
-        pending: list[tuple[int, MailMessage, str]] = []
         for message in mails:
             parsed = self._chat_parse(message, bot)
             if parsed is not None:
                 entries.append((message, *parsed))
-                continue
-            target = self._chat_note(message, bot)
-            if target is not None:
-                pending.append((len(entries), message, target))
         events = [event for _, event, _ in entries]
         index = {event["id"]: number for number, event in enumerate(events)}
         mine = [number for number, event in enumerate(events) if event["from"] == "account"]
-        theirs = [number for number, event in enumerate(events) if event["from"] == "bot"]
-        notes = [
-            (position, message, index[target])
-            for position, message, target in pending
-            if target in index and events[index[target]]["from"] == "account"
-        ]
-        reached = notes[-1][2] if notes else None
-        replied = (
-            max((number for number in mine if number < theirs[-1]), default=None)
-            if theirs
-            else None
-        )
-        seen = max(
-            (value for value in (reached, replied) if value is not None),
-            default=None,
-        )
+        receipts = self.receipts
+        enrolment = None if receipts is None else receipts.enrolment(bot)
+        marks = {} if receipts is None else receipts.chat_marks(bot)
+        seen_up_to = None
         seen_at = None
-        if seen is not None:
-            by_note = next(
-                (
-                    (position, message.sent)
-                    for position, message, target in notes
-                    if target >= seen
-                ),
-                None,
-            )
-            by_bot = next((number for number in theirs if number > seen), None)
-            if by_note is not None and (by_bot is None or by_note[0] <= by_bot):
-                seen_at = by_note[1]
-            elif by_bot is not None:
-                seen_at = events[by_bot]["at"]
+        for number in reversed(mine):
+            mark = marks.get(events[number]["id"])
+            if mark is not None and mark.read_at is not None:
+                seen_up_to = events[number]["id"]
+                seen_at = stamp(mark.read_at)
+                break
         counted = entries[mine[-1] + 1 if mine else 0:]
         first_unread = next(
             (event["id"] for message, event, _ in counted if not message.seen),
             None,
         )
-        seen_up_to = events[seen]["id"] if seen is not None else None
-        quiet = (
-            quiet_since(events, self._clock())
-            if bot in self._commanders
-            else None
-        )
+        now = self._clock()
+        undelivered = None
+        delivered_unread = None
+        if enrolment is None:
+            quiet = quiet_since(events, now) if bot in self._commanders else None
+        else:
+            quiet, undelivered, delivered_unread, _ = receipt_alerts(
+                events,
+                marks,
+                enrolment[0],
+                enrolment[1],
+                now,
+                bot in self._commanders,
+            )
         fields = [
             events[-1]["id"] if events else "",
             seen_up_to,
@@ -998,6 +1161,14 @@ class CardService:
         ]
         if quiet is not None:
             fields.append(quiet)
+        if marks or undelivered is not None or delivered_unread is not None:
+            fields.append(
+                [
+                    [identifier, mark.delivered_at, mark.read_at, mark.answered_at]
+                    for identifier, mark in sorted(marks.items())
+                ]
+            )
+            fields.append([undelivered, delivered_unread])
         digest = hashlib.sha256(
             json.dumps(fields, separators=(",", ":")).encode("ascii")
         ).hexdigest()
@@ -1005,12 +1176,14 @@ class CardService:
             "entries": entries,
             "events": events,
             "index": index,
-            "notes": notes,
+            "marks": marks,
             "seenUpTo": seen_up_to,
             "seenAt": seen_at,
             "firstUnread": first_unread,
             "unread": first_unread is not None,
             "quiet": quiet,
+            "undelivered": undelivered,
+            "deliveredUnread": delivered_unread,
             "rev": int(digest[:13], 16),
         }
 
@@ -1053,6 +1226,10 @@ class CardService:
             }
             if view["quiet"] is not None:
                 row["quiet"] = {"since": view["quiet"]}
+            if view["undelivered"] is not None:
+                row["undelivered"] = {"since": view["undelivered"]}
+            if view["deliveredUnread"] is not None:
+                row["deliveredUnread"] = {"since": view["deliveredUnread"]}
             rows.append(row)
         rows.sort(key=lambda row: row["at"], reverse=True)
         return rows
@@ -1068,26 +1245,75 @@ class CardService:
                 "unread": row["unread"],
                 "rev": row["rev"],
             }
-            if "quiet" in row:
-                shown["quiet"] = row["quiet"]
+            for alert in ("quiet", "undelivered", "deliveredUnread"):
+                if alert in row:
+                    shown[alert] = row[alert]
             rows.append(shown)
         return rows
 
     def quiet_due(self) -> float | None:
-        if not self._commanders:
+        receipts = self.receipts
+        if not self._commanders and receipts is None:
             return None
-        groups = self._chat_groups(self._chat_set() & self._commanders)
-        return next_quiet_due(
-            (
-                [
-                    event
-                    for message in mails
-                    if (event := self._chat_event(message, bot)) is not None
-                ]
-                for bot, mails in groups.items()
-            ),
-            self._clock(),
-        )
+        now = self._clock()
+        dues: list[float] = []
+        for bot, mails in self._chat_groups(self._chat_set()).items():
+            enrolment = None if receipts is None else receipts.enrolment(bot)
+            if enrolment is None and bot not in self._commanders:
+                continue
+            events = [
+                event
+                for message in mails
+                if (event := self._chat_event(message, bot)) is not None
+            ]
+            if enrolment is None:
+                due = next_quiet_due((events,), now)
+            else:
+                due = receipt_alerts(
+                    events,
+                    receipts.chat_marks(bot),
+                    enrolment[0],
+                    enrolment[1],
+                    now,
+                    bot in self._commanders,
+                )[3]
+            if due is not None:
+                dues.append(due)
+        return min(dues, default=None)
+
+    def _chat_extras(
+        self,
+        bot: str,
+        event: dict[str, Any],
+        message: dict[str, Any],
+        marks: Mapping[str, Any],
+    ) -> None:
+        receipts = self.receipts
+        if receipts is None:
+            return
+        realm = f"seat:{bot}"
+        attachments = [
+            item
+            for item in event.get("attachments", ())
+            if receipts.granted(item["sha256"], realm)
+        ]
+        if attachments:
+            message["attachments"] = attachments
+        if event["from"] != "account":
+            if "answers" in event:
+                message["answers"] = event["answers"]
+            return
+        mark = marks.get(event["id"])
+        delivered = None if mark is None else mark.delivered_at
+        read = None if mark is None else mark.read_at
+        message["receipt"] = {
+            "state": "sent" if mark is None else mark.state,
+            "sentAt": event["at"],
+            "deliveredAt": None if delivered is None else stamp(delivered),
+            "readAt": None if read is None else stamp(read),
+        }
+        if "forwardedFrom" in event:
+            message["forwardedFrom"] = event["forwardedFrom"]
 
     @staticmethod
     def _chat_message(event: dict[str, Any]) -> dict[str, Any]:
@@ -1186,6 +1412,7 @@ class CardService:
             message = self._chat_message(event)
             message["quote"] = self._quote_shown(document.get("quote"), events, index)
             message["files"] = []
+            self._chat_extras(bot, event, message, view["marks"])
             used += len(json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
             if shown and used > CHAT_PAGE_BYTES:
                 if after is not None:
@@ -1197,7 +1424,10 @@ class CardService:
         return {
             "bot": self._bot_object(bot),
             "rev": view["rev"],
-            "features": list(CHAT_FEATURES),
+            "features": [
+                *CHAT_FEATURES,
+                *(RECEIPT_FEATURES if self.receipts is not None else ()),
+            ],
             "messages": shown,
             "seenUpTo": view["seenUpTo"],
             "seenAt": view["seenAt"],
@@ -1210,7 +1440,11 @@ class CardService:
         for message in self._messages:
             if message.id == message_id:
                 event = self._chat_event(message, bot)
-                return None if event is None else self._chat_message(event)
+                if event is None:
+                    return None
+                shown = self._chat_message(event)
+                self._chat_extras(bot, event, shown, {})
+                return shown
         return None
 
     def check_chat_send(
@@ -1236,18 +1470,11 @@ class CardService:
         target = view["index"].get(up_to) if isinstance(up_to, str) else None
         if target is None or view["events"][target]["from"] != "bot":
             raise ChatReadRefused("chat read target is invalid")
-        ordered = [
-            (number * 2 + 1, message)
-            for number, (message, event, _) in enumerate(view["entries"][: target + 1])
-            if event["from"] == "bot"
+        return bot, [
+            message
+            for message, event, _ in view["entries"][: target + 1]
+            if event["from"] == "bot" and not message.seen
         ]
-        ordered += [
-            (position * 2, message)
-            for position, message, _ in view["notes"]
-            if position <= target
-        ]
-        ordered.sort(key=lambda item: item[0])
-        return bot, [message for _, message in ordered if not message.seen]
 
     def check_chat_read(self, bot: str, up_to: Any) -> tuple[str, str]:
         bot, _ = self._read_targets(bot, up_to)
@@ -1284,6 +1511,7 @@ class CardService:
         request_id: str,
         fresh: bool,
         quote: Any = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> str:
         document = {
             "qd": "chat/1",
@@ -1294,6 +1522,8 @@ class CardService:
         }
         if quote is not None:
             document["quote"] = quote
+        if extra:
+            document.update(extra)
         return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
 
     def keep_sent(
@@ -1305,12 +1535,13 @@ class CardService:
         fresh: bool,
         at: str,
         quote: Any = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         message = MailMessage(
             message_id,
             self.account_name,
             f"CHAT: {bot}",
-            self._chat_body(bot, text, request_id, fresh, quote),
+            self._chat_body(bot, text, request_id, fresh, quote, extra),
             at,
         )
         with self._copy_lock:
@@ -1326,6 +1557,7 @@ class CardService:
         request_id: str,
         *, fresh: bool = False,
         quote: Any = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> tuple[str, bool]:
         bot, request_id = self.check_chat_send(bot, text, request_id)
         if not isinstance(fresh, bool):
@@ -1333,6 +1565,6 @@ class CardService:
         return self.mail.send_chat(
             bot,
             f"CHAT: {bot}",
-            self._chat_body(bot, text, request_id, fresh, quote),
+            self._chat_body(bot, text, request_id, fresh, quote, extra),
             f"chat:{bot}:{request_id}",
         )

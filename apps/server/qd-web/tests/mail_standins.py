@@ -8,9 +8,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 
-HERE = Path(__file__).resolve().parent
+HERE = lane_paths.HERE
 BASE = Path(os.environ.get("QD_WEB_BASE") or HERE.parent / "golive" / "api-cards-v1" / "app")
 for part in (
     "captain-app",

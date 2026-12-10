@@ -6,9 +6,11 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import mail_gateway

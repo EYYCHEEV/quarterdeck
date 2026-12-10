@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import application
@@ -85,20 +87,6 @@ class Updates:
         yield 'id: 1\nevent: refresh\ndata: {"cards":true,"chats":true,"mail":true}\n\n'
 
 
-class Mail:
-    def __init__(self, gate):
-        self.gate = gate
-        self.calls = []
-        self.error = None
-
-    def handle(self, request, path):
-        self.calls.append((request.method, path))
-        self.gate.authenticate(request)
-        if self.error is not None:
-            raise self.error
-        return application.CardApplication._response(200, {"threads": [], "path": path})
-
-
 def request(method, path, payload=None, *, headers=None, body=None):
     sent = {} if headers is None else dict(headers)
     data = bytearray(b"" if body is None else body)
@@ -123,9 +111,7 @@ class WebCase(unittest.TestCase):
         self.service = Service()
         self.cards = application.CardApplication(self.gate, self.service, Updates(), clock=lambda: 1_700_000_000.0)
         self.bundle = bundle.Bundle.load(str(root))
-        self.mail = Mail(self.gate)
-        self.web = webapp.QdWeb(self.cards, self.bundle, mail=self.mail)
-        self.bare = webapp.QdWeb(self.cards, self.bundle)
+        self.web = webapp.QdWeb(self.cards, self.bundle)
 
     def body(self, response):
         return json.loads(response.body)
@@ -206,7 +192,7 @@ class ContractRouteTests(WebCase):
         self.assertEqual(header(response, "Content-Length"), "0")
 
     def test_a_query_on_an_api_path_is_400_before_any_session_check(self):
-        for method, path in (("GET", "/captain/cards?x=1"), ("GET", "/captain/cards/bot-a-1?x=1"), ("POST", "/captain/cards/bot-a-1/answer?x=1"), ("GET", "/captain/mail?x=1"), ("GET", "/captain/events?x=1")):
+        for method, path in (("GET", "/captain/cards?x=1"), ("GET", "/captain/cards/bot-a-1?x=1"), ("POST", "/captain/cards/bot-a-1/answer?x=1"), ("GET", "/captain/events?x=1")):
             with self.subTest(path=path):
                 self.gate.calls.clear()
                 response = self.web.handle(request(method, path, {"rev": 1, "pick": "A", "note": "", "csrf": "t"} if method == "POST" else None))
@@ -284,11 +270,11 @@ class ChatRedirectTests(WebCase):
 
 class RefusalRuleTests(WebCase):
     def test_every_other_path_is_404_for_get_and_post(self):
-        paths = ("/nope", "/captain", "/captain/", "/captain/nothing", "/captain/cards/", "/captain/cards/bot-a-1/other", "/captain/cards/a/b/c", "/captain/login", "/captain/oidc/callback", "/captain/step-up", "/captain/logout", "/captain/events/x", "/captain/mail/a/b", "/captain/mail/", "/index.html.bak")
+        paths = ("/nope", "/captain", "/captain/", "/captain/nothing", "/captain/cards/", "/captain/cards/bot-a-1/other", "/captain/cards/a/b/c", "/captain/login", "/captain/oidc/callback", "/captain/step-up", "/captain/logout", "/captain/events/x", "/captain/mail", "/captain/mail/MT-1", "/captain/mail/a/b", "/captain/mail/", "/index.html.bak")
         for path in paths:
             for method in ("GET", "POST"):
                 with self.subTest(path=path, method=method):
-                    response = self.bare.handle(request(method, path))
+                    response = self.web.handle(request(method, path))
                     self.assertEqual((response.status, self.body(response)), (404, {"error": "not found"}))
 
     def test_every_other_method_on_a_known_path_is_405_with_the_allowed_methods(self):
@@ -298,8 +284,6 @@ class RefusalRuleTests(WebCase):
             "/captain/cards/bot-a-1/answer": "POST",
             "/captain/cards/bot-a-1/comments": "POST",
             "/captain/events": "GET",
-            "/captain/mail": "GET",
-            "/captain/mail/MT-1": "GET",
             "/captain/chat": "GET",
             "/": "GET, HEAD",
             "/app.css": "GET, HEAD",
@@ -352,7 +336,7 @@ class RefusalRuleTests(WebCase):
 
 class StaticRouteTests(WebCase):
     def test_the_root_and_the_app_pages_serve_index_html_without_a_session(self):
-        for path in ("/", "/index.html", "/queue", "/queue/bot-a-1", "/lanes/Fleet", "/projects", "/projects/Fleet", "/projects/Fleet/pages", "/projects/Fleet/pages/PG-1", "/projects/Fleet/artifacts/AR-1", "/chat/bot-a", "/mail", "/mail/MT-1", "/settings", "/settings/general", "/settings/bots/bot-a"):
+        for path in ("/", "/index.html", "/queue", "/queue/bot-a-1", "/lanes/Fleet", "/projects", "/projects/Fleet", "/projects/Fleet/pages", "/projects/Fleet/pages/PG-1", "/projects/Fleet/artifacts/AR-1", "/chat/bot-a", "/settings", "/settings/general", "/settings/bots/bot-a"):
             with self.subTest(path=path):
                 response = self.web.handle(request("GET", path))
                 self.assertEqual((response.status, response.body), (200, INDEX))
@@ -374,55 +358,12 @@ class StaticRouteTests(WebCase):
         self.assertEqual(header(head, "ETag"), header(get, "ETag"))
 
     def test_an_unknown_file_or_app_path_is_404(self):
-        for path in ("/missing.js", "/queue/", "/queue/a/b", "/lanes", "/projects/Fleet/other", "/chat", "/mail/a/b", "/%61pp.js", "/app.js/"):
+        for path in ("/missing.js", "/queue/", "/queue/a/b", "/lanes", "/projects/Fleet/other", "/chat", "/mail", "/mail/MT-1", "/mail/a/b", "/%61pp.js", "/app.js/"):
             with self.subTest(path=path):
                 self.assertEqual(self.web.handle(request("GET", path)).status, 404)
 
     def test_a_query_on_a_static_path_is_ignored(self):
         self.assertEqual(self.web.handle(request("GET", "/app.js?v=1")).body, FILES["app.js"])
-
-
-class MailMountTests(WebCase):
-    def test_the_mail_list_and_one_thread_reach_the_mail_module(self):
-        for path in ("/captain/mail", "/captain/mail/MT-1"):
-            with self.subTest(path=path):
-                response = self.web.handle(request("GET", path))
-                self.assertEqual((response.status, self.body(response)["path"]), (200, path))
-        self.assertEqual(self.mail.calls, [("GET", "/captain/mail"), ("GET", "/captain/mail/MT-1")])
-        self.assertEqual(len(self.gate.calls), 2)
-
-    def test_without_the_module_mail_is_a_plain_404(self):
-        for path in ("/captain/mail", "/captain/mail/MT-1"):
-            with self.subTest(path=path):
-                self.assertEqual(self.bare.handle(request("GET", path)).status, 404)
-
-    def test_a_segment_that_is_too_long_or_not_printable_is_400_before_the_module(self):
-        for tail in ("a" * 129, "a b", "caf\u00e9", "a\tb"):
-            with self.subTest(tail=tail):
-                self.assertEqual(self.web.handle(request("GET", "/captain/mail/" + tail)).status, 400)
-        self.assertEqual(self.mail.calls, [])
-
-    def test_a_segment_of_128_printable_characters_reaches_the_module(self):
-        self.assertEqual(self.web.handle(request("GET", "/captain/mail/" + "a" * 128)).status, 200)
-
-    def test_the_mail_module_errors_map_to_the_shared_statuses(self):
-        cases = (
-            (application.NotFound("no thread"), 404, {"error": "not found"}),
-            (cards.CardRefused("bad ref"), 400, {"error": "request refused"}),
-            (application.AuthenticationRequired("none"), 401, {"error": "sign in required"}),
-            (approval_security.ApprovalRefused("no"), 403, {"error": "request refused"}),
-            (approval_security.ApprovalRateLimited("slow"), 429, {"error": "request refused"}),
-            (RuntimeError("mail server down"), 503, {"error": "request unavailable"}),
-        )
-        for error, status, payload in cases:
-            with self.subTest(error=type(error).__name__):
-                self.mail.error = error
-                response = self.web.handle(request("GET", "/captain/mail"))
-                self.assertEqual((response.status, self.body(response)), (status, payload))
-
-    def test_the_session_refusal_is_the_gates_even_before_the_module_works(self):
-        self.gate.refuse = approval_security.ApprovalRefused("refused")
-        self.assertEqual(self.web.handle(request("GET", "/captain/mail")).status, 403)
 
 
 class ErrorTextTests(WebCase):

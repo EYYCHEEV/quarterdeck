@@ -18,9 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import application
@@ -420,7 +422,7 @@ class ChatThreadTests(unittest.TestCase):
         self.fill(env, 3)
         body = self.thread(env, "bot=bot-b")
         self.assertEqual(set(body), {"bot", "rev", "features", "messages", "seenUpTo", "seenAt", "working", "firstUnread", "older"})
-        self.assertEqual((body["bot"], body["seenUpTo"], body["seenAt"], body["working"]), ({"id": "bot-b", "name": "Bot B"}, "m001@qd.invalid", stamp(2), None))
+        self.assertEqual((body["bot"], body["seenUpTo"], body["seenAt"], body["working"]), ({"id": "bot-b", "name": "Bot B"}, None, None, None))
 
     def test_a_message_has_exactly_id_from_text_at_refs_and_a_client_id_only_when_the_mail_had_one(self):
         env = Env(self)
@@ -1318,7 +1320,7 @@ class RuntimeKeyTests(unittest.TestCase):
                     server.load_runtime_config(self.config(chatBotsPath=value))
 
     def test_the_runtime_config_still_has_the_old_positional_shape(self):
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", "/site", "/state")
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", "/site")
         self.assertIsNone(config.chat_bots_path)
 
 
@@ -1334,7 +1336,7 @@ class AssembleTests(unittest.TestCase):
         write_bots(bots, ("bot-b",), at=int(time.time()))
         mail = Mail()
         mail.bot_says("bot-b", "hello", 3)
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), None, str(bots))
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), str(bots))
         gate = Gate()
 
         class State:
@@ -1344,8 +1346,7 @@ class AssembleTests(unittest.TestCase):
             def token(self):
                 return "t"
 
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            app, updates = server.assemble(config, mailbox=mail, checker=Checker(), gate=gate, state=State(), clock=lambda: BASE_TIME)
+        app, updates = server.assemble(config, mailbox=mail, checker=Checker(), gate=gate, state=State(), clock=lambda: BASE_TIME)
         updates.check_once()
         status, rows = answer(app.handle(request("GET", "/captain/api/chats")))
         self.assertEqual((status, sorted(row["bot"]["id"] for row in rows)), (200, [STEWARD, "bot-b"]))
@@ -1359,7 +1360,7 @@ class AssembleTests(unittest.TestCase):
         site.mkdir()
         for name, data in FILES.items():
             (site / name).write_bytes(data)
-        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site), None)
+        config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", "/a", str(site))
 
         class State:
             def run(self, refresh):
@@ -1368,8 +1369,7 @@ class AssembleTests(unittest.TestCase):
             def token(self):
                 return "t"
 
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            app, updates = server.assemble(config, mailbox=Mail(), checker=Checker(), gate=Gate(), state=State(), clock=lambda: BASE_TIME)
+        app, updates = server.assemble(config, mailbox=Mail(), checker=Checker(), gate=Gate(), state=State(), clock=lambda: BASE_TIME)
         updates.check_once()
         self.assertEqual([row["bot"]["id"] for row in answer(app.handle(request("GET", "/captain/api/chats")))[1]], [STEWARD])
 

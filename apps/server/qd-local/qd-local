@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+import sys
+
+import localmain
+
+if __name__ == "__main__":
+    sys.exit(localmain.main())

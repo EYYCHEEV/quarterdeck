@@ -3,9 +3,12 @@ import threading
 import unittest
 from types import SimpleNamespace
 
+import lane_paths
 import mail_gateway
 import qd_jmap
 from test_chat_server import ACCOUNT, BASE_TIME, STEWARD, Env, answer
+
+PKG = lane_paths.PKG
 
 
 class ConcurrentSentMail:

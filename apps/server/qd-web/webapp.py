@@ -14,17 +14,12 @@ import cards
 PRINTABLE = re.compile(r"[\x21-\x7e]+")
 CARD_PATH = re.compile(r"/captain/cards/[^/]+")
 CARD_POST_PATH = re.compile(r"/captain/cards/[^/]+/(?:answer|comments)")
-MAIL_PATH = re.compile(r"/captain/mail(?:/[^/]+)?")
-MAIL_SEGMENT = re.compile(r"[\x21-\x7e]{1,128}")
 EVENTS_PATH = "/captain/events"
-MAIL_PREFIX = "/captain/mail/"
 CHATS_PATH = "/captain/api/chats"
 CHAT_PATH = "/captain/api/chat"
 CHAT_READ_PATH = "/captain/api/chat/read"
-
-
-class MailRoutes(Protocol):
-    def handle(self, request: approval_app.Request, path: str) -> approval_app.Response: ...
+CHAT_SEAT_PATH = re.compile(r"/captain/api/chat/[a-z][a-z0-9-]{0,31}")
+CHAT_SEAT_POST = re.compile(r"/captain/api/chat/[a-z][a-z0-9-]{0,31}/(?:send|forward)")
 
 
 class ChatRoutes(Protocol):
@@ -33,19 +28,31 @@ class ChatRoutes(Protocol):
     def large_body_refusal(self, request: approval_app.Request) -> approval_app.Response | None: ...
 
 
+class HostedRoutes(Protocol):
+    def allowed(self, path: str) -> str | None: ...
+
+    def handle(self, request: approval_app.Request, path: str) -> approval_app.Response: ...
+
+    def intercept(self, handler: object) -> bool: ...
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
 class QdWeb:
     def __init__(
         self,
         cards_app: application.CardApplication,
         site: bundle.Bundle,
         *,
-        mail: MailRoutes | None = None,
         chat: ChatRoutes | None = None,
+        v2: HostedRoutes | None = None,
     ) -> None:
         self._cards = cards_app
         self._site = site
-        self._mail = mail
         self._chat = chat
+        self.v2 = v2
 
     def _route(self, path: str) -> tuple[str, str] | None:
         if path == "/captain/cards":
@@ -60,8 +67,13 @@ class QdWeb:
             return "chat-api", "GET, POST"
         if self._chat is not None and path == CHAT_READ_PATH:
             return "chat-api", "POST"
-        if self._mail is not None and MAIL_PATH.fullmatch(path) is not None:
-            return "mail", "GET"
+        if self._chat is not None and CHAT_SEAT_PATH.fullmatch(path) is not None:
+            return "chat-api", "GET"
+        if self._chat is not None and CHAT_SEAT_POST.fullmatch(path) is not None:
+            return "chat-api", "POST"
+        hosted = None if self.v2 is None else self.v2.allowed(path)
+        if hosted is not None:
+            return "v2", hosted
         if CARD_POST_PATH.fullmatch(path) is not None:
             return "card-post", "POST"
         if CARD_PATH.fullmatch(path) is not None:
@@ -80,11 +92,6 @@ class QdWeb:
         last_event_id: str | None,
     ) -> application.StreamResponse:
         return self._cards.open_events(request, last_event_id=last_event_id)
-
-    def _mail_answer(self, request: approval_app.Request, path: str) -> approval_app.Response:
-        if path != "/captain/mail" and MAIL_SEGMENT.fullmatch(path.removeprefix(MAIL_PREFIX)) is None:
-            raise cards.CardRefused("mail reference is invalid")
-        return self._mail.handle(request, path)
 
     def large_body_refusal(self, request: approval_app.Request) -> approval_app.Response | None:
         if self._chat is None:
@@ -116,10 +123,10 @@ class QdWeb:
                 return self._chat.handle(request, parsed.path)
             if parsed.query:
                 raise cards.CardRefused("card query is invalid")
+            if kind == "v2":
+                return self.v2.handle(request, parsed.path)
             if kind == "events":
                 raise application.NotFound("events are served by the stream")
-            if kind == "mail":
-                return self._mail_answer(request, parsed.path)
             return self._cards.handle(request)
         except Exception as error:
             return application.CardApplication._failure(error)

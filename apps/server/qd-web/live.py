@@ -43,6 +43,7 @@ class LiveUpdates:
         self._condition = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._publishing = threading.Lock()
 
     def check_once(self) -> bool:
         if self._gate is None:
@@ -55,6 +56,10 @@ class LiveUpdates:
         return False
 
     def _publish(self, payload: dict[str, Any]) -> bool:
+        with self._publishing:
+            return self._publish_now(payload)
+
+    def _publish_now(self, payload: dict[str, Any]) -> bool:
         if self._due is not None:
             self._due_at = self._due()
         state = {
@@ -91,6 +96,15 @@ class LiveUpdates:
         with self._condition:
             return self._payload
 
+    def bump(self) -> int:
+        with self._condition:
+            self.version += 1
+            self._condition.notify_all()
+            return self.version
+
+    def republish(self) -> bool:
+        with self._publishing:
+            return self._publish_now(self._payload)
 
     def events(self, *, after: int) -> Iterator[str]:
         if not isinstance(after, int) or isinstance(after, bool) or after < 0:

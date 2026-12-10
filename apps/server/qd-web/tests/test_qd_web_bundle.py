@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import approval_app
@@ -156,8 +158,8 @@ class WhatIsServedTests(Folder):
 
     def test_the_app_paths_serve_index_html_and_nothing_else_does(self):
         site = self.load()
-        yes = ("/", "/queue", "/queue/bot-a-1", "/lanes/Fleet", "/projects", "/projects/Fleet", "/projects/Fleet/pages", "/projects/Fleet/pages/PG-1", "/projects/Fleet/artifacts/AR-1", "/chat/bot-a", "/mail", "/mail/MT-1", "/queue/a%20b", "/queue/MT-1.2", "/settings", "/settings/general", "/settings/bots", "/settings/bots/bot-a")
-        no = ("/queue/", "/queue/a/b", "/lanes", "/lanes/", "/projects/", "/projects/Fleet/", "/projects/Fleet/other", "/projects/Fleet/pages/a/b", "/chat", "/mail/", "/settings/", "/settings/a/b", "/settings/bots/", "/settings/other/bot-a", "/settings/bots/a/b", "/captain", "/captain/cards", "/queue/" + "a" * 200, "/queue/a b", "/index", "/login", "/about")
+        yes = ("/", "/queue", "/queue/bot-a-1", "/lanes/Fleet", "/projects", "/projects/Fleet", "/projects/Fleet/pages", "/projects/Fleet/pages/PG-1", "/projects/Fleet/artifacts/AR-1", "/chat/bot-a", "/queue/a%20b", "/queue/MT-1.2", "/settings", "/settings/general", "/settings/bots", "/settings/bots/bot-a")
+        no = ("/queue/", "/queue/a/b", "/lanes", "/lanes/", "/projects/", "/projects/Fleet/", "/projects/Fleet/other", "/projects/Fleet/pages/a/b", "/chat", "/mail", "/mail/MT-1", "/mail/", "/settings/", "/settings/a/b", "/settings/bots/", "/settings/other/bot-a", "/settings/bots/a/b", "/captain", "/captain/cards", "/queue/" + "a" * 200, "/queue/a b", "/index", "/login", "/about")
         for path in yes:
             with self.subTest(path=path):
                 self.assertTrue(site.has(path))
@@ -201,7 +203,7 @@ class HeaderTests(Folder):
 
     def test_index_html_is_no_store_and_has_no_etag(self):
         site = self.load()
-        for path in ("/", "/index.html", "/queue", "/mail/MT-1"):
+        for path in ("/", "/index.html", "/queue", "/chat/bot-a"):
             with self.subTest(path=path):
                 response = site.serve(request("GET", path))
                 self.assertEqual(header(response, "Cache-Control"), "no-store")

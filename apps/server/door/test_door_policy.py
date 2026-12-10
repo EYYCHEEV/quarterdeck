@@ -19,7 +19,7 @@ class DoorPolicyTests(unittest.TestCase):
             "caddy_public_https": 1,
             "stalwart_public": 0,
             "bot_permissions": 10,
-            "public_routes": 20,
+            "public_routes": 26,
         })
         self.assertEqual(
             policy["publicUrl"],
@@ -254,6 +254,188 @@ class DoorPolicyTests(unittest.TestCase):
                     policy,
                     chat_block=unsafe,
                     enable_chat=True,
+                )
+
+    def test_bot_routes_reach_qd_web_with_exact_methods_paths_and_body_limits(self):
+        policy = door_policy.load_policy(POLICY)
+        expected = [
+            ("bot_chat_receipt", "POST", "/bot/chat/receipt", "1MiB"),
+            ("bot_fleet_snapshot", "POST", "/bot/fleet/snapshot", "1MiB"),
+            ("bot_fleet_commands", "GET", "/bot/fleet/commands", None),
+            ("bot_fleet_answer_receipt", "POST", "/bot/fleet/answer-receipt", "1MiB"),
+            ("bot_media_upload", "POST", "/bot/media", "20MiB"),
+            ("bot_media_head", "HEAD", "/bot/media/*", None),
+        ]
+        routes = policy["frontProxy"]["routes"]
+        self.assertEqual(
+            [
+                (
+                    route["matcher"],
+                    " ".join(route["methods"]),
+                    route["path"],
+                    route.get("maxBody"),
+                )
+                for route in routes
+                if route["upstream"] == "qd-web"
+            ],
+            expected,
+        )
+        self.assertEqual(
+            [route["upstream"] for route in routes[-6:]],
+            ["qd-web"] * 6,
+        )
+        self.assertEqual(door_policy.QD_WEB_UPSTREAM, "qd-web:8080")
+        self.assertNotIn("qd-web", policy["deployment"]["endpoints"])
+
+        caddyfile = door_policy.build_caddyfile(policy)
+        self.assertEqual(caddyfile.count("reverse_proxy qd-web:8080 {"), 6)
+        for matcher, method, path, limit in expected:
+            body = [] if limit is None else [
+                "            request_body {",
+                f"                max_size {limit}",
+                "            }",
+            ]
+            rendered = "\n".join([
+                f"        @{matcher} {{",
+                f"            method {method}",
+                f"            path {path}",
+                "        }",
+                f"        handle @{matcher} {{",
+                *body,
+                "            reverse_proxy qd-web:8080 {",
+                "                header_up X-Forwarded-For {remote_host}",
+                "                header_up X-Forwarded-Proto https",
+                f"                header_up X-Forwarded-Host {policy['hostname']}",
+                "            }",
+                "        }",
+                "",
+            ])
+            with self.subTest(matcher=matcher):
+                self.assertEqual(caddyfile.count(rendered), 1)
+
+    def test_bot_media_upload_is_the_only_20_mib_route(self):
+        policy = door_policy.load_policy(POLICY)
+        self.assertEqual(
+            [
+                route["path"]
+                for route in policy["frontProxy"]["routes"]
+                if route.get("maxBody") == "20MiB"
+            ],
+            ["/bot/media"],
+        )
+        for caddyfile in (
+            door_policy.build_caddyfile(policy),
+            door_policy.build_caddyfile(
+                policy,
+                chat_block=door_policy.load_chat_block(CHAT_BLOCK),
+                enable_chat=True,
+            ),
+        ):
+            self.assertEqual(caddyfile.count("max_size 20MiB"), 1)
+            self.assertEqual(caddyfile.count("max_size 1MiB"), 3)
+
+    def test_head_of_one_media_object_renders_as_the_only_wildcard_path(self):
+        policy = door_policy.load_policy(POLICY)
+        caddyfile = door_policy.build_caddyfile(policy)
+        self.assertIn(
+            "        @bot_media_head {\n"
+            "            method HEAD\n"
+            "            path /bot/media/*\n"
+            "        }\n",
+            caddyfile,
+        )
+        self.assertEqual(
+            [
+                route["path"]
+                for route in policy["frontProxy"]["routes"]
+                if "*" in route["path"]
+            ],
+            ["/bot/media/*"],
+        )
+        self.assertNotIn("path /bot/*", caddyfile)
+        known = next(
+            line
+            for line in caddyfile.splitlines()
+            if line.startswith("            path /.well-known/jmap ")
+        )
+        self.assertIn(" /bot/media /bot/media/*", known)
+
+    def test_a_policy_without_the_bot_routes_or_with_a_mail_path_is_refused(self):
+        original = door_policy.load_policy(POLICY)
+        paths = [route["path"] for route in original["frontProxy"]["routes"]]
+        self.assertEqual(
+            [
+                path
+                for path in paths
+                if path == "/mail" or path.startswith(("/mail/", "/captain/mail"))
+            ],
+            [],
+        )
+
+        def route(value, matcher):
+            return next(
+                entry
+                for entry in value["frontProxy"]["routes"]
+                if entry["matcher"] == matcher
+            )
+
+        def added(path):
+            return lambda value: value["frontProxy"]["routes"].append({
+                "matcher": "extra",
+                "methods": ["GET"],
+                "path": path,
+                "upstream": "qd-web",
+                "reason": "extra",
+            })
+
+        changes = {
+            "no bot routes": lambda value: value["frontProxy"].update(
+                routes=[
+                    entry
+                    for entry in value["frontProxy"]["routes"]
+                    if entry["upstream"] != "qd-web"
+                ]
+            ),
+            "one bot route missing": lambda value: value["frontProxy"][
+                "routes"
+            ].remove(route(value, "bot_fleet_commands")),
+            "larger receipt": lambda value: route(
+                value, "bot_chat_receipt"
+            ).update(maxBody="20MiB"),
+            "larger snapshot": lambda value: route(
+                value, "bot_fleet_snapshot"
+            ).update(maxBody="2MiB"),
+            "smaller media": lambda value: route(
+                value, "bot_media_upload"
+            ).update(maxBody="1MiB"),
+            "unbounded media": lambda value: route(
+                value, "bot_media_upload"
+            ).pop("maxBody"),
+            "media read": lambda value: route(
+                value, "bot_media_head"
+            ).update(methods=["GET", "HEAD"]),
+            "other upstream": lambda value: route(
+                value, "bot_fleet_answer_receipt"
+            ).update(upstream="approval"),
+            "every bot path": added("/bot/*"),
+            "mail list": added("/captain/mail"),
+            "mail thread": added("/captain/mail/*"),
+            "mail page": added("/mail"),
+            "mail thread page": added("/mail/*"),
+        }
+        for name, change in changes.items():
+            unsafe = copy.deepcopy(original)
+            change(unsafe)
+            with self.subTest(name=name):
+                self.assertRaises(
+                    door_policy.PolicyError,
+                    door_policy.validate_policy,
+                    unsafe,
+                )
+                self.assertRaises(
+                    door_policy.PolicyError,
+                    door_policy.build_caddyfile,
+                    unsafe,
                 )
 
     def test_client_failures_ban_the_client_and_never_caddy(self):

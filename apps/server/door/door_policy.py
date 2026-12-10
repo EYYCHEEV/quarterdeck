@@ -173,6 +173,52 @@ EXPECTED_ROUTES = [
         "maxBody": "8KB",
         "reason": "The Captain destroys the current browser session",
     },
+    {
+        "matcher": "bot_chat_receipt",
+        "methods": ["POST"],
+        "path": "/bot/chat/receipt",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A bot reports chat messages as delivered or read",
+    },
+    {
+        "matcher": "bot_fleet_snapshot",
+        "methods": ["POST"],
+        "path": "/bot/fleet/snapshot",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A fleet machine posts one bounded fleet snapshot",
+    },
+    {
+        "matcher": "bot_fleet_commands",
+        "methods": ["GET"],
+        "path": "/bot/fleet/commands",
+        "upstream": "qd-web",
+        "reason": "A fleet machine holds the stream of signed commands",
+    },
+    {
+        "matcher": "bot_fleet_answer_receipt",
+        "methods": ["POST"],
+        "path": "/bot/fleet/answer-receipt",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A fleet machine reports the outcome of one answer",
+    },
+    {
+        "matcher": "bot_media_upload",
+        "methods": ["POST"],
+        "path": "/bot/media",
+        "upstream": "qd-web",
+        "maxBody": "20MiB",
+        "reason": "A bot streams one media object of at most 20 MiB",
+    },
+    {
+        "matcher": "bot_media_head",
+        "methods": ["HEAD"],
+        "path": "/bot/media/*",
+        "upstream": "qd-web",
+        "reason": "A bot asks whether its realm already holds one media object",
+    },
 ]
 EXPECTED_CHAT_ROUTES = [
     {
@@ -201,6 +247,8 @@ EXPECTED_CHAT_ROUTES = [
         "paths": ["/captain/events"],
     },
 ]
+
+QD_WEB_UPSTREAM = "qd-web:8080"
 
 EXPECTED_CHAT_BLOCK = {
     "format": 1,
@@ -830,6 +878,7 @@ def build_caddyfile(
         name: endpoint_address(policy, name)
         for name in ("stalwart", "join", "approval")
     }
+    upstreams["qd-web"] = QD_WEB_UPSTREAM
     lines = [
         "{",
         "    auto_https disable_redirects",

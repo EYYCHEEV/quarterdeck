@@ -356,7 +356,7 @@ class MoveB2Test(unittest.TestCase):
             self.assertEqual(result.stderr, "")
             self.assertEqual(result.stdout, "missing node: captain-app test_chat_bubbles, test_chat_chime, test_chat_page, test_chat_windowing require it\n")
 
-    def test_scan_exceptions_cover_only_the_six_exact_digest_fields(self):
+    def test_scan_exceptions_cover_only_the_five_exact_digest_fields(self):
         path = HERE / "gitleaks.toml"
         self.assertTrue(path.is_file())
         config = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -364,7 +364,7 @@ class MoveB2Test(unittest.TestCase):
         self.assertEqual(config["extend"], {"useDefault": True})
         expected = {
             r"^deploy/captain-app/package-manifest\.json$": ("auth_bridge.py", "captain_auth.py"),
-            r"^deploy/qd-web/package-manifest\.json$": ("auth_bridge.py", "chat_api.py", "mail_api.py"),
+            r"^deploy/qd-web/package-manifest\.json$": ("auth_bridge.py", "chat_api.py"),
             r"^deploy/containers/test_layout\.py$": ("first_start/password_file.py",),
         }
         self.assertEqual(len(config["allowlists"]), 3)
@@ -396,11 +396,11 @@ class MoveB2Test(unittest.TestCase):
                     self.assertIsNone(re.fullmatch(pattern, changed))
         self.assertEqual(seen, set(expected))
 
-    def test_six_real_fields_match_gitleaks_line_shapes_and_fail_closed(self):
+    def test_five_real_fields_match_gitleaks_line_shapes_and_fail_closed(self):
         config = tomllib.loads((HERE / "gitleaks.toml").read_text(encoding="utf-8"))
         fields = {
             "deploy/captain-app/package-manifest.json": ("auth_bridge.py", "captain_auth.py"),
-            "deploy/qd-web/package-manifest.json": ("auth_bridge.py", "chat_api.py", "mail_api.py"),
+            "deploy/qd-web/package-manifest.json": ("auth_bridge.py", "chat_api.py"),
             "deploy/containers/test_layout.py": ("first_start/password_file.py",),
         }
         for filename, names in fields.items():

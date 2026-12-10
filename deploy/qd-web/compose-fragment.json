@@ -11,7 +11,9 @@
       "environment": {
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
-        "PYTHONPATH": "/opt/quarterdeck/qd-web"
+        "PYTHONPATH": "/opt/quarterdeck/qd-web",
+        "QD_SIGNING_KEY_FILE": "/run/quarterdeck-qd-web-signing/ed25519.key",
+        "QD_SIGNING_KEY_ID": "qd-web-1"
       },
       "read_only": true,
       "cap_drop": ["ALL"],
@@ -20,9 +22,9 @@
       "restart": "unless-stopped",
       "stop_grace_period": "30s",
       "pids_limit": 96,
-      "mem_limit": "384m",
-      "memswap_limit": "384m",
-      "cpus": "0.75",
+      "mem_limit": "1g",
+      "memswap_limit": "1g",
+      "cpus": "1.5",
       "ulimits": {"nofile": {"soft": 1024, "hard": 1024}},
       "tmpfs": ["/tmp:rw,nosuid,nodev,noexec,size=32m", "/run:rw,nosuid,nodev,noexec,size=8m"],
       "networks": {"service": {}},
@@ -32,7 +34,8 @@
         "${QD_ROOT}/secrets/captain-mail-key:/run/quarterdeck-captain-mail:ro",
         "${QD_ROOT}/volumes/captain-state:/var/lib/quarterdeck-captain:ro",
         "${QD_ROOT}/volumes/qd-web-state:/var/lib/quarterdeck-qd-web:rw",
-        "${QD_ROOT}/volumes/qd-auth:/run/quarterdeck-qd-auth:ro"
+        "${QD_ROOT}/volumes/qd-auth:/run/quarterdeck-qd-auth:ro",
+        "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:ro"
       ],
       "logging": {"driver": "json-file", "options": {"max-size": "5m", "max-file": "3"}}
     }

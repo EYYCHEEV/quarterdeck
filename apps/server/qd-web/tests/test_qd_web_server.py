@@ -7,23 +7,22 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import lane_paths
+
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
-import application
 import auth_bridge
 import bundle
 import checker_adapter
 import mail_gateway
 import mailstate
-import mounts
 import server
 from test_cards import FakeMail, FixtureChecker, card, message
 
@@ -64,19 +63,18 @@ class ConfigTests(Folder):
         config = server.load_runtime_config(self.write_config(config_document()))
         self.assertEqual(config.port, 8080)
         self.assertEqual(config.bundle_dir, "/opt/quarterdeck/qd-web/static")
-        self.assertIsNone(config.mail_state_path)
         self.assertEqual(config.auth_socket, "/run/quarterdeck-qd-auth/auth.sock")
 
     def test_the_optional_keys_are_read(self):
-        config = server.load_runtime_config(self.write_config(config_document(bundleDir="/srv/site", mailStatePath="/var/lib/quarterdeck-qd-web/mail-threads.json")))
-        self.assertEqual((config.bundle_dir, config.mail_state_path), ("/srv/site", "/var/lib/quarterdeck-qd-web/mail-threads.json"))
+        config = server.load_runtime_config(self.write_config(config_document(bundleDir="/srv/site", chatBotsPath="/var/lib/quarterdeck-qd-web/chat-bots.json")))
+        self.assertEqual((config.bundle_dir, config.chat_bots_path), ("/srv/site", "/var/lib/quarterdeck-qd-web/chat-bots.json"))
 
     def test_every_bad_document_is_refused(self):
         required = list(config_document())
         bad = [config_document(format=2), config_document(bindPort=8081), config_document(chatBots=[]), config_document(extra=1)]
         bad += [{key: value for key, value in config_document().items() if key != missing} for missing in required]
         bad += [config_document(keyPath="relative"), config_document(registryPath="relative"), config_document(keyReadbackPath="relative"), config_document(authSocket="relative")]
-        bad += [config_document(bundleDir="relative"), config_document(mailStatePath="relative"), config_document(bundleDir=""), config_document(mailStatePath=""), config_document(bundleDir=5), config_document(mailStatePath=None), config_document(jmapSessionUrl=""), config_document(keyPath="/a\0b")]
+        bad += [config_document(bundleDir="relative"), config_document(chatBotsPath="relative"), config_document(bundleDir=""), config_document(chatBotsPath=""), config_document(bundleDir=5), config_document(mailStatePath="/var/lib/quarterdeck-qd-web/mail-threads.json"), config_document(jmapSessionUrl=""), config_document(keyPath="/a\0b")]
         bad += [[], "text", 5, None]
         for document in bad:
             with self.subTest(document=str(document)[:60]):
@@ -100,70 +98,6 @@ class ConfigTests(Folder):
             server.load_runtime_config(self.write_config(config_document(keyPath="relative-secret-name")))
         except RuntimeError as error:
             self.assertNotIn("relative-secret-name", str(error))
-
-
-class MailMountTests(Folder):
-    def module(self, **members):
-        module = types.ModuleType("mail_api")
-        for name, value in members.items():
-            setattr(module, name, value)
-        return module
-
-    def test_without_the_module_nothing_is_mounted(self):
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            self.assertIsNone(mounts.load_mail(object(), object(), lambda: 0.0, None, lambda: None))
-            self.assertIsNone(mounts.load_mail(object(), object(), lambda: 0.0, "/var/lib/x/threads.json", lambda: None))
-
-    def test_the_module_gets_the_mailbox_the_gate_the_clock_the_state_path_and_the_state_reader(self):
-        calls = []
-
-        class MailApi:
-            def __init__(self, mailbox, sessions, *, clock, mail_state_path, mail_state):
-                calls.append((mailbox, sessions, clock, mail_state_path, mail_state))
-
-        mailbox, gate, clock, reader = object(), object(), lambda: 1.0, lambda: "s1"
-        path = str(self.root / "threads.json")
-        with mock.patch.dict(sys.modules, {"mail_api": self.module(MailApi=MailApi)}):
-            mounted = mounts.load_mail(mailbox, gate, clock, path, reader)
-        self.assertIsInstance(mounted, MailApi)
-        self.assertEqual(calls, [(mailbox, gate, clock, path, reader)])
-
-    def test_a_module_without_the_state_keyword_stops_the_start(self):
-        class MailApi:
-            def __init__(self, mailbox, sessions, *, clock, mail_state_path):
-                pass
-
-        with mock.patch.dict(sys.modules, {"mail_api": self.module(MailApi=MailApi)}):
-            with self.assertRaises(TypeError):
-                mounts.load_mail(object(), object(), lambda: 0.0, str(self.root / "threads.json"), lambda: None)
-
-    def test_a_bad_state_path_stops_the_start_when_the_module_exists(self):
-        class MailApi:
-            def __init__(self, mailbox, sessions, *, clock, mail_state_path, mail_state):
-                raise AssertionError("must not be built")
-
-        for path in (None, "relative.json", str(self.root / "no-folder" / "threads.json"), 5):
-            with self.subTest(path=path):
-                with mock.patch.dict(sys.modules, {"mail_api": self.module(MailApi=MailApi)}):
-                    with self.assertRaisesRegex(RuntimeError, r"^Captain mail state path is invalid$"):
-                        mounts.load_mail(object(), object(), lambda: 0.0, path, lambda: None)
-
-    def test_any_other_import_failure_stops_the_start(self):
-        def broken(name):
-            raise ModuleNotFoundError("No module named 'other'", name="other")
-
-        with mock.patch.object(mounts.importlib, "import_module", broken):
-            with self.assertRaises(ModuleNotFoundError):
-                mounts.load_mail(object(), object(), lambda: 0.0, None, lambda: None)
-
-    def test_an_error_inside_the_module_stops_the_start(self):
-        class MailApi:
-            def __init__(self, mailbox, sessions, *, clock, mail_state_path, mail_state):
-                raise ValueError("thread table is broken")
-
-        with mock.patch.dict(sys.modules, {"mail_api": self.module(MailApi=MailApi)}):
-            with self.assertRaises(ValueError):
-                mounts.load_mail(object(), object(), lambda: 0.0, str(self.root / "threads.json"), lambda: None)
 
 
 class StateStub:
@@ -237,7 +171,6 @@ class AuthStandIn:
 
 class Running(Folder):
     files = {"index.html": INDEX, "app.js": b"export const a = 1;", "app.css": b"body{}"}
-    mail_module = None
 
     def setUp(self):
         super().setUp()
@@ -248,13 +181,8 @@ class Running(Folder):
         self.auth = AuthStandIn(str(self.root / "auth.sock"))
         self.addCleanup(self.auth.close)
         self.mailbox = FakeMail([message("m1", "repo-lead", "CARD: Choose", card("repo-lead-1", "Repo", "Launch", "Choose"))])
-        state = self.root / "state"
-        state.mkdir()
-        self.config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", str(self.root / "auth.sock"), str(site), str(state / "threads.json"))
+        self.config = server.RuntimeConfig(8080, "https://jmap.invalid/session", "/k", "/r", "/g", str(self.root / "auth.sock"), str(site))
         gate = auth_bridge.SocketApprovalGate(auth_bridge.ApprovalAuthClient(self.config.auth_socket))
-        patched = mock.patch.dict(sys.modules, {"mail_api": self.mail_module})
-        patched.start()
-        self.addCleanup(patched.stop)
         self.state = StateStub()
         self.app, self.updates = server.assemble(self.config, mailbox=self.mailbox, checker=FixtureChecker(), gate=gate, state=self.state, clock=lambda: NOW)
         self.updates.check_once()
@@ -430,36 +358,6 @@ class SmokeTests(Running):
         self.assertEqual(self.call("GET", "/%61pp.js", session=None)[0], 404)
         self.assertEqual(self.call("GET", "/app.js%00.css", session=None)[0], 404)
 
-
-class MailSmokeTests(Running):
-    class MailApi:
-        def __init__(self, mailbox, sessions, *, clock, mail_state_path, mail_state):
-            self.sessions = sessions
-            self.path = mail_state_path
-            self.mail_state = mail_state
-
-        def handle(self, request, path):
-            owner = self.sessions.authenticate(request)
-            return application.CardApplication._response(
-                200, {"threads": [], "path": path, "state": self.mail_state(), "csrf": self.sessions.issue_csrf(owner)}
-            )
-
-    mail_module = types.ModuleType("mail_api")
-    mail_module.MailApi = MailApi
-
-    def test_the_mail_routes_work_end_to_end_with_the_real_bridge(self):
-        status, _, data = self.call("GET", "/captain/mail")
-        self.assertEqual((status, json.loads(data)["path"]), (200, "/captain/mail"))
-        self.assertEqual(self.call("GET", "/captain/mail/MT-1")[0], 200)
-        self.assertEqual(self.call("GET", "/captain/mail", session=None)[0], 403)
-        self.assertEqual(self.call("GET", "/captain/mail?x=1")[0], 400)
-        self.assertEqual(self.call("POST", "/captain/mail")[0], 405)
-
-    def test_the_module_reads_the_shared_state_the_tick_holds(self):
-        self.assertEqual(json.loads(self.call("GET", "/captain/mail")[2])["state"], "one")
-        self.state.value = "two"
-        self.assertEqual(json.loads(self.call("GET", "/captain/mail")[2])["state"], "two")
-
     def test_a_changed_mail_state_sends_the_next_event(self):
         self.state.value = "one"
         self.updates.check_once()
@@ -520,21 +418,6 @@ class StartupFailureTests(Folder):
                         server.main(["--config", path])
                 fake.close.assert_called_once_with()
 
-    def test_a_bad_mail_state_path_closes_the_mailbox_and_stops_when_the_module_exists(self):
-        class MailApi:
-            def __init__(self, mailbox, sessions, *, clock, mail_state_path, mail_state):
-                raise AssertionError("must not be built")
-
-        module = types.ModuleType("mail_api")
-        module.MailApi = MailApi
-        path = self.paths(mailStatePath=str(self.root / "no-folder" / "threads.json"))
-        fake = mock.Mock()
-        with mock.patch.dict(sys.modules, {"mail_api": module}):
-            with mock.patch.object(mail_gateway.CaptainMailbox, "open", return_value=fake):
-                with self.assertRaises(RuntimeError):
-                    server.main(["--config", path])
-        fake.close.assert_called_once_with()
-
     def test_the_mailbox_is_opened_through_one_metered_transport_that_the_gate_shares(self):
         path = self.paths()
         fake = mock.Mock()
@@ -543,10 +426,9 @@ class StartupFailureTests(Folder):
         def stop_at_once(app, updates, mailbox, port):
             seen["updates"] = updates
 
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            with mock.patch.object(mail_gateway.CaptainMailbox, "open", return_value=fake) as opened:
-                with mock.patch.object(server, "serve", stop_at_once):
-                    server.main(["--config", path])
+        with mock.patch.object(mail_gateway.CaptainMailbox, "open", return_value=fake) as opened:
+            with mock.patch.object(server, "serve", stop_at_once):
+                server.main(["--config", path])
         transport = opened.call_args.kwargs["transport"]
         self.assertIsInstance(transport, mailstate.MeteredTransport)
         gate = seen["updates"]._gate
@@ -564,10 +446,9 @@ class StartupFailureTests(Folder):
             served.append(port)
             mailbox.close()
 
-        with mock.patch.dict(sys.modules, {"mail_api": None}):
-            with mock.patch.object(mail_gateway.CaptainMailbox, "open", return_value=fake):
-                with mock.patch.object(server, "serve", stop_at_once):
-                    self.assertEqual(server.main(["--config", path]), 0)
+        with mock.patch.object(mail_gateway.CaptainMailbox, "open", return_value=fake):
+            with mock.patch.object(server, "serve", stop_at_once):
+                self.assertEqual(server.main(["--config", path]), 0)
         self.assertEqual(served, [8080])
         fake.close.assert_called_once_with()
 
