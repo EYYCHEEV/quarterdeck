@@ -64,34 +64,34 @@
 [data-look="light"] {
   color-scheme: light;
 
-  --bg: #edf1f3;
-  --bg-sunk: #e3e9ed;
-  --surface: #ffffff;
-  --surface-key: #d7e0e6;
-  --line: #c3cfd8;
-  --line-strong: #6b8090;
+  --bg: #f7f4ed;
+  --bg-sunk: #efebe2;
+  --surface: #fffdf8;
+  --surface-key: #ffffff;
+  --line: #d9d0c1;
+  --line-strong: #8a7f6c;
 
-  --ink: #0c1820;
-  --ink-2: #3d5060;
-  --ink-3: #566979;
+  --ink: #17232c;
+  --ink-2: #44535e;
+  --ink-3: #5c6a74;
 
   --hand: #0a6399;
   --hand-edge: #0b4c75;
   --on-hand: #ffffff;
   --wait: #8f5200;
   --wait-fill: #ffb224;
-  --wait-tint: #f0e7d2;
+  --wait-tint: #f3e6c8;
   --on-wait: #1a1000;
   --stop: #b3261e;
   --moving: #1a6e2e;
   --new: #5b3fc4;
 
-  --scrim: rgb(12 24 32 / 0.46);
+  --scrim: rgb(23 35 44 / 0.46);
   --glow: none;
   --glow-text: none;
   --glow-box: 0 0 0 1px rgb(10 99 153 / 0.3);
-  --scan: repeating-linear-gradient(to bottom, transparent 0 2px, rgb(12 24 32 / 0.03) 2px 3px);
-  --lift: 0 10px 30px rgb(12 24 32 / 0.18);
+  --scan: repeating-linear-gradient(to bottom, transparent 0 2px, rgb(23 35 44 / 0.03) 2px 3px);
+  --lift: 0 10px 30px rgb(23 35 44 / 0.18);
 }
 
 :root,
