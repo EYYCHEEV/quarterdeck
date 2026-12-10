@@ -92,6 +92,27 @@ Load the package by hand for a first check:
 omp -e /path/to/omp-quarterdeck/index.ts
 ```
 
+## Seat directory (optional)
+
+Set a seat to let the session also serve a Quarterdeck seat directory (`seat-dir/1`), the same folder the `qd seat` commands use:
+
+```sh
+export QD_SEAT="bot-a"
+```
+
+`QD_SEAT` names the seat under `~/.quarterdeck/seats`, and `QD_SEATS_DIR` replaces that root. `QD_SEAT_DIR` gives the full seat folder instead; `QD_SEAT` then only names the seat in receipts, and without it the name is the last part of the folder path. The seat name must start with a letter or a digit and hold only letters, digits and `._:@+=-`, at most 128 characters. An invalid name stops the extension from loading. With none of these variables set, nothing in this section applies and the extension behaves as described in the rest of this file.
+
+With a seat set, a main-agent session does the following:
+
+- At session start it raises `gen` by one, writes `owner` (its own process, runtime `stronk-omp`), removes a stale `arm_failed`, and takes `waiter.lock` through `lock-holder.py`, which records the `gen`, its pid and its start time in the lock file. While it holds the lock it touches `beat` every 5 s. A holder left over from an older `gen` gets 1.5 s to exit. If the lock cannot be taken, the session writes `arm_failed` and tries again with 1 s to 60 s backoff.
+- It looks at `spool/` every second and sends one displayed `quarterdeck.seat-wake` aside that reads exactly `qd: N new (U urgent)`. Captain chat and urgent notices wake at once. Routine notices wait 3 s, so a burst gives one wake. The wake never carries a sender, an id or any text. File names that start with a dot are ignored, and an id that appears in two files is taken once.
+- At each model turn of a run it hands every waiting item to the model in one displayed `quarterdeck.seat-inbox` aside, one JSON line per item with its `id` and `sender`, and writes `turn_open` and `offer` lines to `journal`. An item that was handed over in an earlier `gen` carries `redelivery`.
+- When the run completes, it saves a `read` receipt in `outbox/` and only then writes the `read` line for each Captain chat. For each notice it writes `done` and removes the notice file. Then it writes `turn_close`. A run that is interrupted or fails writes `inv_failed` and marks nothing as read; the next run hands those items over again in a new `gen`, at most three times per item.
+- It copies the `answer` lines of a saved reply in `outbox/` into `journal` when they are missing, and removes answered Captain chats and done notices from `spool/`.
+- It never types into the terminal and never changes the text in the composer.
+
+The extension sends `outbox/` files itself only when the program that loads it passes a sender (the `seat.sendOutbox` option of `createQuarterdeckExtension`). Without one, the files stay in `outbox/` for `qd` to send.
+
 ## Expected behavior
 
 Only the main agent may start the wake extension. Among main-agent sessions for a bot, the session that obtains `~/.config/quarterdeck/<configured-bot>/wake-poller.lock` runs:
