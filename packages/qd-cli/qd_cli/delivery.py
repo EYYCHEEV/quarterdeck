@@ -1,7 +1,7 @@
 from collections.abc import Callable, Container, Mapping
 
 from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, KIND_REPLY, STATE_READ, Envelope, receipt_envelope, reply_digest
-from qd_cli.home import HomeStoreError
+from qd_cli.home import HomeDeferredError, HomeRefusedError, HomeStoreError
 from qd_cli.journal import ANSWER, DONE, READ, REPLY, Journal, JournalState
 from qd_cli.seat_dir import DirView, Published, SeatDir
 
@@ -55,19 +55,31 @@ def recover_answers(seat: SeatDir, journal: Journal, state: JournalState) -> Non
 def flush_outbox(seat: SeatDir, journal: Journal, send: Send, only: Container[str] | None = None) -> bool:
     view = seat.list_outbox()
     queued = [item for item in view.items if only is None or item.envelope.id in only]
+    complete = True
     for item in queued:
+        copies = [copy.path for copy in view.shadowed if copy.envelope.id == item.envelope.id]
         try:
             send(item.envelope.raw)
+        except HomeRefusedError:
+            if item.envelope.kind == KIND_REPLY:
+                complete = False
+                continue
+            seat.set_aside(item.path)
+            for path in copies:
+                seat.remove_published(path)
+            continue
+        except HomeDeferredError:
+            complete = False
+            continue
         except HomeStoreError:
             return False
         if item.envelope.kind == KIND_REPLY:
             with seat.mutex():
                 record_reply_answers(journal, journal.load(), item.envelope)
         seat.remove_published(item.path)
-        for copy in view.shadowed:
-            if copy.envelope.id == item.envelope.id:
-                seat.remove_published(copy.path)
-    return True
+        for path in copies:
+            seat.remove_published(path)
+    return complete
 
 
 def confirm_read(seat: SeatDir, journal: Journal, state: JournalState, gen: int, msg_id: str, at_unix: int) -> None:

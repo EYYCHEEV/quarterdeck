@@ -20,6 +20,16 @@ One directory per seat, `~/.quarterdeck/seats/<seat_id>/` by default, mode `0700
 | `grace` | Present during a planned restart |
 | `arm_failed` | Present when the agent was asked to start the waiter and did not |
 
+More folders appear beside these the first time a seat talks to a home store that can refuse a send (the local seat socket or the hosted store). They are not part of `seat-dir/1`, and nothing but `qd` reads them:
+
+| Entry | What it holds |
+|---|---|
+| `queue/` | Replies with quotes or attachments, cards and mail acknowledgements that wait for the home store, plus the attachment bytes as `<sha256>.blob` |
+| `refused/` | Items the home store refused for good. A refused reply answers nothing: the Captain message stays owed |
+| `unsent/` | Hosted store only: one empty marker per mail copy the mail server took into Sent and then refused to deliver. A marked copy never counts as delivered; the next send moves it out of Sent and mails the reply again |
+
+A reply in `queue/` writes its `reply` and `answer` journal lines only when the home store accepts it. A reply saved with no such home store goes to `outbox/` and is journaled at once, as before.
+
 ## Choosing the seat
 
 Every command takes `--seat <id>` and `--seat-dir <path>`. Without them it reads:
@@ -31,6 +41,12 @@ Every command takes `--seat <id>` and `--seat-dir <path>`. Without them it reads
 | `QD_SEATS_DIR` | The folder that holds seat directories; default `~/.quarterdeck/seats` |
 | `QD_HOME_DIR` | A folder that stands in for the home store: `to-seat/` and `from-seat/` |
 | `QD_OWNER_PID`, `QD_OWNER_START` | The runtime process, when the hook cannot find it by walking up from its own process |
+| `QD_HOME_SOCK` | The local home store's `seat.sock` |
+| `QD_HOME_URL`, `QD_BOT_TOKEN_FILE` | The hosted home store's origin and the private file with the seat's token |
+| `QD_JMAP_SESSION_URL`, `QD_JMAP_KEY_FILE`, `QD_CAPTAIN` | The hosted mail session, the private file with its key, and the Captain's account name or address. All three are needed with `QD_HOME_URL`; there is no default Captain |
+| `QD_PUSH_TIER` | The wake tier for `qd inbox`: `A`, `B` or `C` |
+
+The home store is picked in this order: `--home-dir` or `QD_HOME_DIR`, then `QD_HOME_URL`, then `QD_HOME_SOCK`, then none. With none, everything stays on disk until a later command or the waiter can send it.
 
 ## Commands
 
@@ -42,10 +58,17 @@ Every command takes `--seat <id>` and `--seat-dir <path>`. Without them it reads
 | `qd seat status` | Prints seat health as JSON: `up`, `down`, `unconfirmed` or `restarting` |
 | `qd seat enqueue` | Publishes one message into `spool/`; the local bridge for `sfleet` and for tests |
 | `qd seat grace` | Starts a planned restart window and bumps `gen`; `--clear` ends it |
-| `qd reply [--to id1,id2] <text>` | Saves a reply. `answers[]` holds the ids in `--to`, or the one unanswered Captain message offered in this turn |
+| `qd reply [--to id1,id2] <text>` | Saves a reply. `answers[]` holds the ids in `--to`, or the one unanswered Captain message offered in this turn. `--client-id` names the reply for a safe resend: 1 to 80 letters, digits or `-`, starting with a letter or digit, which is what the journal and both home stores all take. A reply holds at most 200000 characters and answers at most 64 messages. `--body-file` reads the words from a file and `--mermaid` refuses a broken or unsafe mermaid block. With the local seat socket or the hosted store it also takes `--quote <id>`, `--quote-text`, `--attach <path>` (up to 8) and `--require-target` |
 | `qd read <ids>` | Marks messages read by hand, for runtimes without hooks, and sends the `read` receipts to the home store at once when one is set (`"flushed"` in the output) |
 | `qd owed` | Lists Captain messages that still have no reply |
+| `qd inbox [--tier A\|B\|C]` | Lists what still waits and sends what is queued. Tiers `B` and `C` also pull new Captain messages and queue their `delivered` receipts |
+| `qd ack <mail-id>` | Marks one bot-to-bot mail handled in the hosted store |
+| `qd card --title … --option … --option … --pick A …` | Asks the Captain a lettered question as a `card/1` card with the id `<seat>-<n>`. `--lane` names the lane the card is filed under inside its project; without it the lane is the seat id |
+| `qd uplink run` | Sends each fleet's `fleet-1.json` to the hosted store and passes the Captain's signed answers to that fleet's `sfleet` socket. Each fleet's answers run in the order they arrived on that fleet's own thread, so a fleet whose socket hangs delays no other fleet. `QD_UPLINK_SERVER`, `QD_UPLINK_TOKEN_FILE`, `QD_MACHINE_UID`, `QD_UPLINK_STATE_DIR` and `SFLEET_HOME` stand in for its flags |
+| `qd uplink status` | Prints the running uplink's last status; exits `1` when none runs |
 | `qd contracts verify` | Checks the contract files against `SHA256SUMS` and their golden vectors |
+
+A command exits `2` with one `qd: …` line when the words, the names or the home store refuse it. The home store's answer decides what happens to a queued item: a refusal of the item itself (HTTP 400 or 422, or the local codes `bad_request`, `quote`, `attachment`, `picture_refused`) moves it to `refused/`; `404`, `409`, `413` and the local `not_addressed`, `short_body`, `too_large` keep it for the next try; anything else, such as `401`, `403`, `429`, `5xx` or no answer, stops the send with everything kept.
 
 The waiter's standard output is only ever one of the two lines above. Message text reaches the agent through the `PreInvocation` hook, one JSON line per message, marked as data.
 
@@ -65,7 +88,7 @@ From the repository root:
 
 ```sh
 python3 -B -m unittest discover -s packages/qd-cli/tests -p 'test_*.py'
-uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py
+uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py packages/qd-cli/tests/test_comp2_properties.py
 python3 -B packages/qd-cli/tests/live_herdr_smoke.py --check
 ```
 

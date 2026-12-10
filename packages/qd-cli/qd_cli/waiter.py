@@ -6,13 +6,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol, TextIO
 
-from qd_cli.delivery import flush_outbox, wake_items
+from qd_cli.delivery import wake_items
 from qd_cli.envelope import KIND_CHAT, STATE_DELIVERED, envelope_from, receipt_envelope
 from qd_cli.home import HomeCall, HomeStore, HomeStoreError
 from qd_cli.hooks import HOOK_MUTEX_WAIT_S, HookContext, reconcile_stops
 from qd_cli.journal import Journal
 from qd_cli.procinfo import ProcessTable, is_alive, process_start_time, resolve_owner
 from qd_cli.seat_dir import LockMeta, SeatBusyError, SeatDir
+from qd_cli.sendq import flush
 
 EXIT_BUSY = 75
 EXIT_OWNER_STALE = 2
@@ -195,7 +196,7 @@ class Waiter:
     def drain_outbox(self, now: float) -> None:
         if not self.send_backoff.due(now):
             return
-        if flush_outbox(self.seat, self.journal, self.home.send):
+        if flush(self.seat, self.journal, self.home).settled:
             self.send_backoff.succeed()
         else:
             self.send_backoff.fail(self.clock.monotonic())

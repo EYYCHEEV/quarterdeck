@@ -208,6 +208,9 @@ class SeatDir:
         self.clock_ns = clock_ns
         self.spool = path / "spool"
         self.outbox = path / "outbox"
+        self.queue = path / "queue"
+        self.refused = path / "refused"
+        self.unsent = path / "unsent"
         self.journal_path = path / "journal"
         self.lock_path = path / LOCK_NAME
         self._mutex_depth = 0
@@ -386,6 +389,25 @@ class SeatDir:
             path.unlink()
         self.fault("remove:unlinked")
         fsync_dir(path.parent)
+
+    def private_dir(self, directory: pathlib.Path) -> pathlib.Path:
+        directory.mkdir(mode=DIR_MODE, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise SeatError(f"{directory.name} is not a private directory")
+        if stat.S_IMODE(info.st_mode) != DIR_MODE:
+            directory.chmod(DIR_MODE)
+        return directory
+
+    def set_aside(self, path: pathlib.Path) -> pathlib.Path:
+        kept = self.private_dir(self.refused) / path.name
+        try:
+            os.rename(path, kept)
+        except FileNotFoundError:
+            return kept
+        fsync_dir(self.refused)
+        fsync_dir(path.parent)
+        return kept
 
     def open_lock(self) -> int:
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC

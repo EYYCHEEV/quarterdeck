@@ -8,6 +8,7 @@ SQRT_MINUS_ONE = pow(2, (FIELD_PRIME - 1) // 4, FIELD_PRIME)
 Point = tuple[int, int, int, int]
 
 IDENTITY: Point = (0, 1, 1, 0)
+COFACTOR = 8
 
 
 def _recover_x(y: int, sign: int) -> int | None:
@@ -68,6 +69,8 @@ def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     commitment = _decode(signature[:32])
     response = int.from_bytes(signature[32:], "little")
     if key_point is None or commitment is None or response >= GROUP_ORDER:
+        return False
+    if _same(_multiply(COFACTOR, key_point), IDENTITY):
         return False
     digest = hashlib.sha512(signature[:32] + public_key + message).digest()
     challenge = int.from_bytes(digest, "little") % GROUP_ORDER
