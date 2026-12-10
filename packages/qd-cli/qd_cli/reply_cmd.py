@@ -12,7 +12,7 @@ from qd_cli.journal import Journal, JournalState
 from qd_cli.media import MediaError, commit_attachments, staged_attachments
 from qd_cli.reply import replayed_answers, resolve_answers, turn_candidates
 from qd_cli.seat_dir import DirView, SeatDir
-from qd_cli.sendq import find, flush, publish, reply_answers
+from qd_cli.sendq import find, flush, publish, refusal_of, reply_answers
 from qd_cli.wire import CLIENT_ID, CLIENT_ID_RULE, MAX_ANSWERS, MAX_ATTACHMENTS, MAX_BODY_CHARS, MAX_QUOTE_CHARS
 
 MAX_ENVELOPE_BYTES = 131_072
@@ -198,6 +198,7 @@ def reply(seat: SeatDir, journal: Journal, home: RichHome, request: ReplyRequest
             gen, view = seat.read_gen(), seat.list_spool()
             candidates = turn_candidates(state, gen, view)
             queued = find(seat, item_id)
+            published = None if queued is None else queued.path
             if queued is None and (client_id in state.replies or state.answers_of(client_id)):
                 answers = replayed_answers(state, client_id, body, to, seat.seat_id)
             else:
@@ -217,11 +218,10 @@ def reply(seat: SeatDir, journal: Journal, home: RichHome, request: ReplyRequest
                     )
                 else:
                     commit_attachments(seat.queue, staged)
-                    publish(seat, item)
+                    published = publish(seat, item)
     except MediaError as error:
         raise ReplyError(str(error)) from error
-    flushed = flush(seat, journal, home)
-    refusal = flushed.refusal(item_id)
+    refusal = refusal_of(seat, flush(seat, journal, home), item_id, published)
     if refusal is not None:
         raise ReplyError(
             f"the home store refused this reply ({refusal}); it answers nothing and is kept under refused/"

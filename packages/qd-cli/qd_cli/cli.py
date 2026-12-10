@@ -171,7 +171,10 @@ def cmd_grace(args: argparse.Namespace) -> int:
 
 def body_of(args: argparse.Namespace) -> str:
     if args.body_file:
-        return pathlib.Path(args.body_file).read_text(encoding="utf-8")
+        try:
+            return pathlib.Path(args.body_file).read_text(encoding="utf-8")
+        except OSError as unreadable:
+            raise SeatError(f"--body-file cannot be read ({type(unreadable).__name__})") from unreadable
     if args.body == ["-"]:
         return sys.stdin.read()
     return " ".join(args.body)

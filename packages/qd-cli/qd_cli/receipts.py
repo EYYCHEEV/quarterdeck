@@ -14,7 +14,7 @@ from qd_cli.fsutil import sha256_hex
 from qd_cli.home import HomeStore, HomeStoreError, RichHome
 from qd_cli.journal import Journal, JournalState
 from qd_cli.seat_dir import SeatDir
-from qd_cli.sendq import FlushResult, find, flush, publish, waiting_answers
+from qd_cli.sendq import FlushResult, find, flush, publish, refusal_of, waiting_answers
 from qd_cli.wire import KIND_MAIL_ACK, MAIL_ACK_FORMAT
 
 TIERS = ("A", "B", "C")
@@ -132,8 +132,11 @@ def ack(seat: SeatDir, journal: Journal, home: RichHome, mail_id: str, at_unix: 
     with seat.mutex():
         if any(item.envelope.id == mail_id for item in seat.list_spool().items):
             raise ReceiptError(f"{mail_id} is a seat message, not bot mail; answer Captain chat with qd reply --to")
-        if find(seat, ack_id) is None:
-            publish(
+        queued = find(seat, ack_id)
+        if queued is not None:
+            published = queued.path
+        else:
+            published = publish(
                 seat,
                 {
                     "at_unix": at_unix,
@@ -144,7 +147,7 @@ def ack(seat: SeatDir, journal: Journal, home: RichHome, mail_id: str, at_unix: 
                     "seat_id": seat.seat_id,
                 },
             )
-    refusal = flush(seat, journal, home).refusal(ack_id)
+    refusal = refusal_of(seat, flush(seat, journal, home), ack_id, published)
     if refusal is not None:
         raise ReceiptError(f"the home store refused this acknowledgement ({refusal}); it is kept under refused/")
     return ack_id

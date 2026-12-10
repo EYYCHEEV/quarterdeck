@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import http.server
 import json
@@ -6,6 +7,7 @@ import pathlib
 import queue
 import re
 import socket
+import sqlite3
 import threading
 import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -17,11 +19,11 @@ from qd_cli.fsutil import sha256_hex
 from qd_cli.uplink import (
     CARD_RESOLVE,
     FENCE,
-    FETCH_PROOF,
     FLEET_FILE,
     HOLD_TOKENS_FILE,
     KEY_MODE,
     KEY_SUFFIX,
+    LEDGER_FILE,
     PROJECTION_DIR,
     SOCKET_NAME,
     LinkDownError,
@@ -41,6 +43,11 @@ SNAPSHOT_BODY = frozenset({"session_nonce", "snapshot"})
 FLAT_FIELDS = {"rev": "expected_rev", "offer_hash": "expected_offer_hash"}
 ENVELOPE_KEYS = frozenset({"header", "payload", "signature_hex"})
 END = object()
+LEDGER_TABLES = (
+    "PRAGMA journal_mode=WAL;"
+    "CREATE TABLE asks (id TEXT PRIMARY KEY, proof_path TEXT, proof_sha256 TEXT, hold_token TEXT);"
+    "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ask_id TEXT, kind TEXT, payload_json TEXT NOT NULL);"
+)
 Result = TypeVar("Result")
 
 
@@ -208,6 +215,31 @@ def write_fleet(fleets_root: pathlib.Path, name: str, document: Mapping[str, obj
     root = fleets_root / name
     write_atomic(root / PROJECTION_DIR / FLEET_FILE, (canonical_json(dict(document)) + "\n").encode("utf-8"))
     return root
+
+
+class FakeLedger:
+    def __init__(self, root: pathlib.Path) -> None:
+        self.path = root / LEDGER_FILE
+        root.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.path)) as ledger:
+            ledger.executescript(LEDGER_TABLES)
+
+    def write(self, statement: str, *values: object) -> None:
+        with contextlib.closing(sqlite3.connect(self.path)) as ledger, ledger:
+            ledger.execute(statement, values)
+
+    def ask(self, ask_id: str, proof_path: str | None = None, proof_sha256: str | None = None) -> None:
+        self.write("INSERT OR REPLACE INTO asks VALUES (?, ?, ?, NULL)", ask_id, proof_path, proof_sha256)
+
+    def hold(self, ask_id: str, hold_token: str) -> None:
+        self.write("UPDATE asks SET hold_token = ? WHERE id = ?", hold_token, ask_id)
+
+    def event(self, ask_id: str, kind: str, payload: object) -> None:
+        recorded = payload if isinstance(payload, str) else canonical_json(payload)
+        self.write("INSERT INTO events (ask_id, kind, payload_json) VALUES (?, ?, ?)", ask_id, kind, recorded)
+
+    def put(self, ask_id: str, key: str, data: bytes, kind: str = "proof_put") -> None:
+        self.event(ask_id, kind, {"key": key, "sha256": sha256_hex(data), "size_bytes": len(data)})
 
 
 def write_hold_token(root: pathlib.Path, document: Mapping[str, object], hold_token: str) -> None:
@@ -379,7 +411,6 @@ class FakeLedgerSockets:
         self.fresh: Callable[[Mapping[str, object]], dict[str, object]] = lambda request: ledger_reply(
             "applied", request
         )
-        self.proofs: dict[str, dict[str, object]] = {}
 
     def __call__(self, path: pathlib.Path, request: Mapping[str, object]) -> dict[str, object]:
         fleet = path.parent.name
@@ -395,8 +426,6 @@ class FakeLedgerSockets:
         problem = writer_problem(asked)
         if problem is not None:
             return refused_reply(problem)
-        if asked["op"] == FETCH_PROOF:
-            return self.proofs.get(str(asked["proof_sha256"]), ledger_reply("rejected", asked, reason="unknown_ask"))
         if asked["op"] == FENCE:
             target = str(asked["target_request_key"])
             voided = ledger_reply("voided", asked, target_request_key=target)
@@ -409,14 +438,6 @@ class FakeLedgerSockets:
 
     def answer_raw(self, reply: Mapping[str, object]) -> None:
         self.fresh = lambda _request: dict(reply)
-
-    def hold_proof(self, path: pathlib.Path, data: bytes) -> str:
-        digest = sha256_hex(data)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        applied = ledger_reply("applied", {"op": FETCH_PROOF}, ask_id="a42", bytes=len(data), sha256=digest)
-        self.proofs[digest] = {**applied, "proof_path": str(path)}
-        return digest
 
     def ops(self) -> list[tuple[str, object]]:
         return [(fleet, request["op"]) for fleet, request in self.calls]

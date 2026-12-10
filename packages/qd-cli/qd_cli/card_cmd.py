@@ -8,7 +8,7 @@ from qd_cli.fsutil import sha256_hex
 from qd_cli.home import RichHome
 from qd_cli.journal import Journal
 from qd_cli.seat_dir import SeatDir
-from qd_cli.sendq import find, flush, publish
+from qd_cli.sendq import find, flush, publish, refusal_of
 from qd_cli.wire import CARD_FORMAT, CLIENT_ID, CLIENT_ID_RULE, KIND_CARD, unsafe_marks
 
 DOOR_TWO_WAY = "two-way"
@@ -226,7 +226,7 @@ def create_card(seat: SeatDir, journal: Journal, home: RichHome, request: CardRe
     with seat.mutex():
         queued = find(seat, item_id)
         if queued is None:
-            publish(
+            published = publish(
                 seat,
                 {
                     "at_unix": at_unix,
@@ -240,7 +240,9 @@ def create_card(seat: SeatDir, journal: Journal, home: RichHome, request: CardRe
             )
         elif queued.raw.get("card") != card:
             raise CardError(f"card {card_id} already names a different unsent card")
-    refusal = flush(seat, journal, home).refusal(item_id)
+        else:
+            published = queued.path
+    refusal = refusal_of(seat, flush(seat, journal, home), item_id, published)
     if refusal is not None:
         raise CardError(f"the home store refused this card ({refusal}); it is kept under refused/")
     return CardResult(card_id=card_id, flushed=find(seat, item_id) is None)

@@ -23,7 +23,7 @@ from qd_cli.home import FROM_SEAT, TO_SEAT, HomeDeferredError, HomeRefusedError,
 from qd_cli.journal import OFFER, TURN_CLOSE, TURN_OPEN
 from qd_cli.reply import owed
 from qd_cli.seat_dir import PUBLISH_SUFFIX, FaultHook, no_fault, publish_order
-from qd_cli.sendq import read_queue
+from qd_cli.sendq import FLUSH_LOCK, read_queue
 
 EPOCH = support.EPOCH
 NOW = EPOCH + 60
@@ -65,6 +65,16 @@ class Recorder:
 
     def __call__(self, name: str) -> None:
         self.seen.append(name)
+
+
+class PassAt:
+    def __init__(self, point: str, action: Callable[[], object]) -> None:
+        self.point = point
+        self.pending: list[Callable[[], object]] = [action]
+
+    def __call__(self, name: str) -> None:
+        if name == self.point and self.pending:
+            self.pending.pop()()
 
 
 def chat(msg_id: str, text: str = "Can you check the door file?", sent_at: int = EPOCH) -> dict[str, object]:
@@ -176,7 +186,7 @@ class SeatCase(unittest.TestCase):
 
     def names(self, directory: pathlib.Path) -> list[str]:
         try:
-            return sorted(os.listdir(directory), key=publish_order)
+            return sorted((name for name in os.listdir(directory) if name != FLUSH_LOCK), key=publish_order)
         except FileNotFoundError:
             return []
 

@@ -20,6 +20,7 @@ from comp2_support import (
     SEAT,
     WEBM,
     CrashAt,
+    PassAt,
     Recorder,
     SeatCase,
     SimulatedCrash,
@@ -299,6 +300,28 @@ class HomeDecidesTest(ReplyCase):
         self.assertEqual((self.lines(ANSWER), self.lines(REPLY)), ([], []))
         self.assertEqual((self.owed(), self.spool_ids()), (["m1"], ["m1"]))
         self.assertEqual((self.queued(), self.refused_ids()), ([], ["reply-c1"]))
+
+    def test_a_reply_another_pass_refused_first_fails_loudly_and_answers_nothing(self) -> None:
+        self.offered(chat("m1"))
+        self.home.refusing = {KIND_REPLY}
+        self.use_fault(PassAt("publish:dir-fsynced", self.flush))
+        with self.assertRaisesRegex(
+            ReplyError, r"the home store refused this reply \(on an earlier delivery pass\).*kept under refused/"
+        ):
+            self.say(client_id="c1")
+        self.assertEqual((self.lines(ANSWER), self.lines(REPLY), self.home.sent), ([], [], []))
+        self.assertEqual((self.owed(), self.spool_ids()), (["m1"], ["m1"]))
+        self.assertEqual((self.queued(), self.refused_ids()), ([], ["reply-c1"]))
+
+    def test_a_reply_another_pass_delivered_first_is_reported_as_sent(self) -> None:
+        self.offered(chat("m1"))
+        self.use_fault(PassAt("publish:dir-fsynced", self.flush))
+        result = self.say(client_id="c1")
+        self.assertEqual((result.answers, result.flushed), (("m1",), True))
+        self.assertEqual(
+            ([item["id"] for item in self.home.sent], self.lines(ANSWER)), (["reply-c1"], ["answer 0 m1 c1"])
+        )
+        self.assertEqual((self.owed(), self.queued(), self.refused()), ([], [], []))
 
     def test_a_refused_reply_is_never_sent_again(self) -> None:
         self.offered(chat("m1"))

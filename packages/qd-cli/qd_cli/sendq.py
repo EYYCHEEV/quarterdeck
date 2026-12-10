@@ -1,8 +1,10 @@
+import contextlib
+import fcntl
 import json
 import os
 import pathlib
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from qd_cli.contracts import canonical_json
@@ -11,11 +13,13 @@ from qd_cli.envelope import KIND_REPLY, is_int, is_token, reply_digest
 from qd_cli.home import HomeDeferredError, HomeRefusedError, HomeStore, HomeStoreError, RichHome
 from qd_cli.journal import ANSWER, REPLY, Journal
 from qd_cli.media import attachments_of, blob_path, prune_blobs, sweep_temporaries
-from qd_cli.seat_dir import PUBLISH_SUFFIX, SeatDir, atomic_publish, publish_order
+from qd_cli.seat_dir import FILE_MODE, PUBLISH_SUFFIX, SeatDir, atomic_publish, publish_order
 from qd_cli.wire import KIND_CARD, KIND_MAIL_ACK
 
 QUEUE_KINDS = frozenset({KIND_REPLY, KIND_CARD, KIND_MAIL_ACK})
 REASON_CHARS = 200
+FLUSH_LOCK = ".flush.lock"
+EARLIER_PASS = "on an earlier delivery pass"
 
 
 @dataclass(frozen=True)
@@ -179,7 +183,32 @@ def drain(seat: SeatDir, journal: Journal, home: RichHome) -> Drained:
     return Drained(tuple(sent), tuple(refusals), True, deferred)
 
 
+@contextlib.contextmanager
+def flush_turn(seat: SeatDir) -> Iterator[None]:
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(seat.private_dir(seat.queue) / FLUSH_LOCK, flags, FILE_MODE)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def flush(seat: SeatDir, journal: Journal, home: HomeStore) -> FlushResult:
+    if not isinstance(home, RichHome):
+        return flush_once(seat, journal, home)
+    with flush_turn(seat):
+        return flush_once(seat, journal, home)
+
+
+def refusal_of(seat: SeatDir, flushed: FlushResult, item_id: str, published: pathlib.Path | None) -> str | None:
+    refusal = flushed.refusal(item_id)
+    if refusal is None and published is not None and (seat.refused / published.name).exists():
+        return EARLIER_PASS
+    return refusal
+
+
+def flush_once(seat: SeatDir, journal: Journal, home: HomeStore) -> FlushResult:
     down: list[str] = []
 
     def send(item: Mapping[str, object]) -> None:

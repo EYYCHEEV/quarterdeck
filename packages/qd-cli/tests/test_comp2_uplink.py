@@ -1,4 +1,3 @@
-import builtins
 import contextlib
 import io
 import itertools
@@ -27,6 +26,7 @@ from comp2_uplink_support import (
     LEDGER_B,
     MACHINE,
     SERVER_NONCE,
+    FakeLedger,
     FakeLedgerSockets,
     FakeServer,
     LineSocketServer,
@@ -1091,147 +1091,249 @@ class ResultStateTest(UplinkCase):
         self.assertEqual(self.uplink.outcomes, {"socket_down": 1, "unrecognized_reply": len(unknown)})
 
 
+def never_asked(path: pathlib.Path, _request: Mapping[str, object]) -> dict[str, object]:
+    raise AssertionError(f"a proof fetch must never call {path.name}")
+
+
 class FetchProofTest(UplinkCase):
     PROOF = bytes(range(256)) * 600
+    DIGEST = sha256_hex(PROOF)
+    KEY = f"tasks/a42/proofs/0001-{DIGEST[:12]}"
 
     def setUp(self) -> None:
         super().setUp()
-        self.stored = self.tmp / "bucket" / "proofs" / "a42.bin"
-        self.digest = self.sockets.hold_proof(self.stored, self.PROOF)
+        self.manifest = self.root_a / "projection" / "fleet-1.json"
+        self.bucket = self.root_a / "bucket"
+        self.stored = self.bucket / self.KEY
+        self.ledger = FakeLedger(self.root_a)
+        self.ledger.ask("a42")
+        self.store(self.KEY)
+        self.list_proofs(proof_entry(self.PROOF))
         self.sync()
+        self.uplink.sockets = never_asked
 
-    def command(self, proof_sha256: str, expires: int | None = EPOCH + 30) -> dict[str, object]:
-        payload: dict[str, object] = {"ask_id": "a42", "proof_sha256": proof_sha256}
+    def store(self, key: str, kind: str = "proof_put") -> None:
+        write_atomic(self.bucket / key, self.PROOF)
+        self.ledger.put("a42", key, self.PROOF, kind)
+
+    def list_proofs(self, *proofs: dict[str, object], epoch: int = 3) -> None:
+        self.doc_a = fleet_document(LEDGER_A, epoch=epoch, fleet="main", proofs=proofs)
+        write_fleet(self.fleets_root, "main", self.doc_a)
+
+    def command(
+        self, proof_sha256: object = DIGEST, expires: int | None = EPOCH + 30, ask_id: object = "a42"
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {"ask_id": ask_id, "proof_sha256": proof_sha256}
         return self.signer.command(FETCH_PROOF, payload, "rk-proof", expires_at_unix=expires)
 
-    def fetch(self, proof_sha256: str, expires: int | None = EPOCH + 30) -> str:
-        return self.uplink.handle({"command": self.command(proof_sha256, expires), "note": ""})
+    def fetch(self, proof_sha256: object = DIGEST, expires: int | None = EPOCH + 30, ask_id: object = "a42") -> str:
+        return self.uplink.handle({"command": self.command(proof_sha256, expires, ask_id), "note": ""})
+
+    def uploads(self) -> list[bytes]:
+        return [b"".join(chunks) for _, _, chunks in self.server.media]
 
     def open_descriptors(self) -> int:
         return len(os.listdir("/proc/self/fd"))
 
-    def test_the_ledger_names_the_file_and_it_streams_in_64_kib_chunks(self) -> None:
-        self.assertEqual(card_of(self.doc_a)["proof"], [])
-        command = self.command(self.digest)
+    def test_a_listed_proof_streams_from_the_bucket_in_64_kib_chunks_and_the_socket_is_never_asked(self) -> None:
         before = self.open_descriptors()
-        self.assertEqual(self.uplink.handle({"command": command, "note": ""}), "proof_uploaded")
+        self.assertEqual(self.fetch(), "proof_uploaded")
         self.assertEqual(self.open_descriptors(), before)
-        self.assertEqual(
-            self.sockets.calls,
-            [
-                (
-                    "main",
-                    {
-                        "ask_id": "a42",
-                        "command": command,
-                        "epoch": 3,
-                        "ledger_id": LEDGER_A,
-                        "op": FETCH_PROOF,
-                        "proof_sha256": self.digest,
-                        "request_key": "rk-proof",
-                    },
-                )
-            ],
-        )
         [(request_key, size, chunks)] = self.server.media
         self.assertEqual((request_key, size), ("rk-proof", len(self.PROOF)))
         self.assertEqual([len(chunk) for chunk in chunks], [65536, 65536, 22528])
         self.assertEqual(b"".join(chunks), self.PROOF)
-        self.assertEqual(self.server.receipts, [])
+        self.assertEqual((self.sockets.calls, self.server.receipts), ([], []))
 
-    def test_a_proof_is_fetched_whatever_the_projection_says_about_it(self) -> None:
-        for label, body in (
-            ("lists another proof", canonical_json(fleet_document(LEDGER_A, seq=11, proofs=[proof_entry(b"other")]))),
-            ("is unreadable", "{not json"),
+    def test_a_dead_or_stopped_writer_never_keeps_a_listed_proof_from_the_captain(self) -> None:
+        self.uplink.sockets = sockline.call
+        self.assertEqual(promptly(self.fetch), "proof_uploaded")
+        stopped = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(stopped.close)
+        stopped.bind(str(self.root_a / "s.sock"))
+        stopped.listen(1)
+        self.assertEqual(promptly(self.fetch), "proof_uploaded")
+        self.assertEqual(self.uploads(), [self.PROOF, self.PROOF])
+
+    def test_a_proof_the_live_manifest_does_not_list_for_this_ask_is_refused_before_the_ledger_is_read(self) -> None:
+        self.ledger.path.write_bytes(b"not a ledger")
+        listed = proof_entry(self.PROOF)
+        elsewhere = fleet_document(LEDGER_A, fleet="main", proofs=[listed])
+        unlisted: dict[str, Callable[[], object]] = {
+            "lists another proof": lambda: self.list_proofs(proof_entry(b"other")),
+            "lists no proof": self.list_proofs,
+            "gives a size that is text": lambda: self.list_proofs({**listed, "bytes": str(len(self.PROOF))}),
+            "gives a size that is a flag": lambda: self.list_proofs({**listed, "bytes": True}),
+            "gives no size": lambda: self.list_proofs({"sha256": self.DIGEST}),
+            "is for a later epoch": lambda: self.list_proofs(listed, epoch=4),
+            "carries a hold token": lambda: write_fleet(
+                self.fleets_root, "main", digested({**elsewhere, "hold_token": HOLD})
+            ),
+            "does not match its digest": lambda: write_fleet(self.fleets_root, "main", {**elsewhere, "seq": 99}),
+            "is not JSON": lambda: write_atomic(self.manifest, b"{not json"),
+            "is a list": lambda: write_atomic(self.manifest, b"[]\n"),
+            "is missing": self.manifest.unlink,
+        }
+        for label, arrange in unlisted.items():
+            with self.subTest(manifest=label):
+                arrange()
+                self.assertEqual(self.fetch(), "proof_not_in_manifest")
+        self.list_proofs(listed)
+        self.assertEqual(self.fetch(ask_id="a43"), "proof_not_in_manifest")
+        self.assertEqual(self.fetch(sha256_hex(b"other")), "proof_not_in_manifest")
+        self.assertEqual((self.server.media, self.sockets.calls), ([], []))
+        self.assertEqual(self.fetch(), "proof_ledger_unreadable")
+
+    def test_the_live_manifest_decides_and_never_the_copy_the_uplink_last_pushed(self) -> None:
+        self.list_proofs()
+        self.step()
+        self.assertEqual(self.fetch(), "proof_not_in_manifest")
+        self.list_proofs(proof_entry(self.PROOF))
+        self.assertEqual(self.fetch(), "proof_uploaded")
+        self.assertEqual(self.uploads(), [self.PROOF])
+
+    def test_every_kind_of_bucket_record_and_the_asks_own_proof_file_name_the_bytes(self) -> None:
+        self.stored.unlink()
+        for kind in ("artifact_put", "plan_put", "log_put"):
+            with self.subTest(kind=kind):
+                self.ledger.write("DELETE FROM events")
+                self.store(f"tasks/a42/kept/{kind.replace('_', '-')}.bin", kind)
+                self.assertEqual(self.fetch(), "proof_uploaded")
+        self.ledger.write("DELETE FROM events")
+        loose = self.tmp / "loose" / "proof.bin"
+        write_atomic(loose, self.PROOF)
+        self.ledger.ask("a42", str(loose), self.DIGEST)
+        self.assertEqual(self.fetch(), "proof_uploaded")
+        self.assertEqual(self.uploads(), [self.PROOF] * 4)
+
+    def test_a_proof_the_ledger_does_not_hold_or_a_ledger_that_cannot_be_read_uploads_nothing(self) -> None:
+        good = {"key": self.KEY, "sha256": self.DIGEST, "size_bytes": len(self.PROOF)}
+        self.ledger.write("DELETE FROM events")
+        self.assertEqual(self.fetch(), "proof_not_in_ledger")
+        self.ledger.ask("a42", str(self.stored), sha256_hex(b"other"))
+        self.ledger.ask("a43", str(self.stored), self.DIGEST)
+        self.ledger.event("a43", "proof_put", good)
+        self.ledger.event("a42", "task_checkpoint", good)
+        for recorded in (
+            "{not json",
+            "[]",
+            '"text"',
+            canonical_json({**good, "key": 7}),
+            canonical_json({**good, "sha256": sha256_hex(b"other")}),
+            canonical_json({"sha256": self.DIGEST}),
         ):
-            with self.subTest(projection=label):
-                write_atomic(self.root_a / "projection" / "fleet-1.json", body.encode("utf-8"))
-                self.step()
-                self.assertEqual(self.fetch(self.digest), "proof_uploaded")
-        self.assertEqual([b"".join(chunks) for _, _, chunks in self.server.media], [self.PROOF, self.PROOF])
-
-    def test_a_ledger_refusal_is_named_and_nothing_is_uploaded(self) -> None:
-        asked = {"op": FETCH_PROOF, "request_key": "rk-proof"}
-        refusals: tuple[tuple[dict[str, object], str], ...] = (
-            (ledger_reply("rejected", asked, reason="proof_not_in_ledger"), "proof_not_in_ledger"),
-            (ledger_reply("rejected", asked, reason="unknown_ask"), "unknown_ask"),
-            (ledger_reply("rejected", asked, reason="proof_bytes_mismatch"), "proof_bytes_mismatch"),
-            (ledger_reply("rejected", asked, reason="ledger_moved"), "ledger_moved"),
-            (ledger_reply("expired", asked, expires_at_unix=EPOCH + 30), "expired"),
-            (refused_reply("invalid_payload", "the payload could not be read"), "proof_refused"),
-            ({"detail": "the database is locked", "error": "database_unavailable", "ok": False}, "proof_refused"),
-            ({"result": "rejected", "detail": {"reason": "Not A Token!"}}, "proof_refused"),
-            ({}, "proof_refused"),
-        )
-        for reply, outcome in refusals:
-            with self.subTest(reply=reply):
-                self.sockets.proofs[self.digest] = reply
-                self.assertEqual(self.fetch(self.digest), outcome)
-        self.assertEqual((self.server.media, self.server.receipts), ([], []))
-
-    def test_an_applied_reply_that_does_not_name_this_proof_is_not_trusted(self) -> None:
-        good = self.sockets.proofs[self.digest]
-        for label, reply in (
-            ("another digest", {**good, "sha256": sha256_hex(b"other")}),
-            ("no digest", {name: value for name, value in good.items() if name != "sha256"}),
-            ("no path", {name: value for name, value in good.items() if name != "proof_path"}),
-            ("a path that is not text", {**good, "proof_path": 7}),
-            ("a size that is not a number", {**good, "bytes": str(len(self.PROOF))}),
-            ("a size that is a flag", {**good, "bytes": True}),
-        ):
-            with self.subTest(reply=label):
-                self.sockets.proofs[self.digest] = reply
-                self.assertEqual(self.fetch(self.digest), "unrecognized_reply")
+            self.ledger.event("a42", "proof_put", recorded)
+        self.assertEqual(self.fetch(), "proof_not_in_ledger")
         self.assertEqual(self.server.media, [])
+        self.ledger.event("a42", "proof_put", good)
+        self.assertEqual(self.fetch(), "proof_uploaded")
+        self.ledger.path.write_bytes(b"not a ledger")
+        self.assertEqual(self.fetch(), "proof_ledger_unreadable")
+        for leftover in self.root_a.glob("ledger.db*"):
+            leftover.unlink()
+        self.assertEqual(self.fetch(), "proof_ledger_unreadable")
+        self.assertEqual(self.uploads(), [self.PROOF])
 
-    def test_bytes_that_do_not_match_the_ledgers_answer_are_never_uploaded(self) -> None:
+    def test_bytes_that_differ_from_the_listed_proof_are_never_uploaded(self) -> None:
         before = self.open_descriptors()
         write_atomic(self.stored, self.PROOF[:-1] + b"\x00")
-        self.assertEqual(self.fetch(self.digest), "proof_bytes_mismatch")
+        self.assertEqual(self.fetch(), "proof_bytes_mismatch")
         write_atomic(self.stored, self.PROOF + b"\x00")
-        self.assertEqual(self.fetch(self.digest), "proof_bytes_mismatch")
-        write_atomic(self.stored, self.PROOF)
-        self.sockets.proofs[self.digest] = {**self.sockets.proofs[self.digest], "bytes": len(self.PROOF) - 1}
-        self.assertEqual(self.fetch(self.digest), "proof_bytes_mismatch")
+        self.assertEqual(self.fetch(), "proof_bytes_mismatch")
         self.stored.unlink()
-        self.assertEqual(self.fetch(self.digest), "proof_bytes_missing")
-        self.stored.symlink_to(self.root_a / "projection" / "fleet-1.json")
-        self.assertEqual(self.fetch(self.digest), "proof_bytes_missing")
-        self.stored.unlink()
+        self.assertEqual(self.fetch(), "proof_bytes_missing")
         self.stored.mkdir()
-        self.assertEqual(self.fetch(self.digest), "proof_bytes_missing")
-        self.assertEqual(self.server.media, [])
+        self.assertEqual(self.fetch(), "proof_bytes_missing")
+        self.assertEqual((self.server.media, self.open_descriptors()), ([], before))
+        self.stored.rmdir()
+        write_atomic(self.stored, self.PROOF[:-1] + b"\x00")
+        self.store("tasks/a42/proofs/0002-true-copy")
+        self.assertEqual(self.fetch(), "proof_uploaded")
         self.assertEqual(self.open_descriptors(), before)
+
+    def test_a_symlink_anywhere_on_the_way_to_the_bytes_is_never_followed(self) -> None:
+        mirror = self.tmp / "mirror"
+        write_atomic(mirror / self.KEY, self.PROOF)
+        self.stored.unlink()
+        self.stored.symlink_to(mirror / self.KEY)
+        self.assertEqual(self.fetch(), "proof_bytes_missing")
+        shutil.rmtree(self.bucket / "tasks")
+        (self.bucket / "tasks").symlink_to(mirror / "tasks")
+        self.assertEqual(self.fetch(), "proof_bytes_missing")
+        shutil.rmtree(self.bucket)
+        self.bucket.symlink_to(mirror)
+        self.assertEqual(self.fetch(), "proof_bytes_missing")
+        self.ledger.write("DELETE FROM events")
+        link = self.tmp / "link.bin"
+        link.symlink_to(mirror / self.KEY)
+        for proof_path in (str(link), f"{mirror / self.KEY}\x00"):
+            with self.subTest(proof_path=proof_path):
+                self.ledger.ask("a42", proof_path, self.DIGEST)
+                self.assertEqual(self.fetch(), "proof_bytes_missing")
+        self.assertEqual(self.server.media, [])
+        self.bucket.unlink()
+        mirror.rename(self.bucket)
+        self.ledger.put("a42", self.KEY, self.PROOF)
+        self.assertEqual(self.fetch(), "proof_uploaded")
+
+    def test_a_bucket_key_that_could_leave_the_bucket_names_no_bytes(self) -> None:
+        loose = self.tmp / "loose.bin"
+        for outside in (loose, self.root_a / "outside.bin", self.bucket / ".hidden" / "proof.bin"):
+            write_atomic(outside, self.PROOF)
+        for inside in ("tasks/.proof.bin", "Tasks/proof.bin"):
+            write_atomic(self.bucket / inside, self.PROOF)
+        keys = (
+            "../outside.bin",
+            "tasks/../../outside.bin",
+            "tasks/a42/proofs/../../../../outside.bin",
+            str(loose),
+            f"/{self.KEY}",
+            f"{self.KEY}/",
+            f"{self.KEY}\x00",
+            self.KEY.replace("/", "//", 1),
+            ".hidden/proof.bin",
+            "tasks/.proof.bin",
+            "Tasks/proof.bin",
+            "tasks/a42/proofs/..",
+            "..",
+            "",
+        )
+        for key in keys:
+            with self.subTest(key=key):
+                self.ledger.write("DELETE FROM events")
+                self.ledger.put("a42", key, self.PROOF)
+                self.assertEqual(self.fetch(), "proof_not_in_ledger")
+        self.assertEqual(self.server.media, [])
 
     def test_a_fifo_in_place_of_a_proof_never_blocks(self) -> None:
         self.stored.unlink()
         os.mkfifo(self.stored)
-        self.assertEqual(promptly(lambda: self.fetch(self.digest)), "proof_bytes_missing")
+        self.assertEqual(promptly(self.fetch), "proof_bytes_missing")
         self.assertEqual(self.server.media, [])
 
-    def test_an_expired_or_malformed_fetch_is_refused_before_the_socket(self) -> None:
-        self.assertEqual(self.fetch(self.digest, expires=EPOCH), "expired")
-        self.assertEqual(self.fetch(self.digest, expires=EPOCH - 1), "expired")
-        self.assertEqual(self.fetch(self.digest, expires=None), "expired")
-        for digest in ("../hold-tokens.json", self.digest.upper(), self.digest[:-1], "", 7, None):
+    def test_an_expired_or_malformed_fetch_is_refused_before_anything_is_read(self) -> None:
+        self.manifest.unlink()
+        self.assertEqual(self.fetch(expires=EPOCH), "expired")
+        self.assertEqual(self.fetch(expires=EPOCH - 1), "expired")
+        self.assertEqual(self.fetch(expires=None), "expired")
+        for digest in ("../hold-tokens.json", self.DIGEST.upper(), self.DIGEST[:-1], "", 7, None):
             with self.subTest(digest=digest):
-                payload: dict[str, object] = {"ask_id": "a42", "proof_sha256": digest}
-                command = self.signer.command(FETCH_PROOF, payload, "rk-proof")
-                self.assertEqual(self.uplink.handle(command), "malformed")
+                self.assertEqual(self.uplink.handle(self.command(digest)), "malformed")
+        for ask_id in (7, None, ["a42"]):
+            with self.subTest(ask_id=ask_id):
+                self.assertEqual(self.uplink.handle(self.command(ask_id=ask_id)), "malformed")
         self.assert_nothing_ran()
-        self.assertEqual(self.fetch(self.digest, expires=EPOCH + 1), "proof_uploaded")
+        self.list_proofs(proof_entry(self.PROOF))
+        self.assertEqual(self.fetch(expires=EPOCH + 1), "proof_uploaded")
 
-    def test_a_dead_socket_or_a_failed_upload_uploads_nothing_and_leaks_no_descriptor(self) -> None:
+    def test_a_failed_upload_leaks_no_descriptor_and_the_next_fetch_still_works(self) -> None:
         before = self.open_descriptors()
-        self.sockets.down = {"main"}
-        self.assertEqual(self.fetch(self.digest), "socket_down")
-        self.sockets.down = set()
         with mock.patch.object(self.server, "post_media", side_effect=ServerRefusedError("HTTP 422")):
-            self.assertEqual(self.fetch(self.digest), "server_refused")
+            self.assertEqual(self.fetch(), "server_refused")
         self.assertEqual(self.open_descriptors(), before)
         self.server.down = True
         with self.assertRaises(LinkDownError):
-            self.fetch(self.digest)
+            self.fetch()
         self.assertEqual(self.open_descriptors(), before)
         self.server.down = False
 
@@ -1240,11 +1342,11 @@ class FetchProofTest(UplinkCase):
             raise ServerRefusedError("HTTP 500")
 
         with mock.patch.object(self.server, "post_media", half_read):
-            self.assertEqual(self.fetch(self.digest), "server_refused")
+            self.assertEqual(self.fetch(), "server_refused")
         self.assertEqual(self.open_descriptors(), before)
         self.assertEqual((self.server.media, self.server.receipts), ([], []))
-        self.assertEqual(self.uplink.outcomes, {"server_refused": 2, "socket_down": 1})
-        self.assertEqual(self.fetch(self.digest), "proof_uploaded")
+        self.assertEqual(self.uplink.outcomes, {"server_refused": 2})
+        self.assertEqual(self.fetch(), "proof_uploaded")
         self.assertEqual(self.open_descriptors(), before)
 
 
@@ -1697,39 +1799,28 @@ class LaneTest(UplinkCase):
 
 
 class ConfidentialityTest(UplinkCase):
-    def test_the_ledger_database_is_never_opened_and_hold_tokens_never_leave(self) -> None:
-        write_hold_token(self.root_a, self.doc_a, HOLD)
-        digest = self.sockets.hold_proof(self.tmp / "bucket" / "a42.bin", b"proof bytes")
-        (self.root_a / "ledger.db").write_bytes(b"SQLite format 3\x00")
-        opened: list[str] = []
-        real_open, real_os_open = builtins.open, os.open
-
-        def spy_open(file: object, *args: object, **kwargs: object) -> object:
-            opened.append(str(file))
-            return real_open(file, *args, **kwargs)
-
-        def spy_os_open(path: object, *args: object, **kwargs: object) -> int:
-            opened.append(str(path))
-            return real_os_open(path, *args, **kwargs)
-
+    def test_hold_tokens_never_leave_and_the_ledger_is_only_ever_read(self) -> None:
+        proof = b"proof bytes"
+        document = fleet_document(LEDGER_A, fleet="main", proofs=[proof_entry(proof)])
+        write_fleet(self.fleets_root, "main", document)
+        write_hold_token(self.root_a, document, HOLD)
+        ledger = FakeLedger(self.root_a)
+        ledger.ask("a42")
+        ledger.hold("a42", HOLD)
+        ledger.put("a42", "tasks/a42/proofs/0001-proof", proof)
+        write_atomic(self.root_a / "bucket" / "tasks" / "a42" / "proofs" / "0001-proof", proof)
+        kept = ledger.path.read_bytes()
         self.server.fences = {LEDGER_A: [self.fence("rk-0")]}
-        with (
-            mock.patch.object(builtins, "open", spy_open),
-            mock.patch.object(io, "open", spy_open),
-            mock.patch.object(os, "open", spy_os_open),
-        ):
-            self.sync()
-            self.uplink.handle(self.resolve("rk-1"))
-            self.uplink.handle(self.signer.command(RANK_EDIT, {"ask_id": "a42", "captain_rank": 1}, "rk-2"))
-            self.uplink.handle(self.signer.command(FETCH_PROOF, {"ask_id": "a42", "proof_sha256": digest}, "rk-3"))
-            self.uplink.publish_status()
-        self.assertTrue(any(name.endswith("fleet-1.json") for name in opened))
-        self.assertEqual([name for name in opened if "ledger.db" in name], [])
-        self.assertEqual(
-            self.sockets.ops(), [("main", FENCE), ("main", CARD_RESOLVE), ("main", RANK_EDIT), ("main", FETCH_PROOF)]
-        )
+        self.sync()
+        self.uplink.handle(self.resolve("rk-1", document))
+        self.uplink.handle(self.signer.command(RANK_EDIT, {"ask_id": "a42", "captain_rank": 1}, "rk-2"))
+        fetch = {"ask_id": "a42", "proof_sha256": sha256_hex(proof)}
+        self.assertEqual(self.uplink.handle(self.signer.command(FETCH_PROOF, fetch, "rk-3")), "proof_uploaded")
+        self.uplink.publish_status()
+        self.assertEqual(ledger.path.read_bytes(), kept)
+        self.assertEqual(self.sockets.ops(), [("main", FENCE), ("main", CARD_RESOLVE), ("main", RANK_EDIT)])
         self.assertEqual(self.sockets.calls[1][1]["local_hold_token"], HOLD)
-        self.assertEqual([b"".join(chunks) for _, _, chunks in self.server.media], [b"proof bytes"])
+        self.assertEqual([b"".join(chunks) for _, _, chunks in self.server.media], [proof])
         everything = (
             self.uploaded() + canonical_json(self.server.media[0][:2]) + (self.state_dir / "status.json").read_text()
         )
@@ -1766,6 +1857,13 @@ class ConfidentialityTest(UplinkCase):
 
     def test_a_name_that_only_resembles_a_hold_token_is_still_uploaded(self) -> None:
         write_fleet(self.fleets_root, "main", digested({**self.doc_a, "thresholdTokens": 3, "holder": "token ring"}))
+        self.sync()
+        self.assertEqual(self.pushed_ledgers(), [LEDGER_A, LEDGER_B])
+
+    def test_words_that_only_mention_a_hold_token_are_still_uploaded(self) -> None:
+        write_hold_token(self.root_a, self.doc_a, HOLD)
+        words = {"summary": "Rotate the hold_token before the hold token audit", "steps": ["read local_hold_token"]}
+        write_fleet(self.fleets_root, "main", digested({**self.doc_a, **words}))
         self.sync()
         self.assertEqual(self.pushed_ledgers(), [LEDGER_A, LEDGER_B])
 
@@ -1883,6 +1981,19 @@ class StatusTest(UplinkCase):
             self.uplink.backoff = 0.01
             self.run_until(named)
         self.assertEqual(read_status(self.state_dir, EPOCH)["link"], "down")
+
+    def test_a_long_link_outage_keeps_the_status_fresh(self) -> None:
+        self.server.down = True
+        self.uplink.backoff = 30.0
+
+        def fresh_long_after_the_link_went_down() -> bool:
+            self.now += 1
+            status = read_status(self.state_dir, int(self.now))
+            return self.now > EPOCH + 60 and status["running"] is True and status.get("link") == "down"
+
+        with mock.patch.object(uplink, "STATUS_EVERY_SECONDS", 0.01):
+            self.run_until(fresh_long_after_the_link_went_down)
+        self.assertEqual(self.server.events, [])
 
     def test_an_idle_uplink_keeps_its_status_fresh(self) -> None:
         self.sync()

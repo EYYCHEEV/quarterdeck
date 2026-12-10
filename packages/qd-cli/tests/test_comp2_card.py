@@ -6,7 +6,7 @@ import unittest
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
-from comp2_support import NOW, SEAT, CrashAt, SeatCase, SimulatedCrash, chat
+from comp2_support import NOW, SEAT, CrashAt, PassAt, SeatCase, SimulatedCrash, chat
 
 from qd_cli.card_cmd import CATEGORIES, MAX_NUMBER, CardError, CardRequest, CardResult, create_card
 from qd_cli.journal import Journal
@@ -479,6 +479,21 @@ class CardDeliveryTest(CardCase):
         self.home.refusing = set()
         again = self.flush()
         self.assertEqual((again.sent, again.pending, self.home.sent), ((), 0, []))
+
+    def test_a_card_another_pass_refused_first_fails_loudly(self) -> None:
+        self.home.refusing = {KIND_CARD}
+        self.use_fault(PassAt("publish:dir-fsynced", self.flush))
+        with self.assertRaisesRegex(
+            CardError, r"the home store refused this card \(on an earlier delivery pass\).*kept under refused/"
+        ):
+            self.ask()
+        self.assertEqual((self.home.sent, self.queued(), self.refused_ids()), ([], [], ["card-bot-a-7"]))
+
+    def test_a_card_another_pass_delivered_first_is_reported_as_sent(self) -> None:
+        self.use_fault(PassAt("publish:dir-fsynced", self.flush))
+        result = self.ask()
+        self.assertEqual((result.card_id, result.flushed), ("bot-a-7", True))
+        self.assertEqual((self.sent_card(), self.queued(), self.refused()), (SAMPLE_CARD, [], []))
 
     def test_a_card_refused_after_it_was_queued_is_reported_by_the_flush(self) -> None:
         self.home.down = True

@@ -1,3 +1,4 @@
+import concurrent.futures
 import contextlib
 import copy
 import io
@@ -6,12 +7,13 @@ import os
 import pathlib
 import pickle
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from unittest import mock
 
 TESTS = pathlib.Path(__file__).resolve().parent
@@ -21,13 +23,16 @@ sys.path[:0] = [str(TESTS), str(PACKAGE_ROOT)]
 
 from comp2_wire_support import (
     BOT_TOKEN,
+    CAPTAIN_ADDRESS,
     CLIENT_ID_RULE,
     DOMAIN,
     EPOCH,
     MAIL_KEY,
+    OLDEST_FIRST,
     PEER_PATIENCE_S,
     PNG,
     RECEIPT_KEYS,
+    RECEIVED_UNIX,
     REPLY_KEYS,
     SEAT,
     FakeDesk,
@@ -39,6 +44,7 @@ from comp2_wire_support import (
     LoopbackHttp,
     SocketPeer,
     WireCase,
+    captain_mail,
     cleaned,
     read_request_line,
     sha256_hex,
@@ -57,13 +63,15 @@ from qd_cli.reply import owed
 from qd_cli.reply_cmd import ReplyRequest
 from qd_cli.reply_cmd import reply as rich_reply
 from qd_cli.seat_socket import SeatSocketHome
-from qd_cli.sendq import flush
+from qd_cli.sendq import FLUSH_LOCK, flush
+from qd_cli.waiter import SystemClock, Waiter, WaiterConfig
 from qd_cli.wire import WireConfigError
 
 SESSION_URL = "https://mail.example.test/jmap/session"
 API_URL = "https://mail.example.test/jmap/"
 DEADLINE_S = 0.3
 SLACK_S = 2.0
+TURN_WAIT_S = 0.3
 SLOW_ANSWER = b'{"ok":true,"padding":"' + b"x" * 60 + b'"}\n'
 STORED_PNG = sha256_hex(cleaned(PNG))
 REFUSED_CODES = ("bad_request", "quote", "attachment", "picture_refused")
@@ -185,6 +193,40 @@ def card_item(card_id: str = "bot-a-7") -> Json:
         "kind": "card",
         "seat_id": SEAT,
     }
+
+
+def no_bot_route(*_request: object) -> tuple[int, bytes]:
+    raise AssertionError("a pull never calls the bot routes")
+
+
+class ParkedHome:
+    def __init__(self, home: RichHome, park_sends: bool = False) -> None:
+        self.home = home
+        self.park_sends = park_sends
+        self.parked = threading.Event()
+        self.release = threading.Event()
+        self.uploads = 0
+
+    def park(self) -> None:
+        if self.parked.is_set():
+            return
+        self.parked.set()
+        if not self.release.wait(PEER_PATIENCE_S):
+            raise AssertionError("the parked delivery was never released")
+
+    def fetch(self) -> list[dict[str, object]]:
+        return self.home.fetch()
+
+    def send(self, item: Mapping[str, object]) -> None:
+        if self.park_sends:
+            self.park()
+        self.home.send(item)
+
+    def put_media(self, name: str, path: pathlib.Path) -> StoredMedia:
+        self.uploads += 1
+        if not self.park_sends:
+            self.park()
+        return self.home.put_media(name, path)
 
 
 class SocklineTest(WireCase):
@@ -839,6 +881,185 @@ class JmapMailTest(WireCase):
         self.assertIs(type(failure.exception), HomeStoreError)
         self.assertEqual(self.jmap.emails["in-3"]["keywords"], {})
 
+    def test_captain_chats_are_pulled_oldest_first_as_seat_chat_1_under_their_mail_ids(self) -> None:
+        extras = {
+            "attachments": [{"mime": "image/png", "name": "door.png", "sha256": STORED_PNG, "size": 64}],
+            "forwardedFrom": {
+                "at": "2026-12-10T03:29:00-05:00",
+                "from": "bot",
+                "messageId": f"qd.{'0' * 32}.bot-b@{DOMAIN}",
+                "seatId": "bot-b",
+                "textSha256": STORED_PNG,
+            },
+            "quote": {"id": "m0", "text": "the door"},
+        }
+        late = self.jmap.deliver("in-1", captain_mail("r2", "And the window.", "2026-12-10T08:31:00Z", **extras))
+        self.jmap.add("in-2", "inbox", "qd.mail-1@example.test")
+        early = self.jmap.deliver("in-3", captain_mail("r1", "Check the door file."))
+        self.jmap.add("out-1", "sent", "qd.mail-2@example.test")
+        fetched = HostedHome(BotRoutes("https://example.test", Secret(BOT_TOKEN), no_bot_route), self.mail).fetch()
+        self.assertEqual(
+            fetched,
+            [
+                chat_envelope(early, "captain", "Check the door file.", RECEIVED_UNIX),
+                {
+                    **chat_envelope(late, "captain", "And the window.", RECEIVED_UNIX + 60),
+                    "attachments": extras["attachments"],
+                    "quote": extras["quote"],
+                },
+            ],
+        )
+        self.assertEqual([getattr(envelope_from(chat), "id", None) for chat in fetched], [early, late])
+        self.assertRegex(early, rf"\Aqd\.[0-9a-f]{{32}}\.captain@{DOMAIN}\Z")
+        asked = [(name, args) for name, args in self.jmap.calls if name.startswith("Email/")]
+        self.assertEqual(
+            asked,
+            [
+                (
+                    "Email/query",
+                    {
+                        "accountId": "acct-1",
+                        "filter": {"inMailbox": "box-inbox"},
+                        "limit": 256,
+                        "position": 0,
+                        "sort": OLDEST_FIRST,
+                    },
+                ),
+                (
+                    "Email/get",
+                    {
+                        "accountId": "acct-1",
+                        "fetchTextBodyValues": True,
+                        "ids": ["in-3", "in-1", "in-2"],
+                        "properties": [
+                            "id",
+                            "messageId",
+                            "from",
+                            "sender",
+                            "subject",
+                            "receivedAt",
+                            "textBody",
+                            "bodyValues",
+                        ],
+                    },
+                ),
+            ],
+        )
+
+    def test_mail_that_is_not_the_captains_chat_for_this_bot_is_never_pulled(self) -> None:
+        good = captain_mail("r1", "Check the door file.")
+        words = json.loads(good["bodyValues"]["b"]["value"])
+
+        def worded(**changes: object) -> Json:
+            return {"bodyValues": {"b": {"value": json.dumps({**words, **changes})}}}
+
+        strangers: dict[str, Json] = {
+            "another bot's chat subject": {"subject": "CHAT: bot-b"},
+            "a card subject": {"subject": "CARD: Ship the door fix today?"},
+            "a chat subject with more words": {"subject": "CHAT: bot-a now"},
+            "no subject": {"subject": None},
+            "another sender": {"from": [{"email": f"bot-b@{DOMAIN}"}]},
+            "the captain's name at another domain": {"from": [{"email": "captain@elsewhere.example.test"}]},
+            "the captain's address only as a display name": {
+                "from": [{"email": f"bot-b@{DOMAIN}", "name": CAPTAIN_ADDRESS}]
+            },
+            "the captain beside a second sender": {"from": [{"email": CAPTAIN_ADDRESS}, {"email": f"bot-b@{DOMAIN}"}]},
+            "no sender": {"from": None},
+            "an empty sender list": {"from": []},
+            "a sender that is not a list": {"from": {"email": CAPTAIN_ADDRESS}},
+            "a sender entry that is bare text": {"from": [CAPTAIN_ADDRESS]},
+            "a sender address that is not text": {"from": [{"email": 7}]},
+            "a Sender header that names someone else": {"sender": [{"email": f"bot-b@{DOMAIN}"}]},
+            "a Sender header that is not a list": {"sender": CAPTAIN_ADDRESS},
+            "words that are not JSON": {"bodyValues": {"b": {"value": "Check the door file."}}},
+            "words that are a list": {"bodyValues": {"b": {"value": "[]"}}},
+            "words that hold a constant": {"bodyValues": {"b": {"value": '{"qd":"chat/1","bot":"bot-a","text":NaN}'}}},
+            "words nested too deep": {"bodyValues": {"b": {"value": "[" * 200_000 + "]" * 200_000}}},
+            "another schema": worded(qd="chat/2"),
+            "words for another bot": worded(bot="bot-b"),
+            "text that is not text": worded(text=7),
+            "no body part": {"textBody": []},
+            "a body part that names no value": {"textBody": [{"partId": "z", "type": "text/plain"}]},
+            "body parts that are not parts": {"textBody": [7, {"partId": ["b"]}]},
+            "body values that are not a mapping": {"bodyValues": 7},
+            "a body value that is not a mapping": {"bodyValues": {"b": "Check the door file."}},
+            "no message id": {"messageId": None},
+            "an empty message id list": {"messageId": []},
+            "a message id that is not text": {"messageId": [7]},
+            "a message id that is not a list": {"messageId": f"qd.{'1' * 32}.{CAPTAIN_ADDRESS}"},
+            "no arrival time": {"receivedAt": None},
+            "an arrival time that is not a date": {"receivedAt": "yesterday"},
+            "an arrival time without a zone": {"receivedAt": "2026-12-10T08:30:00"},
+            "an arrival time that is a number": {"receivedAt": RECEIVED_UNIX},
+        }
+        for label, changes in strangers.items():
+            with self.subTest(mail=label):
+                jmap = FakeJmap()
+                jmap.deliver("odd-1", {**captain_mail("s1", "Not for the seat."), **changes})
+                wanted = jmap.deliver("in-1", good)
+                self.assertEqual([chat["id"] for chat in self.mail_to("captain", jmap).fetch()], [wanted])
+
+    def test_the_captains_own_address_is_taken_in_any_letter_case_and_as_the_sender_header(self) -> None:
+        own = (
+            {"from": [{"email": "Captain@Example.TEST", "name": "The Captain"}]},
+            {"sender": [{"email": CAPTAIN_ADDRESS}]},
+            {"sender": []},
+        )
+        for captain in ("captain", CAPTAIN_ADDRESS, "Captain@Example.Test"):
+            for changes in own:
+                with self.subTest(captain=captain, changes=changes):
+                    jmap = FakeJmap()
+                    wanted = jmap.deliver("in-1", {**captain_mail("r1", "Check the door file."), **changes})
+                    self.assertEqual([chat["id"] for chat in self.mail_to(captain, jmap).fetch()], [wanted])
+
+    def test_one_message_is_pulled_once_and_a_later_pull_reads_only_mail_it_has_not_judged(self) -> None:
+        first = self.jmap.deliver("in-1", captain_mail("r1", "Check the door file."))
+        self.jmap.deliver("in-2", captain_mail("r1", "Check the door file.", "2026-12-10T08:30:05Z"))
+        self.jmap.deliver("odd-1", {**captain_mail("s1", "Not for the seat."), "subject": "CARD: Ship it?"})
+        once = self.mail.fetch()
+        self.assertEqual(once, [chat_envelope(first, "captain", "Check the door file.", RECEIVED_UNIX)])
+        self.assertEqual(self.mail.fetch(), once)
+        second = self.jmap.deliver("in-3", captain_mail("r2", "And the window.", "2026-12-10T08:31:00Z"))
+        self.assertEqual([chat["id"] for chat in self.mail.fetch()], [first, second])
+        read = [args["ids"] for name, args in self.jmap.calls if name == "Email/get"]
+        self.assertEqual(read, [["in-1", "odd-1", "in-2"], ["in-3"]])
+
+    def test_an_inbox_longer_than_one_page_is_pulled_whole(self) -> None:
+        stamps = [f"2026-12-10T08:{number // 60:02d}:{number % 60:02d}Z" for number in range(300)]
+        wanted = [
+            self.jmap.deliver(f"in-{number:03d}", captain_mail(f"r{number}", f"Message {number}.", stamp))
+            for number, stamp in enumerate(stamps)
+        ]
+        self.assertEqual([chat["id"] for chat in self.mail.fetch()], wanted)
+        self.assertEqual([args["position"] for name, args in self.jmap.calls if name == "Email/query"], [0, 256])
+
+    def test_mail_server_trouble_during_a_pull_is_the_store_being_down_and_the_next_pull_recovers(self) -> None:
+        wanted = self.jmap.deliver("in-1", captain_mail("r1", "Check the door file."))
+        troubles: dict[str, Callable[[], object]] = {
+            "the query is not allowed": lambda: self.jmap.method_errors.update({"Email/query": "forbidden"}),
+            "the read fails": lambda: self.jmap.method_errors.update({"Email/get": "serverFail"}),
+            "the query answers no list": lambda: self.jmap.swapped.update({"Email/query": {"ids": 7}}),
+            "the query lists a number": lambda: self.jmap.swapped.update({"Email/query": {"ids": [7]}}),
+            "the query answers nothing": lambda: self.jmap.swapped.update({"Email/query": {}}),
+            "the read answers no list": lambda: self.jmap.swapped.update({"Email/get": {"list": 7}}),
+            "the read lists a number": lambda: self.jmap.swapped.update({"Email/get": {"list": [7]}}),
+            "the read answers nothing": lambda: self.jmap.swapped.update({"Email/get": {}}),
+            "the answer is lost": lambda: self.jmap.lost.add("Email/get"),
+            "the answer is not an object": lambda: setattr(self.jmap, "raw", b"[]"),
+        }
+        for status in (401, 429, 500, 503):
+            troubles[f"HTTP {status}"] = lambda status=status: setattr(self.jmap, "status", status)
+        for label, break_it in troubles.items():
+            with self.subTest(trouble=label):
+                for mail in (self.mail_to(CAPTAIN_ADDRESS), self.mail_to("captain")):
+                    break_it()
+                    with self.assertRaises(HomeStoreError) as failure:
+                        mail.fetch()
+                    self.assertIs(type(failure.exception), HomeStoreError)
+                    self.jmap.method_errors, self.jmap.swapped, self.jmap.raw, self.jmap.status = {}, {}, None, 200
+                    self.jmap.lost.clear()
+                    self.assertEqual([chat["id"] for chat in mail.fetch()], [wanted])
+
     def test_the_mail_key_never_leaves_the_sessions_own_origin(self) -> None:
         elsewhere = (
             "https://elsewhere.example.test/jmap/",
@@ -1180,6 +1401,18 @@ class CliLocalTest(CliCase):
         self.ok("reply", "--body-file", str(self.file("words.md", b"From a file.\n")), "--client-id", "c2")
         self.assertEqual([self.desk.chats[key]["body"] for key in ("c1", "c2")], ["From a pipe.", "From a file."])
 
+    def test_a_body_file_that_cannot_be_read_is_refused_in_one_plain_line(self) -> None:
+        self.serve()
+        folder = self.tmp / "folder"
+        folder.mkdir()
+        for path in (self.tmp / "absent.md", folder):
+            for argv in (["reply"], card_argv()):
+                with self.subTest(path=path.name, command=argv[0]):
+                    refusal = self.refused(*argv, "--body-file", str(path))
+                    self.assertIn("--body-file cannot be read", refusal)
+                    self.assertNotIn("Traceback", refusal)
+        self.assertEqual((self.desk.requests, self.queued_ids(), self.outbox_ids()), ([], [], []))
+
     def test_text_that_is_not_utf_8_is_refused_in_one_plain_line(self) -> None:
         self.serve()
         words = self.file("words.md", b"caf\xe9 \xff\xfe")
@@ -1274,6 +1507,57 @@ class CliHostedTest(CliCase):
         self.assertEqual(self.bot_targets(), ["/bot/chat/receipt", "/bot/media"])
         self.assertEqual((self.queued_ids(), self.refused_ids(), self.outbox_ids()), ([], [], []))
         self.assertEqual((self.journaled(ANSWER), self.ok("owed")), ([["m1", "c1"]], {"owed": []}))
+
+    def test_a_hosted_pull_seat_hears_the_captain_with_nothing_put_in_the_spool_by_hand(self) -> None:
+        heard = self.jmap.deliver("in-1", captain_mail("r1", "Check the door file."))
+        self.jmap.deliver("odd-1", {**captain_mail("s1", "Not from the captain."), "from": [{"email": "x@x.test"}]})
+        self.jmap.deliver("odd-2", captain_mail("s2", "A quote that is not a quote.", quote="the door"))
+        self.jmap.deliver("odd-3", {**captain_mail("s3", "An id that is no token."), "messageId": ["not a token"]})
+        self.jmap.add("in-9", "inbox", "qd.mail-1@example.test")
+        pushed = self.ok("inbox")
+        self.assertEqual((pushed["pull"], pushed["items"], self.kept(self.seat.spool)), (False, [], []))
+        listed = self.ok("inbox", "--tier", "B")
+        self.assertEqual(
+            (listed["delivered"], listed["pull"], listed["outbox"]),
+            ([heard], True, {"pending": 0, "reachable": True, "refused": [], "sent": []}),
+        )
+        self.assertEqual(
+            [(item["msg_id"], item["sender"], item["text"], item["at_unix"]) for item in listed["items"]],
+            [(heard, "captain", "Check the door file.", RECEIVED_UNIX)],
+        )
+        again = self.ok("inbox", "--tier", "C")
+        self.assertEqual([item["msg_id"] for item in again["items"]], [heard])
+        self.assertEqual([item["id"] for item in self.kept(self.seat.spool)], [heard])
+        delivered = {(receipt["msg_id"], receipt["state"]) for receipt in self.hosted.receipts}
+        self.assertEqual(delivered, {(heard, "delivered")})
+        self.assertEqual(self.ok("read", heard), {"flushed": True, "missing": [], "read": [heard]})
+        answered = self.ok("reply", "On it.", "--to", heard, "--client-id", "c1")
+        self.assertEqual((answered["answers"], answered["flushed"]), ([heard], True))
+        self.assertEqual(self.jmap.words()["answers"], [heard])
+        for tier in ("B", "C"):
+            after = self.ok("inbox", "--tier", tier)
+            self.assertEqual((after["items"], after["delivered"], self.kept(self.seat.spool)), ([], [], []))
+        self.assertEqual((self.ok("owed"), self.journaled(ANSWER)), ({"owed": []}, [[heard, "c1"]]))
+        self.assertEqual(
+            [(receipt["msg_id"], receipt["state"]) for receipt in self.hosted.receipts],
+            [(heard, "delivered"), (heard, "delivered"), (heard, "read")],
+        )
+
+    def test_an_armed_hosted_seat_wakes_on_the_captains_mail_and_reports_it_delivered(self) -> None:
+        heard = self.jmap.deliver("in-1", captain_mail("r1", "Check the door file."))
+        self.env["QD_OWNER_PID"] = str(os.getpid())
+        armed = self.run_qd("seat", "arm", "--poll-s", "0.05")
+        self.assertEqual((armed.returncode, armed.stdout, armed.stderr), (0, "qd: 1 new (1 urgent)\n", ""))
+        self.assertEqual([item["id"] for item in self.kept(self.seat.spool)], [heard])
+        self.assertEqual(
+            [(receipt["msg_id"], receipt["state"]) for receipt in self.hosted.receipts], [(heard, "delivered")]
+        )
+
+    def test_a_mail_server_that_is_down_leaves_a_pull_seat_listing_what_it_already_holds(self) -> None:
+        self.chat("m1", "Check the door file.")
+        self.jmap.status = 503
+        listed = self.ok("inbox", "--tier", "B")
+        self.assertEqual(([item["msg_id"] for item in listed["items"]], listed["delivered"]), (["m1"], ["m1"]))
 
     def test_an_unknown_captain_account_keeps_the_reply_until_it_is_set_right(self) -> None:
         self.chat("m1")
@@ -1466,6 +1750,95 @@ class CliHostedTest(CliCase):
         refusal = self.refused("ack", "qd.mail-9@example.test")
         self.assertIn("refused this acknowledgement", refusal)
         self.assertEqual((self.queued_ids(), len(self.refused_ids())), ([], 1))
+
+
+class FlushTurnTest(CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.pool.shutdown)
+        self.chat("m1", "Check the door file.")
+
+    def local(self, park_sends: bool = False) -> tuple[FakeDesk, ParkedHome]:
+        desk = FakeDesk()
+        desk.captain_says("m1", "Check the door file.")
+        server = LineSocketServer(self.tmp / "local" / "seat.sock", desk)
+        self.addCleanup(server.close)
+        return desk, self.parked(SeatSocketHome(server.path, SEAT), park_sends)
+
+    def parked(self, home: RichHome, park_sends: bool = False) -> ParkedHome:
+        parked = ParkedHome(home, park_sends)
+        self.addCleanup(parked.release.set)
+        return parked
+
+    def waiter_pass(self, home: ParkedHome) -> None:
+        config, out = WaiterConfig(), io.StringIO()
+        Waiter(self.seat, self.journal, home, system_table(), SystemClock(), config, out, {}).drain_outbox(0.0)
+
+    def reply_parked_mid_upload(self, home: ParkedHome, *attachments: pathlib.Path) -> tuple[int, str, str]:
+        argv = ["reply", "On it.", "--to", "m1", "--client-id", "c1"]
+        for attachment in attachments:
+            argv += ["--attach", str(attachment)]
+        with mock.patch.object(cli, "home_of", return_value=home):
+            replying = self.pool.submit(self.qd, *argv)
+            self.assertTrue(home.parked.wait(PEER_PATIENCE_S))
+            passing = self.pool.submit(self.waiter_pass, home)
+            with self.assertRaises(concurrent.futures.TimeoutError):
+                passing.result(timeout=TURN_WAIT_S)
+            self.assertEqual(home.uploads, 1)
+            home.release.set()
+            passing.result(timeout=PEER_PATIENCE_S)
+            return replying.result(timeout=PEER_PATIENCE_S)
+
+    def test_a_waiter_pass_waits_out_a_hosted_reply_so_one_upload_one_sent_copy_and_one_mail_go_out(self) -> None:
+        hosted = FakeHosted()
+        self.addCleanup(hosted.close)
+        mail = JmapMail(hosted.session_url, Secret(MAIL_KEY), "captain", RefusedCopies(self.seat.unsent))
+        home = self.parked(HostedHome(BotRoutes(hosted.http.url, Secret(BOT_TOKEN)), mail))
+        answered = self.reply_parked_mid_upload(home, self.file("shot.png", PNG))
+        self.assertEqual(answered, (0, '{"answers":["m1"],"client_id":"c1","flushed":true}\n', ""))
+        self.assertEqual((home.uploads, hosted.uploads), (1, [PNG]))
+        self.assertEqual((hosted.jmap.subjects(), hosted.jmap.held_in("sent")), (["CHAT: bot-a"], ["made-1"]))
+        self.assertEqual((self.queued_ids(), self.refused_ids(), self.journaled(ANSWER)), ([], [], [["m1", "c1"]]))
+
+    def test_a_waiter_pass_waits_out_a_local_reply_so_its_attachments_are_never_pruned_under_it(self) -> None:
+        desk, home = self.local()
+        answered = self.reply_parked_mid_upload(home, self.file("one.png", PNG), self.file("two.png", PNG + b"\x00"))
+        self.assertEqual(answered, (0, '{"answers":["m1"],"client_id":"c1","flushed":true}\n', ""))
+        self.assertEqual([entry["name"] for entry in desk.chats["c1"]["attachments"]], ["one.png", "two.png"])
+        self.assertEqual((home.uploads, len(desk.uploads)), (2, 2))
+        self.assertEqual((self.queued_ids(), self.refused_ids(), owed(self.seat, self.journal)), ([], [], []))
+
+    def test_a_reply_the_waiter_pass_refused_first_exits_2_and_its_message_stays_owed(self) -> None:
+        desk, home = self.local(park_sends=True)
+        self.seat.publish_outbox(receipt_envelope("read", "m1", SEAT, 0, EPOCH))
+        argv = ("reply", "On it.", "--to", "m1", "--quote", "m0", "--quote-text", "the window", "--client-id", "c1")
+        with mock.patch.object(cli, "home_of", return_value=home):
+            passing = self.pool.submit(self.waiter_pass, home)
+            self.assertTrue(home.parked.wait(PEER_PATIENCE_S))
+            replying = self.pool.submit(self.qd, *argv)
+            with self.assertRaises(concurrent.futures.TimeoutError):
+                replying.result(timeout=TURN_WAIT_S)
+            self.assertEqual(self.queued_ids(), ["reply-c1"])
+            home.release.set()
+            passing.result(timeout=PEER_PATIENCE_S)
+            code, out, err = replying.result(timeout=PEER_PATIENCE_S)
+        self.assertEqual((code, out, err.count("\n")), (2, "", 1), err)
+        self.assertIn("refused this reply (on an earlier delivery pass)", err)
+        self.assertEqual((desk.chats, desk.marks, self.journaled(ANSWER)), ({}, [("m1", "read")], []))
+        self.assertEqual(
+            (self.queued_ids(), self.refused_ids(), owed(self.seat, self.journal)), ([], ["reply-c1"], ["m1"])
+        )
+
+    def test_the_turn_lock_is_never_taken_for_a_queued_item_and_outlives_the_flush(self) -> None:
+        desk, home = self.local()
+        home.release.set()
+        with mock.patch.object(cli, "home_of", return_value=home):
+            self.assertEqual(self.qd("reply", "On it.", "--to", "m1", "--client-id", "c1")[0], 0)
+            self.assertEqual(self.qd("reply", "Again.", "--to", "m1", "--client-id", "c2")[0], 0)
+        self.assertEqual(sorted(desk.chats), ["c1", "c2"])
+        self.assertEqual(os.listdir(self.seat.queue), [FLUSH_LOCK])
+        self.assertEqual(stat.S_IMODE((self.seat.queue / FLUSH_LOCK).stat().st_mode), 0o600)
 
 
 class CliPlainTest(CliCase):

@@ -27,6 +27,10 @@ METADATA = b"tEXtComment\x00taken on host-a"
 PNG = b"\x89PNG\r\n\x1a\n" + METADATA + bytes(range(64))
 MAIL_CAPABILITY = "urn:ietf:params:jmap:mail"
 WORDS_PROPERTY = "header:X-QD-Words:asText"
+CAPTAIN_ADDRESS = f"captain@{DOMAIN}"
+RECEIVED = "2026-12-10T08:30:00Z"
+RECEIVED_UNIX = 1_796_891_400
+OLDEST_FIRST = [{"isAscending": True, "property": "receivedAt"}]
 RECEIPT_KEYS = frozenset({"at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"})
 REPLY_KEYS = frozenset({"answers", "at_unix", "body", "client_id", "format", "gen", "id", "kind", "op", "seat_id"})
 CARD_KEYS = frozenset({"body", "card_id", "op", "options", "seat_id", "sent_at_unix", "title"})
@@ -57,6 +61,20 @@ def sniffed(data: bytes) -> str:
 
 def whole(value: object) -> bool:
     return type(value) is int and value >= 0
+
+
+def captain_mail(request_id: str, text: str, received: str = RECEIVED, **extra: object) -> Json:
+    words = {"qd": "chat/1", "bot": SEAT, "text": text, "clientId": request_id, "fresh": True, **extra}
+    digest = sha256_hex(f"captain\0chat:{SEAT}:{request_id}".encode())[:32]
+    return {
+        "bodyValues": {"b": {"value": json.dumps(words, separators=(",", ":"), ensure_ascii=False)}},
+        "from": [{"email": CAPTAIN_ADDRESS}],
+        "messageId": [f"qd.{digest}.{CAPTAIN_ADDRESS}"],
+        "receivedAt": received,
+        "subject": f"CHAT: {SEAT}",
+        "textBody": [{"partId": "b", "type": "text/plain"}],
+        "to": [{"email": f"{SEAT}@{DOMAIN}"}],
+    }
 
 
 class WireCase(unittest.TestCase):
@@ -391,6 +409,7 @@ class FakeJmap:
         self.emails: dict[str, Json] = {}
         self.delivered: list[Json] = []
         self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.calls: list[tuple[str, Json]] = []
         self.session: Json = {"apiUrl": "/jmap/", "primaryAccounts": {MAIL_CAPABILITY: "acct-1"}}
         self.status = 200
         self.method_errors: dict[str, str] = {}
@@ -411,6 +430,18 @@ class FakeJmap:
             "messageId": mail_id,
             "words": words,
         }
+
+    def deliver(self, email_id: str, mail: Json) -> str:
+        ids = mail.get("messageId")
+        mail_id = str(ids[0]) if isinstance(ids, list) and ids else ""
+        self.emails[email_id] = {
+            "keywords": {},
+            "mail": mail,
+            "mailboxIds": {"box-inbox": True},
+            "messageId": mail_id,
+            "words": "",
+        }
+        return mail_id
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: object) -> tuple[int, bytes]:
         self.requests.append((method, url, {name.lower(): value for name, value in headers.items()}))
@@ -445,6 +476,7 @@ class FakeJmap:
         )
 
     def respond(self, name: str, args: Json, tag: str) -> list[object]:
+        self.calls.append((name, args))
         if name in self.method_errors:
             return ["error", {"type": self.method_errors[name]}, tag]
         if name in self.swapped:
@@ -460,23 +492,38 @@ class FakeJmap:
         if name == "Mailbox/get":
             return {"list": [{"id": f"box-{role}", "role": role} for role in ("inbox", "drafts", "sent")]}
         if name == "Email/query":
-            box, header = args["filter"]["conditions"][0]["inMailbox"], args["filter"]["conditions"][1]["header"]
-            assert header[0] == "Message-ID"
-            return {
-                "ids": [
-                    email_id
-                    for email_id, email in self.emails.items()
-                    if box in email["mailboxIds"] and email["messageId"] == header[1]
-                ]
-            }
+            return {"ids": self.found(args)}
         if name == "Email/get":
             wanted = [email_id for email_id in args["ids"] if email_id in self.emails]
-            return {"list": [{"id": email_id, WORDS_PROPERTY: self.emails[email_id]["words"]} for email_id in wanted]}
+            return {"list": [self.shown(email_id, args) for email_id in wanted]}
         if name == "EmailSubmission/set":
             return self.submit(args)
         if "create" in args:
             return self.draft(args["create"]["m"])
         return self.update(args["update"])
+
+    def found(self, args: Json) -> list[str]:
+        chosen = args["filter"]
+        if "conditions" in chosen:
+            box, header = chosen["conditions"][0]["inMailbox"], chosen["conditions"][1]["header"]
+            assert header[0] == "Message-ID"
+            return [
+                email_id
+                for email_id, email in self.emails.items()
+                if box in email["mailboxIds"] and email["messageId"] == header[1]
+            ]
+        assert args["sort"] == OLDEST_FIRST
+        held = [email_id for email_id, email in self.emails.items() if chosen["inMailbox"] in email["mailboxIds"]]
+        held.sort(key=lambda email_id: str(self.emails[email_id].get("mail", {}).get("receivedAt")))
+        return held[args["position"] : args["position"] + args["limit"]]
+
+    def shown(self, email_id: str, args: Json) -> Json:
+        email = self.emails[email_id]
+        if args["properties"] == [WORDS_PROPERTY]:
+            return {"id": email_id, WORDS_PROPERTY: email["words"]}
+        assert args["fetchTextBodyValues"] is True
+        mail = email.get("mail", {})
+        return {"id": email_id, **{name: mail.get(name) for name in args["properties"] if name != "id"}}
 
     def draft(self, mail: Json) -> Json:
         if self.draft_refusal is not None:

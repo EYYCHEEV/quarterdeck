@@ -5,7 +5,7 @@ import unittest
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
-from comp2_support import NOW, SEAT, CrashAt, SeatCase, SimulatedCrash, chat, notice
+from comp2_support import NOW, SEAT, CrashAt, PassAt, SeatCase, SimulatedCrash, chat, notice
 
 from qd_cli.envelope import KIND_RECEIPT, KIND_REPLY
 from qd_cli.journal import ANSWER, DONE, READ, REPLY
@@ -333,6 +333,24 @@ class AckTest(ReceiptCase):
         self.assertEqual([item["mail_id"] for item in self.refused()], [MAIL_ID])
         self.home.refusing = set()
         self.assertEqual(self.flush().sent, ())
+
+    def test_an_acknowledgement_another_pass_refused_first_is_reported(self) -> None:
+        self.home.refusing = {KIND_MAIL_ACK}
+        self.use_fault(PassAt("publish:dir-fsynced", self.flush))
+        with self.assertRaisesRegex(
+            ReceiptError, r"refused this acknowledgement \(on an earlier delivery pass\).*kept under refused/"
+        ):
+            self.ack()
+        self.assertEqual((self.home.sent, self.queued()), ([], []))
+        self.assertEqual([item["mail_id"] for item in self.refused()], [MAIL_ID])
+
+    def test_an_acknowledgement_refused_long_ago_does_not_fail_the_one_sent_now(self) -> None:
+        self.home.refusing = {KIND_MAIL_ACK}
+        with self.assertRaises(ReceiptError):
+            self.ack()
+        self.home.refusing = set()
+        ack_id = self.ack()
+        self.assertEqual(([item["id"] for item in self.home.sent], self.queued()), ([ack_id], []))
 
     def test_an_acknowledgement_refused_after_it_was_queued_is_reported_by_the_flush(self) -> None:
         self.home.down = True

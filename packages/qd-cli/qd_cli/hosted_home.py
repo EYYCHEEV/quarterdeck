@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from qd_cli.contracts import canonical_json
-from qd_cli.envelope import KIND_RECEIPT, KIND_REPLY
+from qd_cli.envelope import KIND_RECEIPT, KIND_REPLY, chat_envelope
 from qd_cli.home import (
     HOME_SOCK_ENV,
     HOME_URL_ENV,
@@ -24,7 +25,17 @@ from qd_cli.media import blob_size, read_chunks
 from qd_cli.seat_dir import DIR_MODE, FILE_MODE, SeatDir, fsync_dir
 from qd_cli.seat_socket import SeatSocketHome
 from qd_cli.sockline import reject_constant
-from qd_cli.wire import CLIENT_ID, KIND_CARD, KIND_MAIL_ACK, WireConfigError, card_of, hosted_card, hosted_chat
+from qd_cli.wire import (
+    CHAT_SCHEMA,
+    CLIENT_ID,
+    KIND_CARD,
+    KIND_MAIL_ACK,
+    WireConfigError,
+    card_of,
+    hosted_card,
+    hosted_chat,
+    seat_chat,
+)
 
 Json = dict[str, Any]
 Call = tuple[str, Json]
@@ -35,6 +46,10 @@ HANDLED = "qd-handled"
 WORDS_PROPERTY = "header:X-QD-Words:asText"
 UNDO_PENDING = "pending"
 PAGE = 256
+CHAT_SENDER = "captain"
+CHAT_PROPERTIES = ["id", "messageId", "from", "sender", "subject", "receivedAt", "textBody", "bodyValues"]
+CHAT_EXTRAS = ("attachments", "forwardedFrom", "quote")
+OLDEST_FIRST = [{"isAscending": True, "property": "receivedAt"}]
 RECEIPT_ROUTE = "/bot/chat/receipt"
 MEDIA_ROUTE = "/bot/media"
 REFUSED_STATUSES = frozenset({400, 422})
@@ -87,6 +102,40 @@ def member(args: Json, group: str, key: str) -> Json | None:
     held = args.get(group)
     entry = held.get(key) if isinstance(held, dict) else None
     return entry if isinstance(entry, dict) else None
+
+
+def addresses(value: object) -> list[str] | None:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return None
+    found: list[str] = []
+    for entry in value:
+        email = entry.get("email") if isinstance(entry, dict) else None
+        if not isinstance(email, str):
+            return None
+        found.append(email.lower())
+    return found
+
+
+def text_body(mail: Json) -> str:
+    parts = mail.get("textBody")
+    words: list[str] = []
+    for part in parts if isinstance(parts, list) else []:
+        part_id = part.get("partId") if isinstance(part, dict) else None
+        held = member(mail, "bodyValues", part_id) if isinstance(part_id, str) else None
+        value = None if held is None else held.get("value")
+        if isinstance(value, str):
+            words.append(value)
+    return "".join(words)
+
+
+def received_unix(value: object) -> int | None:
+    try:
+        received = datetime.datetime.fromisoformat(value) if isinstance(value, str) else None
+        return None if received is None or received.tzinfo is None else int(received.timestamp())
+    except (ValueError, OverflowError):
+        return None
 
 
 class BotRoutes:
@@ -158,6 +207,7 @@ class JmapMail:
         self.bot = ""
         self.domain = ""
         self.boxes: dict[str, str] = {}
+        self.pulled: dict[str, Json | None] = {}
 
     def _fetch(self, method: str, url: str, payload: Json | None = None) -> Json:
         headers = {"Accept": "application/json", "Authorization": self.key.bearer()}
@@ -330,6 +380,51 @@ class JmapMail:
         if done.get("notUpdated") or not isinstance(updated, dict) or set(updated) != set(copies):
             raise HomeStoreError("the mail server did not mark every copy handled")
 
+    def _captain_chat(self, mail: Json) -> Json | None:
+        captain = self.recipient().lower()
+        if mail.get("subject") != f"CHAT: {self.bot}" or addresses(mail.get("from")) != [captain]:
+            return None
+        if addresses(mail.get("sender")) not in ([], [captain]):
+            return None
+        try:
+            document = json.loads(text_body(mail), parse_constant=reject_constant)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(document, dict) or document.get("qd") != CHAT_SCHEMA or document.get("bot") != self.bot:
+            return None
+        ids, text, sent_at = mail.get("messageId"), document.get("text"), received_unix(mail.get("receivedAt"))
+        mail_id = ids[0] if isinstance(ids, list) and ids else None
+        if not isinstance(mail_id, str) or not isinstance(text, str) or sent_at is None:
+            return None
+        extras = {key: document[key] for key in CHAT_EXTRAS if key in document}
+        return seat_chat({**chat_envelope(mail_id, CHAT_SENDER, text, sent_at), **extras})
+
+    def fetch(self) -> list[Json]:
+        self.connect()
+        chats: dict[str, Json] = {}
+        position = 0
+        while True:
+            page = {"filter": {"inMailbox": self.boxes["inbox"]}, "limit": PAGE, "position": position}
+            [found] = self._calls(("Email/query", {**page, "sort": OLDEST_FIRST}))
+            ids = found.get("ids")
+            if not isinstance(ids, list) or not all(isinstance(email_id, str) for email_id in ids):
+                raise HomeStoreError("the mail server's search answer is malformed")
+            unread = [email_id for email_id in ids if email_id not in self.pulled]
+            if unread:
+                wanted = {"fetchTextBodyValues": True, "ids": unread, "properties": CHAT_PROPERTIES}
+                [got] = self._calls(("Email/get", wanted))
+                for mail in objects(got.get("list"), "mail list"):
+                    email_id = mail.get("id")
+                    if isinstance(email_id, str):
+                        self.pulled[email_id] = self._captain_chat(mail)
+            for email_id in ids:
+                chat = self.pulled.get(email_id)
+                if chat is not None:
+                    chats.setdefault(str(chat["id"]), chat)
+            if len(ids) < PAGE:
+                return list(chats.values())
+            position += len(ids)
+
 
 class HostedHome:
     def __init__(self, bot: BotRoutes, mail: JmapMail) -> None:
@@ -337,7 +432,7 @@ class HostedHome:
         self.mail = mail
 
     def fetch(self) -> list[dict[str, object]]:
-        return []
+        return self.mail.fetch()
 
     def send(self, item: Mapping[str, object]) -> None:
         kind = item.get("kind")

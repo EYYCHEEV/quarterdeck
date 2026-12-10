@@ -8,6 +8,7 @@ import pathlib
 import queue
 import re
 import socket
+import sqlite3
 import stat
 import threading
 import time
@@ -41,6 +42,13 @@ FLEET_FILE = "fleet-1.json"
 HOLD_TOKENS_FILE = "hold-tokens.json"
 SOCKET_NAME = "s.sock"
 STATUS_FILE = "status.json"
+LEDGER_FILE = "ledger.db"
+BUCKET_DIR = "bucket"
+LEDGER_WAIT_SECONDS = 2.0
+PROOF_EVENT_KINDS = ("proof_put", "artifact_put", "plan_put", "log_put")
+PROOF_EVENTS = "SELECT payload_json FROM events WHERE ask_id = ? AND kind IN (?, ?, ?, ?)"
+BUCKET_KEY = re.compile(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9_-][a-z0-9._-]*)*")
+FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 HOLD_TOKEN_MARK = "hold_token"
 CAMEL_SEAM = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 HOLD_TOKEN_NAME = re.compile(r"(?<![a-z])hold[^a-z0-9]*token")
@@ -109,12 +117,17 @@ OUTCOME_SOCKET_DOWN = "socket_down"
 OUTCOME_SERVER_REFUSED = "server_refused"
 OUTCOME_UNRECOGNIZED = "unrecognized_reply"
 OUTCOME_FLEET_FAULT = "fleet_fault"
-OUTCOME_PROOF_REFUSED = "proof_refused"
+OUTCOME_UNLISTED = "proof_not_in_manifest"
+OUTCOME_LEDGER_UNREADABLE = "proof_ledger_unreadable"
+OUTCOME_NOT_IN_LEDGER = "proof_not_in_ledger"
+OUTCOME_BYTES_MISSING = "proof_bytes_missing"
+OUTCOME_BYTES_MISMATCH = "proof_bytes_mismatch"
 OUTCOME_QUEUED = "queued"
 LINK_CONNECTED = "connected"
 LINK_DOWN = "down"
 
 SocketCall = Callable[[pathlib.Path, Mapping[str, object]], dict[str, object]]
+ProofSource = Callable[[], int]
 
 
 class LinkDownError(Exception):
@@ -237,9 +250,7 @@ def names_hold_token(name: str) -> bool:
 
 def carries_hold_token(document: object, hold_tokens: frozenset[str]) -> bool:
     return any(
-        (is_name and names_hold_token(text))
-        or HOLD_TOKEN_MARK in text.lower()
-        or any(token in text for token in hold_tokens)
+        (is_name and names_hold_token(text)) or any(token in text for token in hold_tokens)
         for text, is_name in snapshot_strings(document)
     )
 
@@ -277,23 +288,88 @@ def descriptor_chunks(descriptor: int) -> Iterator[bytes]:
         yield chunk
 
 
-def open_proof(path: pathlib.Path, proof_sha256: str, size: int) -> int:
+def proof_matches(descriptor: int, proof_sha256: str, size: int) -> bool:
+    digest = hashlib.sha256()
+    whole = os.fstat(descriptor).st_size == size <= MAX_BYTES
+    while whole and (chunk := os.read(descriptor, CHUNK_BYTES)):
+        digest.update(chunk)
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    return whole and digest.hexdigest() == proof_sha256
+
+
+def open_proof(sources: Iterable[ProofSource], proof_sha256: str, size: int) -> int:
+    reason = OUTCOME_BYTES_MISSING
+    for source in sources:
+        try:
+            descriptor = source()
+        except (OSError, ValueError):
+            continue
+        matched = False
+        try:
+            matched = proof_matches(descriptor, proof_sha256, size)
+        finally:
+            if not matched:
+                os.close(descriptor)
+        if matched:
+            return descriptor
+        reason = OUTCOME_BYTES_MISMATCH
+    raise CommandRejectedError(reason)
+
+
+def open_bucket_object(bucket: pathlib.Path, key: str) -> int:
+    *folders, name = key.split("/")
+    directory = os.open(bucket, FOLDER_FLAGS)
     try:
-        descriptor = open_regular(path)
-    except OSError as error:
-        raise CommandRejectedError("proof_bytes_missing") from error
+        for folder in folders:
+            deeper = os.open(folder, FOLDER_FLAGS, dir_fd=directory)
+            os.close(directory)
+            directory = deeper
+        return open_regular(name, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def proof_sources(root: pathlib.Path, ask_id: str, proof_sha256: str) -> list[ProofSource]:
+    uri = f"file:{urllib.parse.quote(str(root / LEDGER_FILE))}?mode=ro"
     try:
-        digest = hashlib.sha256()
-        whole = os.fstat(descriptor).st_size == size <= MAX_BYTES
-        while whole and (chunk := os.read(descriptor, CHUNK_BYTES)):
-            digest.update(chunk)
-        if not whole or digest.hexdigest() != proof_sha256:
-            raise CommandRejectedError("proof_bytes_mismatch")
-        os.lseek(descriptor, 0, os.SEEK_SET)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=LEDGER_WAIT_SECONDS)) as ledger:
+            ask = ledger.execute("SELECT proof_path, proof_sha256 FROM asks WHERE id = ?", (ask_id,)).fetchone()
+            events = ledger.execute(PROOF_EVENTS, (ask_id, *PROOF_EVENT_KINDS)).fetchall()
+    except sqlite3.Error as unreadable:
+        raise CommandRejectedError(OUTCOME_LEDGER_UNREADABLE) from unreadable
+    sources: list[ProofSource] = []
+    if ask is not None and ask[1] == proof_sha256 and isinstance(ask[0], str) and ask[0]:
+        sources.append(functools.partial(open_regular, ask[0]))
+    for (recorded,) in events:
+        try:
+            payload = json.loads(recorded)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        key = payload.get("key") if isinstance(payload, dict) else None
+        if not isinstance(key, str) or payload.get("sha256") != proof_sha256:
+            continue
+        if ".." not in key and BUCKET_KEY.fullmatch(key) is not None:
+            sources.append(functools.partial(open_bucket_object, root / BUCKET_DIR, key))
+    if not sources:
+        raise CommandRejectedError(OUTCOME_NOT_IN_LEDGER)
+    return sources
+
+
+def manifest_bytes(root: pathlib.Path, command: Command, ask_id: str, proof_sha256: str) -> int:
+    try:
+        document = load_snapshot(root / PROJECTION_DIR / FLEET_FILE, hold_token_values(root))
+    except (SnapshotInvalidError, *FLEET_FAULTS) as unreadable:
+        raise CommandRejectedError(OUTCOME_UNLISTED) from unreadable
+    current = document["ledger_id"] == command.ledger_id and document["epoch"] == command.epoch
+    asks = document.get("asks")
+    for ask in asks if current and isinstance(asks, list) else []:
+        card = ask.get("card") if isinstance(ask, dict) and ask.get("id") == ask_id else None
+        proofs = card.get("proof") if isinstance(card, dict) else None
+        for proof in proofs if isinstance(proofs, list) else []:
+            size = proof.get("bytes") if isinstance(proof, dict) and proof.get("sha256") == proof_sha256 else None
+            if is_int(size):
+                return size
+    raise CommandRejectedError(OUTCOME_UNLISTED)
 
 
 def hold_entries(root: pathlib.Path) -> list[dict[str, object]]:
@@ -415,8 +491,6 @@ def socket_request(command: Command, hold_token: str | None, note: str) -> dict[
     }
     if command.kind == RANK_EDIT:
         return {**request, "captain_rank": payload["captain_rank"]}
-    if command.kind == FETCH_PROOF:
-        return {**request, "proof_sha256": payload["proof_sha256"]}
     return {
         **request,
         "expected_offer_hash": payload["offer_hash"],
@@ -433,12 +507,6 @@ def reason_of(reply: Mapping[str, object], fallback: str) -> str:
     detail = reply.get("detail")
     reason = detail.get("reason") if isinstance(detail, dict) else None
     return reason if isinstance(reason, str) and REASON.fullmatch(reason) else fallback
-
-
-def proof_refusal(reply: Mapping[str, object]) -> str:
-    result = reply.get("result")
-    named = result if isinstance(result, str) and REASON.fullmatch(result) and result != "rejected" else None
-    return named or reason_of(reply, OUTCOME_PROOF_REFUSED)
 
 
 def unwrap(raw: object) -> tuple[object, str]:
@@ -683,16 +751,11 @@ class Uplink:
     def fetch_proof(self, fleet: Fleet, command: Command, _note: str) -> str:
         if command.expires_at_unix is None or command.expires_at_unix <= self.clock():
             raise CommandRejectedError("expired")
-        proof_sha256 = command.payload["proof_sha256"]
-        if not isinstance(proof_sha256, str) or not is_sha256(proof_sha256):
+        ask_id, proof_sha256 = command.payload["ask_id"], command.payload["proof_sha256"]
+        if not isinstance(ask_id, str) or not isinstance(proof_sha256, str) or not is_sha256(proof_sha256):
             raise CommandRejectedError("malformed")
-        reply = self.ask(fleet, socket_request(command, None, ""))
-        if reply.get("result") != "applied":
-            raise CommandRejectedError(proof_refusal(reply))
-        path, size = reply.get("proof_path"), reply.get("bytes")
-        if not isinstance(path, str) or not is_int(size) or reply.get("sha256") != proof_sha256:
-            raise CommandRejectedError(OUTCOME_UNRECOGNIZED)
-        descriptor = open_proof(pathlib.Path(path), proof_sha256, size)
+        size = manifest_bytes(fleet.root, command, ask_id, proof_sha256)
+        descriptor = open_proof(proof_sources(fleet.root, ask_id, proof_sha256), proof_sha256, size)
         try:
             self.server.post_media(command.request_key, size, descriptor_chunks(descriptor))
         finally:
@@ -824,8 +887,7 @@ class Uplink:
                     self.session(stop)
                 except LinkDownError as down:
                     self.link, self.link_error = LINK_DOWN, str(down)
-                    self.publish_status()
-                    stop.wait(self.backoff)
+                    self.rest(stop, self.backoff)
                     self.backoff = min(self.backoff * 2, BACKOFF_MAX_SECONDS)
         finally:
             self.lanes = None
@@ -835,6 +897,14 @@ class Uplink:
                 lane.thread.join()
         self.link = LINK_DOWN
         self.publish_status()
+
+    def rest(self, stop: threading.Event, seconds: float) -> None:
+        wake_at = time.monotonic() + seconds
+        while True:
+            self.publish_status()
+            left = wake_at - time.monotonic()
+            if left <= 0 or stop.wait(min(left, STATUS_EVERY_SECONDS)):
+                return
 
 
 STREAM_CLOSED = object()
