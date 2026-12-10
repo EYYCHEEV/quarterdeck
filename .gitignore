@@ -2,6 +2,9 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
 /build/
 /dist/
 /qd-client-wheel/build/

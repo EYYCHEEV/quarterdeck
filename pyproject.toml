@@ -1,0 +1,47 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+include = ["packages/qd-cli/**/*.py", "packages/qd-cli/bin/qd", "tools/ci/check_static.py"]
+
+[tool.ruff.lint]
+select = [
+  "A",
+  "ARG",
+  "B",
+  "BLE",
+  "C4",
+  "E",
+  "ERA",
+  "F",
+  "FURB",
+  "I",
+  "ISC",
+  "N",
+  "PERF",
+  "PIE",
+  "PLE",
+  "PLW",
+  "RET",
+  "RSE",
+  "RUF",
+  "SIM",
+  "T10",
+  "UP",
+  "W",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"packages/qd-cli/tests/*.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["chaos", "property_cases", "qd_cli", "support"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+mypy_path = "packages/qd-cli"
+explicit_package_bases = true
+
+[tool.vulture]
+min_confidence = 80

@@ -241,6 +241,39 @@ jobs:
           sys.exit(1 if rows else 0)
           PY
 
+  repo-static:
+    name: Repository static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pinned uv and gitleaks
+        run: python3 tools/ci/fetch-pinned uv gitleaks
+
+      - name: Put the pinned uv and gitleaks first on the path
+        run: |
+          echo "$RUNNER_TEMP/pinned/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/pinned/gitleaks" >> "$GITHUB_PATH"
+
+      - name: Static checks
+        run: python3 -B tools/ci/check_static.py --no-comments --lint --format --types --dead-code --secrets --contracts
+
+      - name: qd-cli unit tests
+        env:
+          QD_REQUIRE_STATIC_TOOLS: "1"
+        run: python3 -B -m unittest discover -s packages/qd-cli/tests -p 'test_*.py' -v
+
+      - name: qd-cli property tests
+        env:
+          QD_REQUIRE_HYPOTHESIS: "1"
+        run: uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py -v
+
   web-static:
     name: Web static checks
     needs: changes
@@ -642,6 +675,7 @@ jobs:
       - extension-macos
       - no-comments
       - leaks
+      - repo-static
       - web-static
       - web-build
       - web-browser
@@ -670,6 +704,7 @@ jobs:
       EXTENSION_MACOS_RESULT: ${{ needs.extension-macos.result }}
       COMMENTS_RESULT: ${{ needs.no-comments.result }}
       LEAKS_RESULT: ${{ needs.leaks.result }}
+      REPO_STATIC_RESULT: ${{ needs.repo-static.result }}
       WEB_STATIC_RESULT: ${{ needs.web-static.result }}
       WEB_BUILD_RESULT: ${{ needs.web-build.result }}
       WEB_BROWSER_RESULT: ${{ needs.web-browser.result }}
@@ -682,7 +717,7 @@ jobs:
     steps:
       - name: Require every lane to pass
         run: |
-          for result in "$CHANGES_RESULT" "$PYTHON_RESULT" "$SERVER_RESULT" "$EXTENSION_RESULT" "$EXTENSION_MACOS_RESULT" "$COMMENTS_RESULT" "$LEAKS_RESULT" "$RELEASE_BUILD_RESULT"; do
+          for result in "$CHANGES_RESULT" "$PYTHON_RESULT" "$SERVER_RESULT" "$EXTENSION_RESULT" "$EXTENSION_MACOS_RESULT" "$COMMENTS_RESULT" "$LEAKS_RESULT" "$REPO_STATIC_RESULT" "$RELEASE_BUILD_RESULT"; do
             test "$result" = success || exit 1
           done
           pair() {

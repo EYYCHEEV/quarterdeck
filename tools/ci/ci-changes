@@ -8,6 +8,7 @@ import sys
 WEB_JOBS = ("web-static", "web-build", "web-browser", "web-design", "web-design-selftest")
 APP_JOBS = ("app-static", "app-build", "app-browser")
 EVERY_JOB = WEB_JOBS + APP_JOBS
+UNGATED_ONLY = ()
 APP_MANIFESTS = (
     ("apps/web/package.json", WEB_JOBS),
     ("apps/quarterdeck/package.json", APP_JOBS),
@@ -19,6 +20,9 @@ FOLDER_JOBS = (
     ("deploy/captain-app/", WEB_JOBS),
     ("apps/quarterdeck/", APP_JOBS),
     ("apps/server/", APP_JOBS),
+    ("packages/qd-cli/", UNGATED_ONLY),
+    ("formal/", UNGATED_ONLY),
+    (".githooks/", UNGATED_ONLY),
 )
 SHARED_FOLDERS = (".github/", "tools/ci/")
 LOCKFILE_NAMES = frozenset({"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pylock.toml"})

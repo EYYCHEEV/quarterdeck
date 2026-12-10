@@ -37,5 +37,18 @@
     "binary_sha256": null,
     "version_args": null,
     "version_output": null
+  },
+  "uv": {
+    "version": "0.8.15",
+    "platform": "x86_64-unknown-linux-gnu",
+    "url": "https://github.com/astral-sh/uv/releases/download/0.8.15/uv-x86_64-unknown-linux-gnu.tar.gz",
+    "format": "tar.gz",
+    "bytes": 21041855,
+    "sha256": "be9878e9d08ebcb621a683aba52e7fb8bbf92b2532e0d759026ffcc067673042",
+    "extract_dir": ".",
+    "binary": "uv-x86_64-unknown-linux-gnu/uv",
+    "binary_sha256": "40861540261484672a7975f4b734933f12fde4ca07be0ef93c01a250fc32ccb3",
+    "version_args": ["--version"],
+    "version_output": "uv 0.8.15"
   }
 }

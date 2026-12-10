@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -263,10 +264,57 @@ class FetchPinnedTest(unittest.TestCase):
 
     def test_the_committed_pins_name_every_check(self):
         pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(pins), ["chrome-headless-shell", "gitleaks", "node"])
+        self.assertEqual(sorted(pins), ["chrome-headless-shell", "gitleaks", "node", "uv"])
         for name, pin in pins.items():
             self.assertEqual(len(pin["sha256"]), 64, name)
             self.assertTrue(pin["url"].startswith("https://"), name)
+
+
+STATIC_COMMAND = "python3 -B tools/ci/check_static.py --no-comments --lint --format --types --dead-code --secrets --contracts"
+COMMIT_HOOK = HERE.parent.parent / ".githooks" / "pre-commit"
+HOOK_INSTALLER = HERE / "install-hooks.sh"
+
+
+class CommitHookTest(unittest.TestCase):
+    def repo(self):
+        repo = TempRepo()
+        repo.__enter__()
+        self.addCleanup(repo.__exit__)
+        for source, name in ((COMMIT_HOOK, ".githooks/pre-commit"), (HOOK_INSTALLER, "tools/ci/install-hooks.sh")):
+            target = repo.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, target)
+        (repo.root / "tools/ci/check_static.py").write_text(
+            "import json\nimport os\nimport sys\n\nprint(json.dumps([os.getcwd(), sys.argv[1:]]))\nsys.exit(int(os.environ['STUB_EXIT']))\n",
+            encoding="utf-8",
+        )
+        (repo.root / "docs/deep").mkdir(parents=True)
+        return repo.root
+
+    def run_script(self, root, name, cwd, code="0"):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", STUB_EXIT=code)
+        return subprocess.run([str(root / name)], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+
+    def test_both_scripts_can_be_started_as_programs(self):
+        for path in (COMMIT_HOOK, HOOK_INSTALLER):
+            self.assertTrue(os.access(path, os.X_OK), path.name)
+
+    def test_the_hook_runs_every_static_check_from_the_top_of_the_repository_and_passes_its_result_on(self):
+        root = self.repo()
+        for code in ("0", "3"):
+            result = self.run_script(root, ".githooks/pre-commit", root / "docs/deep", code)
+            self.assertEqual((result.returncode, result.stderr), (int(code), ""))
+            self.assertEqual(json.loads(result.stdout), [os.path.realpath(root), STATIC_COMMAND.split()[3:]])
+
+    def test_the_installer_points_its_own_repository_at_the_hook_folder_each_time_it_runs(self):
+        root = self.repo()
+        outside = root.parent
+        for cwd in (root / "docs/deep", outside, root):
+            result = self.run_script(root, "tools/ci/install-hooks.sh", cwd)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, ".githooks\n", ""))
+        stored = subprocess.run(["git", "config", "--local", "--get-all", "core.hooksPath"], cwd=root, capture_output=True, text=True)
+        self.assertEqual(stored.stdout, ".githooks\n")
 
 
 WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "ci.yml"
@@ -940,7 +988,7 @@ class WorkflowContextsTest(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (0, ""))
 
     def test_the_original_ci_has_exactly_the_three_reported_findings(self):
-        original = without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(WORKFLOW.read_text(encoding="utf-8")))))))))
+        original = without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(without_repo_static(WORKFLOW.read_text(encoding="utf-8"))))))))))
         original = original.replace(
             "      - name: Fetch main for the design comparison\n"
             "        run: git -c credential.helper= fetch --no-tags --depth=1 origin main:refs/remotes/origin/main\n\n",
@@ -1109,6 +1157,25 @@ def without_extension_macos(text):
     return text
 
 
+REPO_STATIC_PIECES = (
+    "      - repo-static\n",
+    "      REPO_STATIC_RESULT: ${{ needs.repo-static.result }}\n",
+    ' "$REPO_STATIC_RESULT"',
+)
+
+
+def without_repo_static(text):
+    start = text.find("  repo-static:\n")
+    if start < 0:
+        return text
+    text = text[:start] + text[text.index("  web-static:\n", start):]
+    for piece in REPO_STATIC_PIECES:
+        if text.count(piece) != 1:
+            raise ValueError("unexpected repository static lane: not found exactly once: " + piece.strip())
+        text = text.replace(piece, "")
+    return text
+
+
 WAKE_ARCHIVE_CHECK_STEP = (
     "\n      - name: Test the extension from its unpacked archive\n"
     "        run: python3 tools/ci/wake_archive_check.py check HEAD\n"
@@ -1216,6 +1283,23 @@ class ExtensionMacosReconstructionTest(unittest.TestCase):
         self.assertNotIn("macos", original.lower())
         self.assertNotIn("test_install_sums.py", original)
         self.assertEqual(without_extension_macos(original), original)
+
+
+class RepoStaticReconstructionTest(unittest.TestCase):
+    def test_a_changed_or_missing_piece_is_refused_and_never_silently_kept(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for piece in REPO_STATIC_PIECES:
+            with self.subTest(piece=piece.strip()):
+                self.assertEqual(text.count(piece), 1)
+                for changed in (text.replace(piece, piece + piece, 1), text.replace(piece, "", 1)):
+                    with self.assertRaisesRegex(ValueError, "unexpected repository static lane"):
+                        without_repo_static(changed)
+
+    def test_taking_the_lane_out_leaves_no_trace_of_it(self):
+        original = without_repo_static(WORKFLOW.read_text(encoding="utf-8"))
+        for trace in ("repo-static", "REPO_STATIC", "check_static.py", "packages/qd-cli", "uvx", "fetch-pinned uv", "QD_REQUIRE_STATIC_TOOLS", "QD_REQUIRE_HYPOTHESIS"):
+            self.assertNotIn(trace, original)
+        self.assertEqual(without_repo_static(original), original)
 
 
 PATH_MAP_WEB_JOBS = ("web-static", "web-build", "web-browser", "web-design", "web-design-selftest")
@@ -1350,7 +1434,7 @@ class WorkflowNullValuesTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_the_r1_workflow_has_exactly_one_null_finding(self):
-        original = ci_with_selftest_env(without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(WORKFLOW.read_text(encoding="utf-8"))))))))))
+        original = ci_with_selftest_env(without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(without_repo_static(WORKFLOW.read_text(encoding="utf-8")))))))))))
         original = original.replace(
             "      - name: Fetch main for the design comparison\n"
             "        run: git -c credential.helper= fetch --no-tags --depth=1 origin main:refs/remotes/origin/main\n\n",

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -7,12 +8,14 @@ import sys
 import tempfile
 import unittest
 
-from test_ci_tools import HERE, WORKFLOW, load_module, step_value, without_extension_macos, without_path_map, without_release_build, without_wake_archive_check, workflow_steps
+from test_ci_tools import HERE, STATIC_COMMAND, WORKFLOW, load_module, step_value, without_extension_macos, without_path_map, without_release_build, without_repo_static, without_wake_archive_check, workflow_steps
 
 WEB_JOBS = ("web-static", "web-build", "web-browser", "web-design", "web-design-selftest")
 APP_JOBS = ("app-static", "app-build", "app-browser")
 GATED_JOBS = WEB_JOBS + APP_JOBS
-UNGATED_JOBS = ("python", "server", "extension", "extension-macos", "no-comments", "leaks")
+UNGATED_JOBS = ("python", "server", "extension", "extension-macos", "no-comments", "leaks", "repo-static")
+UNGATED_RESULTS = ("CHANGES", "PYTHON", "SERVER", "EXTENSION", "EXTENSION_MACOS", "COMMENTS", "LEAKS", "REPO_STATIC", "RELEASE_BUILD")
+UNGATED_ONLY_FOLDERS = ("packages/qd-cli/", "formal/", ".githooks/")
 MAIN_JOBS = ("changes", *UNGATED_JOBS, *GATED_JOBS, "pr-title", "release-build", "qd-check")
 MAIN_WORKFLOW_BLOB = "c639e234756c0b8222d0064fd46493ac425c246a"
 BASE_FILES = {
@@ -98,7 +101,8 @@ def job_list(block, key):
 
 class PathMapRulesTest(unittest.TestCase):
     def setUp(self):
-        self.jobs_for = load_module("ci-changes").jobs_for
+        self.module = load_module("ci-changes")
+        self.jobs_for = self.module.jobs_for
 
     def assert_jobs(self, jobs, *paths):
         for path in paths:
@@ -125,6 +129,14 @@ class PathMapRulesTest(unittest.TestCase):
 
     def test_a_file_at_the_top_of_the_repository_turns_on_every_job(self):
         self.assert_jobs(GATED_JOBS, ".gitignore", ".editorconfig", "THIRD_PARTY_NOTICES.md", "README.md", "package.json")
+
+    def test_the_folders_only_the_repository_static_lane_reads_are_named_and_turn_on_no_gated_job(self):
+        self.assertEqual(tuple(folder for folder, jobs in self.module.FOLDER_JOBS if not jobs), UNGATED_ONLY_FOLDERS)
+        self.assert_jobs((), "packages/qd-cli/qd_cli/cli.py", "packages/qd-cli/bin/qd", "packages/qd-cli/tests/test_properties.py", "formal/SeatRuntime.tla", ".githooks/pre-commit")
+
+    def test_what_the_repository_static_lane_reads_elsewhere_keeps_the_gated_jobs_of_its_place(self):
+        self.assert_jobs(APP_JOBS, "apps/server/api/contracts-v1/seat-notice.json", "apps/server/api/contracts-v1/SHA256SUMS")
+        self.assert_jobs(GATED_JOBS, "pyproject.toml", "tools/ci/check_static.py", "tools/ci/install-hooks.sh")
 
     def test_a_file_the_gated_jobs_do_not_read_turns_on_none_of_them(self):
         self.assert_jobs(
@@ -227,6 +239,15 @@ class PathMapToolTest(unittest.TestCase):
         root = self.pull_request(lambda root: write(root, "docs/notes.md", "more notes\n"))
         self.assertEqual(self.gates(root, "pull_request"), only(()))
 
+    def test_a_pull_request_in_a_folder_only_the_repository_static_lane_reads_turns_on_no_gate(self):
+        for folder in UNGATED_ONLY_FOLDERS:
+            root = self.pull_request(lambda root: write(root, folder + "changed", "changed\n"))
+            self.assertEqual(self.gates(root, "pull_request"), only(()), folder)
+        contracts = self.pull_request(lambda root: write(root, "apps/server/api/contracts-v1/seat-notice.json", "{}\n"))
+        self.assertEqual(self.gates(contracts, "pull_request"), only(APP_JOBS))
+        settings = self.pull_request(lambda root: write(root, "pyproject.toml", "[tool.ruff]\n"))
+        self.assertEqual(self.gates(settings, "pull_request"), only(GATED_JOBS))
+
     def test_with_no_mode_every_job_of_a_present_app_runs_and_the_map_names_what_it_would_skip(self):
         for name, skipped in (("docs/notes.md", GATED_JOBS), ("apps/web/src/a.ts", APP_JOBS), ("apps/quarterdeck/web/src/b.ts", WEB_JOBS), ("tools/ci/pins.json", ())):
             root = self.pull_request(lambda root: write(root, name, "changed\n"))
@@ -316,7 +337,7 @@ class PathMapWorkflowTest(unittest.TestCase):
 
     def verdict(self, script, **changed):
         env = {"PATH": os.environ.get("PATH", "")}
-        for name in ("CHANGES", "PYTHON", "SERVER", "EXTENSION", "EXTENSION_MACOS", "COMMENTS", "LEAKS", "RELEASE_BUILD"):
+        for name in UNGATED_RESULTS:
             env[name + "_RESULT"] = "success"
         for job in GATED_JOBS:
             env[env_name(job) + "_GATE"] = "true"
@@ -333,7 +354,7 @@ class PathMapWorkflowTest(unittest.TestCase):
 
     def test_with_the_path_map_taken_out_the_workflow_is_the_file_on_main_byte_for_byte(self):
         self.assertIn("python3 tools/ci/ci-changes", self.text)
-        data = without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(self.text)))).encode("utf-8")
+        data = without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(without_repo_static(self.text))))).encode("utf-8")
         blob = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
         self.assertEqual(blob, MAIN_WORKFLOW_BLOB)
 
@@ -429,7 +450,7 @@ class PathMapWorkflowTest(unittest.TestCase):
                 {gate: "TRUE", result: "success"},
             ):
                 self.assertEqual(self.verdict(script, **wrong), 1, (job, wrong))
-        for name in ("CHANGES", "PYTHON", "SERVER", "EXTENSION", "EXTENSION_MACOS", "COMMENTS", "LEAKS", "RELEASE_BUILD"):
+        for name in UNGATED_RESULTS:
             for wrong in ("failure", "cancelled", "skipped", ""):
                 self.assertEqual(self.verdict(script, **{name + "_RESULT": wrong}), 1, (name, wrong))
 
@@ -485,6 +506,71 @@ class ExtensionMacosWorkflowTest(unittest.TestCase):
             "        env:",
             '          QD_REQUIRE_SHASUM: "1"',
             "        run: python3 -m unittest discover -s tools/ci -p 'test_install_sums.py'",
+        ])
+
+
+class RepoStaticWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+        self.block = job_blocks(self.text)["repo-static"]
+        self.steps = [step for step in workflow_steps(self.text) if step["job"] == "repo-static"]
+
+    def lines(self, step):
+        return [line for line in step["lines"] if line.strip()]
+
+    def test_the_job_is_named_runs_on_the_standard_linux_runner_and_reads_only(self):
+        self.assertEqual(job_setting(self.block, "name"), "Repository static checks")
+        self.assertEqual(job_setting(self.block, "runs-on"), "ubuntu-24.04")
+        self.assertEqual(job_setting(self.block, "timeout-minutes"), "15")
+        self.assertEqual(job_list(self.block, "permissions"), ["contents: read"])
+
+    def test_the_job_is_never_gated_and_never_self_hosted(self):
+        gated = [
+            line for line in self.block
+            if line.startswith(("    if:", "    needs:", "    container:", "    continue-on-error:", "    strategy:"))
+        ]
+        self.assertEqual(gated, [])
+        self.assertEqual([line for line in self.block if line.lstrip().startswith(("if:", "- if:", "continue-on-error:"))], [])
+        self.assertNotIn("self-hosted", "\n".join(self.block))
+
+    def test_the_steps_are_the_pinned_tools_the_static_checks_and_the_qd_cli_tests_in_order(self):
+        self.assertEqual([step_value(step, "name") for step in self.steps], [
+            "Checkout",
+            "Fetch the pinned uv and gitleaks",
+            "Put the pinned uv and gitleaks first on the path",
+            "Static checks",
+            "qd-cli unit tests",
+            "qd-cli property tests",
+        ])
+
+    def test_checkout_is_the_python_job_step_and_keeps_no_credentials(self):
+        python = [step for step in workflow_steps(self.text) if step["job"] == "python"]
+        self.assertEqual(self.lines(self.steps[0]), self.lines(python[0]))
+        self.assertEqual(step_value(self.steps[0], "persist-credentials"), "false")
+
+    def test_uv_and_gitleaks_come_from_the_pins_and_their_folders_go_first_on_the_path(self):
+        pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
+        self.assertEqual(step_value(self.steps[1], "run"), "python3 tools/ci/fetch-pinned uv gitleaks")
+        self.assertEqual(step_value(self.steps[2], "run").split("\n"), [
+            'echo "$RUNNER_TEMP/pinned/' + pathlib.PurePosixPath(pins[name]["binary"]).parent.as_posix() + '" >> "$GITHUB_PATH"'
+            for name in ("uv", "gitleaks")
+        ])
+
+    def test_the_static_step_runs_the_same_line_as_the_commit_hook(self):
+        self.assertEqual(self.lines(self.steps[3]), ["      - name: Static checks", "        run: " + STATIC_COMMAND])
+
+    def test_the_qd_cli_tests_fail_and_never_skip_when_a_tool_is_missing(self):
+        self.assertEqual(self.lines(self.steps[4]), [
+            "      - name: qd-cli unit tests",
+            "        env:",
+            '          QD_REQUIRE_STATIC_TOOLS: "1"',
+            "        run: python3 -B -m unittest discover -s packages/qd-cli/tests -p 'test_*.py' -v",
+        ])
+        self.assertEqual(self.lines(self.steps[5]), [
+            "      - name: qd-cli property tests",
+            "        env:",
+            '          QD_REQUIRE_HYPOTHESIS: "1"',
+            "        run: uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py -v",
         ])
 
 
