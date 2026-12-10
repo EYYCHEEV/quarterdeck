@@ -891,6 +891,7 @@ textarea::placeholder {
 .qd-link {
   align-self: flex-start;
   min-height: var(--key-h);
+  min-width: var(--key-h);
   color: var(--hand);
   text-decoration: underline;
   text-align: left;

@@ -590,7 +590,9 @@ it("phone proof: every proof control on a docket is a 44 px touch target", async
   const controls = ["proof-download", "proof-view", "proof-fetch", "proof-preview-toggle"].map((testId) => all(testId));
   expect(controls.map((found) => found.length)).toEqual([3, 1, 1, 1]);
   for (const control of controls.flat()) {
-    expect(control.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+    const rect = control.getBoundingClientRect();
+    expect(rect.height).toBeGreaterThanOrEqual(44);
+    expect(rect.width).toBeGreaterThanOrEqual(44);
   }
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
 });
