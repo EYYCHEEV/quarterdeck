@@ -5163,6 +5163,37 @@ describe("Plane A parity", () => {
     expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
   }, 15_000);
 
+  test("a reply and a receipt that name another seat stay in the outbox unsent while the seat's own reply and receipt reach from-seat", async () => {
+    const { harness, clock, home, outbox, fromSeat } = await homeStoreHarness();
+    await mkdir(fromSeat, { recursive: true, mode: 0o700 });
+    const ownReceipt = {
+      at_unix: 1_800_000_000,
+      format: "chat-receipt/1",
+      gen: 1,
+      id: "receipt-delivered-chat-2",
+      kind: "receipt",
+      msg_id: "chat-2",
+      seat_id: "bot-a",
+      state: "delivered",
+    };
+    const foreign = [
+      await publishSeat(outbox, { ...savedReply, seat_id: "bot-b" }, "1800000000000000001-1-0000aaaa.json"),
+      await publishSeat(outbox, { ...ownReceipt, seat_id: "bot-b" }, "1800000000000000002-1-0000aaaa.json"),
+    ];
+    await publishSeat(outbox, savedReply, "1800000000000000003-1-0000aaaa.json");
+    await publishSeat(join(home, "to-seat"), captainChat("chat-2"));
+
+    await startDrain(harness);
+    await clock.advance(1_000);
+
+    expect(await seatFiles(outbox)).toEqual(foreign);
+    expect((await seatEnvelopes(outbox)).map((envelope) => envelope.seat_id)).toEqual(["bot-b", "bot-b"]);
+    expect(await seatFiles(fromSeat)).toEqual([homeStoreName("receipt-delivered-chat-2"), homeStoreName("reply-client-1")].sort());
+    expect(await readFile(join(fromSeat, homeStoreName("reply-client-1")), "utf8")).toBe(savedReplyCanonical);
+    expect(JSON.parse(await readFile(join(fromSeat, homeStoreName("receipt-delivered-chat-2")), "utf8"))).toEqual(ownReceipt);
+    expect(await seatJournal(harness.seat)).toEqual(["answer 1 chat-1 client-1"]);
+  }, 20_000);
+
   test.skipIf(!pythonRunsQdCli)("the default drain writes the file names and bytes that the Python DirHomeStore selected by QD_HOME_DIR writes", async () => {
     const { harness, outbox, fromSeat } = await homeStoreHarness();
     const pythonFromSeat = join(harness.root, "python-home-store", "from-seat");
@@ -5174,6 +5205,7 @@ describe("Plane A parity", () => {
       "\uff5e": [],
       id: "notiz-äöü-🚢",
       kind: "note",
+      seat_id: "bot-a",
     });
     const python = Bun.spawn(["python3", "-B", "-c", pythonHomeStoreSend, outbox], {
       env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONPATH: qdCliPath, QD_HOME_DIR: join(harness.root, "python-home-store") },

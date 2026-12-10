@@ -1608,7 +1608,7 @@ class SeatBridge {
       try {
         const envelope = await readSeatEnvelope(join(directory, name));
         if (envelope) await this.recordAnswers(envelope);
-        outbox.set(name, typeof envelope?.id === "string" ? envelope.id : undefined);
+        outbox.set(name, envelope?.seat_id === this.state.seatId && typeof envelope.id === "string" ? envelope.id : undefined);
       } catch {
         complete = false;
       }
@@ -1787,7 +1787,7 @@ class SeatBridge {
         if (this.stopped) break;
         const path = join(directory, name);
         const envelope = await readSeatEnvelope(path);
-        if (!envelope || typeof envelope.id !== "string") continue;
+        if (envelope?.seat_id !== this.state.seatId || typeof envelope.id !== "string") continue;
         if (!sent.has(envelope.id)) {
           await send(envelope);
           sent.add(envelope.id);
