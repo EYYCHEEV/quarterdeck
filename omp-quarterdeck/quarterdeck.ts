@@ -1460,8 +1460,8 @@ class SeatBridge {
     };
     const generation = await withSeatMutex(directory, async () => {
       const next = (await readSeatGeneration(directory)) + 1;
-      await replaceSeatFile(directory, SEAT_GEN_FILE, `${next}\n`);
       await replaceSeatFile(directory, SEAT_OWNER_FILE, `${JSON.stringify(owner)}\n`);
+      await replaceSeatFile(directory, SEAT_GEN_FILE, `${next}\n`);
       await removeIfPresent(join(directory, SEAT_ARM_FAILED_FILE));
       return next;
     });
