@@ -269,6 +269,40 @@ class HookCommandTest(CliCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stderr), [])
 
+    def test_a_contended_stop_of_a_zero_tool_turn_is_finished_by_the_armed_waiter_which_then_wakes(self) -> None:
+        self.assertEqual(self.hook("SessionStart"), {})
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "status?")
+        path = str(self.tmp / "transcript.jsonl")
+        self.assertIn("m-1", json.dumps(self.hook("PreInvocation", invocationNum=0, transcriptPath=path)))
+        self.assertEqual(self.hook("PostInvocation", invocationNum=0, transcriptPath=path), {})
+        waiter = self.spawn_arm()
+        self.wait_for(lambda: self.lock()["current_gen"], "the waiter to hold the lock")
+        journal = self.seat_dir / "journal"
+        before = journal.read_text(encoding="utf-8").splitlines()
+        holder = os.open(self.seat_dir, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            stop = self.qd(
+                "seat", "hook", "Stop", stdin=json.dumps({"terminationReason": "NO_TOOL_CALL", "transcriptPath": path})
+            )
+            self.assertEqual(
+                (stop.returncode, stop.stdout, stop.stderr), (0, "{}\n", "qd: hook Stop failed: SeatBusyError\n")
+            )
+            self.assertEqual(
+                [name for name in os.listdir(self.seat_dir) if name.startswith(".")], [".stop-1-t1-1.json"]
+            )
+            self.assertEqual(journal.read_text(encoding="utf-8").splitlines(), before)
+            self.assertIsNone(waiter.poll())
+        finally:
+            os.close(holder)
+        self.assertEqual(waiter.communicate(timeout=10), ("qd: 1 new (1 urgent)\n", ""))
+        self.assertEqual(waiter.returncode, 0)
+        self.assertEqual(
+            journal.read_text(encoding="utf-8").splitlines(),
+            [*before, "inv_failed 1 t1-1-i0 unconfirmed", "turn_close 1 t1-1"],
+        )
+        self.assertEqual([name for name in os.listdir(self.seat_dir) if name.startswith(".")], [])
+
     def test_the_agy_hook_pack_wires_exactly_the_four_events(self) -> None:
         pack = json.loads((support.PACKAGE_ROOT / "agent-hooks" / "agy" / "hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(list(pack), ["quarterdeck-seat"])

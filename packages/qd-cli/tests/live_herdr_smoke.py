@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import uuid
@@ -27,6 +28,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 QD_BIN_DIR = REPO_ROOT / "packages" / "qd-cli" / "bin"
 HOOK_PACK = REPO_ROOT / "packages" / "qd-cli" / "agent-hooks" / "agy" / "hooks.json"
 OMP_EXTENSION = REPO_ROOT / "omp-quarterdeck" / "index.ts"
+OMP_DRAFT_PROBE = REPO_ROOT / "omp-quarterdeck" / "test" / "draft-probe.ts"
+OMP_DRAFT_ENV = "QD_SMOKE_DRAFT_FILE"
+OMP_DRAFT_FILE = "omp-draft.json"
+DRAFT_WAIT_S = 5.0
 AGY = "agy"
 OMP = "stronk-omp"
 CHAT = "captain_chat"
@@ -64,7 +69,6 @@ ARITY = {"turn_open": 1, "turn_close": 1, "offer": 3, "inv_failed": 2, "read": 1
 MSG_FIELD = {"offer": 2, "read": 0, "done": 0, "answer": 0}
 OFFER_MARKER = re.compile(r"\[qd offer gen=(\d+) inv=(\S+) count=(\d+)\]")
 RULE_ROW = re.compile("\u2500+")
-OMP_FRAME_ROW = re.compile("\u2590 (.*) \u258c")
 UNTYPED_DRAFT = ""
 ALREADY_ARMED = "ALREADY_ARMED"
 BOOT_DIRECTIVE = (
@@ -279,20 +283,24 @@ def agy_draft(screen: Sequence[str]) -> str | None:
     return None if None in lines else "\n".join(line for line in lines if line is not None)
 
 
-def omp_field(row: str) -> str | None:
-    framed = OMP_FRAME_ROW.fullmatch(row)
-    return None if framed is None else framed.group(1).rstrip(" ")
+def probed_draft(path: pathlib.Path, since_ms: int) -> str | None:
+    try:
+        snapshot = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(snapshot, dict):
+        return None
+    at, draft = snapshot.get("at_unix_ms"), snapshot.get("draft")
+    return draft if type(at) is int and at >= since_ms and isinstance(draft, str) else None
 
 
-def omp_draft(screen: Sequence[str]) -> str | None:
-    fields = [omp_field(row) for row in screen]
-    runs = [list(run) for framed, run in itertools.groupby(fields, key=lambda field: field is not None) if framed]
-    return "\n".join(field for field in runs[-1] if field is not None) if runs else None
-
-
-def composer_draft(runtime: str, capture: str) -> str | None:
-    read = agy_draft if runtime == AGY else omp_draft
-    return read(capture.split("\n"))
+def fresh_draft(path: pathlib.Path, since_ms: int, timeout_s: float, poll_s: float = 0.1) -> str | None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        draft = probed_draft(path, since_ms)
+        if draft is not None or time.monotonic() >= deadline:
+            return draft
+        time.sleep(poll_s)
 
 
 def same_draft(typed: str, seen: str | None) -> bool:
@@ -591,10 +599,15 @@ class Trial:
         except OSError:
             return ""
 
+    def composer(self, capture: str) -> str | None:
+        if self.runtime.name == AGY:
+            return agy_draft(capture.split("\n"))
+        return fresh_draft(self.root / OMP_DRAFT_FILE, int(time.time() * 1000), DRAFT_WAIT_S)
+
     def snapshot(self, label: str) -> tuple[Json, list[Entry]]:
         status = self.status()
         capture = self.herdr.capture(self.pane)
-        self.composers[label] = composer_draft(self.runtime.name, capture)
+        self.composers[label] = self.composer(capture)
         self.recorder.save(f"{self.scope}/{label}-status.json", json.dumps(status, indent=2, sort_keys=True) + "\n")
         self.recorder.save(f"{self.scope}/{label}-journal.txt", self.seat.journal_text())
         self.recorder.save(f"{self.scope}/{label}-pane.txt", capture)
@@ -634,7 +647,8 @@ def agy_launch_line(trial: Trial, resume: bool) -> str:
 
 def omp_launch_line(trial: Trial, resume: bool) -> str:
     session = ["--resume" if resume else "--session-id", trial.session_id]
-    argv = [*trial.runtime.launcher, "-e", str(OMP_EXTENSION), "--session-dir", str(trial.root / "omp-sessions")]
+    extensions = ["-e", str(OMP_EXTENSION), "-e", str(OMP_DRAFT_PROBE)]
+    argv = [*trial.runtime.launcher, *extensions, "--session-dir", str(trial.root / "omp-sessions")]
     return f'PATH={shlex.quote(str(QD_BIN_DIR))}:"$PATH" {shlex.join([*argv, *session])}'
 
 
@@ -905,7 +919,13 @@ def teardown(trial: Trial, keep: bool) -> None:
                 signal_owned(pid, seat.path, signal.SIGTERM)
         with contextlib.suppress(SmokeError, subprocess.TimeoutExpired, OSError):
             trial.herdr.close_workspace(trial.pane)
-    shutil.copytree(trial.root, recorder.evidence / trial.scope / "scratch", symlinks=True, dirs_exist_ok=True)
+    shutil.copytree(
+        trial.root,
+        recorder.evidence / trial.scope / "scratch",
+        symlinks=True,
+        ignore=shutil.ignore_patterns(f"{OMP_DRAFT_FILE}.tmp-*"),
+        dirs_exist_ok=True,
+    )
 
 
 def run_trial(trial: Trial, keep: bool) -> None:
@@ -979,8 +999,7 @@ def run_live_trial(
             seat = new_seat(qd, root, runtime.seat_id)
             variables = {**seat.variables(), "PYTHONDONTWRITEBYTECODE": "1"}
             if runtime.name == OMP:
-                variables["QUARTERDECK_CONFIG"] = str(root / "absent-bot-config.json")
-                variables["QUARTERDECK_CURSOR_ROOT"] = str(root / "cursor")
+                variables[OMP_DRAFT_ENV] = str(root / OMP_DRAFT_FILE)
             trial = Trial(
                 runtime=runtime,
                 scope=scope,
@@ -1073,6 +1092,7 @@ def prerequisites(recorder: Recorder, runtimes: Sequence[Runtime], scratch: path
         )
         if runtime.name == OMP:
             recorder.check(scope, "omp_extension", OMP_EXTENSION.is_file(), path=str(OMP_EXTENSION))
+            recorder.check(scope, "omp_draft_probe", OMP_DRAFT_PROBE.is_file(), path=str(OMP_DRAFT_PROBE))
     probes = {}
     for folder in (scratch, recorder.evidence):
         probe = folder / f".{label}-probe"
@@ -1276,22 +1296,28 @@ def agy_screen(lines: Sequence[str]) -> str:
     return "\n".join(["\u2500" * 60, *echo, rule, *draft, rule, *status])
 
 
-def omp_screen(lines: Sequence[str]) -> str:
-    scrolled = [f"\u2590 {'frame row that scrolled away'.ljust(115)} \u258c", "", " STATUS", "", " Ready to close.", ""]
-    draft = [f"\u2590 {line.ljust(115)} \u258c" for line in lines]
-    return "\n".join([*scrolled, *draft, "", " GPT \u00b7 xhi \u00b7 3.7%/500K", ""])
+def probe_snapshot(draft: str, at_ms: int) -> bytes:
+    return f'{{"at_unix_ms":{at_ms},"draft":{json.dumps(draft, ensure_ascii=False)}}}\n'.encode()
 
 
-def self_test_draft_oracle(recorder: Recorder) -> None:
+def self_test_draft_oracle(recorder: Recorder, scratch: pathlib.Path) -> None:
     scope = "check"
+    folder = scratch / "draft-oracle"
+    folder.mkdir()
+    since = 1_765_000_000_000
     first, second, third = DRAFT_LINES
     typed = "\n".join(DRAFT_LINES)
+    spaced = (first, f"{second} ", f"{third} ")
     cases: dict[str, tuple[str, Sequence[str], bool]] = {
         "unchanged_multiline_passes": (typed, DRAFT_LINES, True),
         "empty_composer_passes": (UNTYPED_DRAFT, ("",), True),
+        "unchanged_trailing_space_passes": ("\n".join(spaced), spaced, True),
         "non_final_line_change_fails": (typed, (f"{first}!", second, third), False),
         "final_line_change_fails": (typed, (first, second, f"{third}!"), False),
+        "trailing_space_gained_fails": (typed, (first, f"{second} ", third), False),
+        "final_trailing_space_gained_fails": (typed, (first, second, f"{third} "), False),
         "trailing_space_lost_fails": ("\n".join((first, f"{second} ", third)), DRAFT_LINES, False),
+        "final_trailing_space_lost_fails": ("\n".join((first, second, f"{third} ")), DRAFT_LINES, False),
         "dropped_middle_line_fails": (typed, (first, third), False),
         "dropped_final_line_fails": (typed, (first, second), False),
         "added_blank_line_fails": (typed, (*DRAFT_LINES, ""), False),
@@ -1299,9 +1325,12 @@ def self_test_draft_oracle(recorder: Recorder) -> None:
         "non_ascii_change_fails": (typed, (first, second.replace("ß", "ss"), third), False),
         "unicode_form_change_fails": (typed, (first, unicodedata.normalize("NFD", second), third), False),
         "text_in_untyped_composer_fails": (UNTYPED_DRAFT, (first,), False),
+        "space_in_untyped_composer_fails": (UNTYPED_DRAFT, (" ",), False),
     }
     for name, (expected, shown, verdict) in cases.items():
-        seen = {AGY: composer_draft(AGY, agy_screen(shown)), OMP: composer_draft(OMP, omp_screen(shown))}
+        snapshot = folder / f"{name}.json"
+        snapshot.write_bytes(probe_snapshot("\n".join(shown), since))
+        seen = {AGY: agy_draft(agy_screen(shown).split("\n")), OMP: fresh_draft(snapshot, since, 0.0)}
         recorder.check(
             scope,
             f"draft_oracle_{name}",
@@ -1309,20 +1338,49 @@ def self_test_draft_oracle(recorder: Recorder) -> None:
             typed=expected,
             seen=seen,
         )
-    gained = composer_draft(AGY, agy_screen((first, f"{second} ", third)))
-    recorder.check(
-        scope,
-        "draft_oracle_trailing_space_gained_fails",
-        gained is not None and not same_draft(typed, gained),
-        typed=typed,
-        seen=gained,
-    )
-    absent = {AGY: composer_draft(AGY, "$ \n"), OMP: composer_draft(OMP, "$ \n")}
+    unusable = {
+        "stale": probe_snapshot(UNTYPED_DRAFT, since - 1),
+        "not_json": probe_snapshot(UNTYPED_DRAFT, since)[:-3],
+        "not_an_object": f'[{since},""]\n'.encode(),
+        "time_not_an_integer": f'{{"at_unix_ms":"{since}","draft":""}}\n'.encode(),
+        "draft_not_a_string": f'{{"at_unix_ms":{since},"draft":null}}\n'.encode(),
+    }
+    for name, content in unusable.items():
+        (folder / f"{name}.json").write_bytes(content)
+    absent = {
+        AGY: agy_draft(["$ ", ""]),
+        f"{OMP} missing_file": fresh_draft(folder / "missing_file.json", since, 0.0),
+        **{f"{OMP} {name}": fresh_draft(folder / f"{name}.json", since, 0.0) for name in unusable},
+    }
     recorder.check(
         scope,
         "draft_oracle_missing_composer_fails",
-        not any(same_draft(UNTYPED_DRAFT, draft) for draft in absent.values()),
+        set(absent.values()) == {None}
+        and not any(draft_untouched(UNTYPED_DRAFT, {label: draft}) for label, draft in absent.items()),
         seen=absent,
+    )
+    late = folder / "late.json"
+    late.write_bytes(probe_snapshot(first, since - 1))
+    writer = threading.Timer(0.2, late.write_bytes, [probe_snapshot(UNTYPED_DRAFT, since)])
+    writer.start()
+    waited = fresh_draft(late, since, DRAFT_WAIT_S)
+    writer.join()
+    recorder.check(
+        scope,
+        "draft_oracle_waits_for_fresh_snapshot",
+        same_draft(UNTYPED_DRAFT, waited),
+        typed=UNTYPED_DRAFT,
+        seen=waited,
+    )
+    pinned = '{"at_unix_ms":1765000000000,"draft":"erste Zeile\\nzweite Zeile: äöü ß\\n第三行 🚢"}\n'.encode()
+    lone = folder / "lone-surrogate.json"
+    lone.write_bytes(b'{"at_unix_ms":1765000000000,"draft":"a\\ud800b"}\n')
+    recorder.check(
+        scope,
+        "draft_oracle_snapshot_byte_format",
+        probe_snapshot(typed, since) == pinned and same_draft("a\ud800b", fresh_draft(lone, since, 0.0)),
+        written=probe_snapshot(typed, since).decode(),
+        pinned=pinned.decode(),
     )
     dropped = "\n".join((first, third))
     disturbed = {"boot": typed, "deliver": dropped, "recover": typed}
@@ -1335,6 +1393,7 @@ def self_test_draft_oracle(recorder: Recorder) -> None:
         and not draft_untouched(typed, {}),
         disturbed=disturbed,
     )
+    shutil.copytree(folder, recorder.evidence / "check" / "draft-oracle", dirs_exist_ok=True)
 
 
 def usage_error(argv: Sequence[str]) -> str | None:
@@ -1468,7 +1527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     header["started_at_unix"] = int(time.time())
     try:
         if args.check:
-            self_test_draft_oracle(recorder)
+            self_test_draft_oracle(recorder, scratch)
             self_test_trials(recorder, scratch)
         qd = prerequisites(recorder, runtimes, scratch, label)
         if qd is not None and args.check:

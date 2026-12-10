@@ -1,3 +1,5 @@
+import fcntl
+import os
 import pathlib
 import re
 import sys
@@ -8,9 +10,10 @@ import unittest
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
 import support
-from qd_cli.envelope import reply_digest, reply_envelope
+from qd_cli.delivery import flush_outbox
+from qd_cli.envelope import STATE_READ, receipt_envelope, reply_digest, reply_envelope
 from qd_cli.procinfo import Owner
-from qd_cli.seat_dir import LockMeta
+from qd_cli.seat_dir import LockMeta, SeatBusyError
 from qd_cli.waiter import ALREADY_ARMED, EXIT_BUSY, EXIT_OWNER_STALE, Arm, Step, Waiter, WaiterConfig
 
 COUNT_ONLY = re.compile(r"qd: \d+ new \(\d+ urgent\)\n")
@@ -545,6 +548,81 @@ class OutboxDrainTest(WaiterCase):
         self.assertIs(second.step(), Step.WAIT)
         self.assertEqual(self.world.outbox(), [])
         self.assertEqual(self.world.home.history["m-1"], ["sent", "delivered", "read"])
+
+
+class SeatMutexTest(WaiterCase):
+    def test_a_flushed_reply_is_journaled_only_while_the_seat_mutex_is_held(self) -> None:
+        world = self.world
+        world.seat.publish_outbox(reply_envelope("done", "c-1", ["m-1"], "bot-a", 1, 1))
+        self.assertEqual(world.lines(), [])
+        sent = threading.Event()
+        flushed: list[bool] = []
+        flush = threading.Thread(
+            target=lambda: flushed.append(flush_outbox(world.seat, world.journal, lambda _item: sent.set())),
+            daemon=True,
+        )
+        holder = os.open(world.seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            flush.start()
+            self.assertTrue(sent.wait(10.0))
+            flush.join(0.2)
+            self.assertTrue(flush.is_alive())
+            self.assertEqual(world.lines(), [])
+            self.assertEqual([item["id"] for item in world.outbox()], ["reply-c-1"])
+        finally:
+            os.close(holder)
+        flush.join(10.0)
+        self.assertEqual(flushed, [True])
+        self.assertEqual(world.lines(), [f"reply 1 c-1 {reply_digest('done', 'bot-a')}", "answer 1 m-1 c-1"])
+        self.assertEqual(world.outbox(), [])
+
+    def test_a_receipt_is_flushed_without_the_seat_mutex(self) -> None:
+        world = self.world
+        world.seat.publish_outbox(receipt_envelope(STATE_READ, "m-1", "bot-a", 1, 1))
+        flushed: list[bool] = []
+        flush = threading.Thread(
+            target=lambda: flushed.append(flush_outbox(world.seat, world.journal, world.home.send)), daemon=True
+        )
+        holder = os.open(world.seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            flush.start()
+            flush.join(10.0)
+            self.assertEqual(flushed, [True])
+        finally:
+            os.close(holder)
+        self.assertEqual(world.home.receipts, {"m-1": "read"})
+        self.assertEqual(world.outbox(), [])
+
+    def test_two_threads_of_one_seat_dir_are_never_inside_the_mutex_together(self) -> None:
+        seat = self.world.seat
+        inside = threading.Event()
+        leave = threading.Event()
+        self.addCleanup(leave.set)
+
+        def hold() -> None:
+            with seat.mutex():
+                inside.set()
+                leave.wait(30.0)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.assertTrue(inside.wait(10.0))
+        started = time.monotonic()
+        with self.assertRaises(SeatBusyError), seat.mutex(0.05):
+            self.fail("a second thread entered the seat mutex")
+        self.assertGreaterEqual(time.monotonic() - started, 0.04)
+        probe = os.open(seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+        leave.set()
+        holder.join(10.0)
+        with seat.mutex(0.05):
+            self.assertEqual(seat.bump_gen(), 2)
 
 
 if __name__ == "__main__":

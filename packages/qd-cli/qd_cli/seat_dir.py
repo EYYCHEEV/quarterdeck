@@ -5,6 +5,7 @@ import os
 import pathlib
 import secrets
 import stat
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ LOCK_NAME = "waiter.lock"
 MUTEX_POLL_S = 0.005
 PUBLISH_SUFFIX = ".json"
 TMP_PREFIX = ".tmp-"
+STOP_PREFIX = ".stop-"
+SEAT_BUSY = "the seat directory is busy"
 
 
 class SeatError(Exception):
@@ -69,6 +72,15 @@ class DirView:
     items: tuple[Published, ...]
     shadowed: tuple[Published, ...]
     invalid: int
+
+
+@dataclass(frozen=True)
+class PendingStop:
+    name: str
+    gen: int
+    turn_id: str
+    reason: str
+    transcript: str
 
 
 def default_seats_root(env: Mapping[str, str]) -> pathlib.Path:
@@ -176,7 +188,7 @@ def lock_exclusive(descriptor: int, wait_s: float | None) -> None:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                raise SeatBusyError("the seat directory is busy") from None
+                raise SeatBusyError(SEAT_BUSY) from None
             time.sleep(MUTEX_POLL_S)
         else:
             return
@@ -200,6 +212,7 @@ class SeatDir:
         self.lock_path = path / LOCK_NAME
         self._mutex_depth = 0
         self._mutex_fd = -1
+        self._mutex_guard = threading.RLock()
 
     def init(self) -> None:
         for directory in (self.path, self.spool, self.outbox):
@@ -215,22 +228,27 @@ class SeatDir:
 
     @contextlib.contextmanager
     def mutex(self, wait_s: float | None = None) -> Iterator[None]:
-        if self._mutex_depth == 0:
-            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            try:
-                lock_exclusive(descriptor, wait_s)
-            except BaseException:
-                os.close(descriptor)
-                raise
-            self._mutex_fd = descriptor
-        self._mutex_depth += 1
+        if not self._mutex_guard.acquire(timeout=-1 if wait_s is None else wait_s):
+            raise SeatBusyError(SEAT_BUSY)
         try:
-            yield
-        finally:
-            self._mutex_depth -= 1
             if self._mutex_depth == 0:
-                os.close(self._mutex_fd)
-                self._mutex_fd = -1
+                descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    lock_exclusive(descriptor, wait_s)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                self._mutex_fd = descriptor
+            self._mutex_depth += 1
+            try:
+                yield
+            finally:
+                self._mutex_depth -= 1
+                if self._mutex_depth == 0:
+                    os.close(self._mutex_fd)
+                    self._mutex_fd = -1
+        finally:
+            self._mutex_guard.release()
 
     def _replace(self, name: str, payload: bytes) -> None:
         temporary = self.path / f"{TMP_PREFIX}{name}-{os.getpid()}-{secrets.token_hex(4)}"
@@ -320,6 +338,29 @@ class SeatDir:
 
     def clear_arm_failed(self) -> None:
         self._remove("arm_failed")
+
+    def defer_stop(self, gen: int, turn_id: str, reason: str, transcript: str, at_unix: int) -> None:
+        payload = {"at_unix": at_unix, "gen": gen, "reason": reason, "transcript_path": transcript, "turn_id": turn_id}
+        name = f"{STOP_PREFIX}{gen}-{turn_id}{PUBLISH_SUFFIX}"
+        self._replace(name, (canonical_json(payload) + "\n").encode("utf-8"))
+
+    def pending_stops(self) -> list[PendingStop]:
+        try:
+            names = sorted(name for name in os.listdir(self.path) if name.startswith(STOP_PREFIX))
+        except FileNotFoundError:
+            return []
+        return [self._read_stop(name) for name in names]
+
+    def _read_stop(self, name: str) -> PendingStop:
+        value = self._read_json(name) or {}
+        gen, turn_id = value.get("gen"), value.get("turn_id")
+        reason, transcript = value.get("reason"), value.get("transcript_path")
+        if type(gen) is int and isinstance(turn_id, str) and isinstance(reason, str) and isinstance(transcript, str):
+            return PendingStop(name=name, gen=gen, turn_id=turn_id, reason=reason, transcript=transcript)
+        return PendingStop(name=name, gen=-1, turn_id="", reason="", transcript="")
+
+    def clear_stop(self, name: str) -> None:
+        self._remove(name)
 
     def publish_spool(self, payload: Mapping[str, object]) -> pathlib.Path:
         return atomic_publish(self.spool, (canonical_json(payload) + "\n").encode("utf-8"), self.fault, self.clock_ns)

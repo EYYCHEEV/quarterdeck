@@ -1,3 +1,4 @@
+import contextlib
 import enum
 import os
 import time
@@ -8,9 +9,10 @@ from typing import Protocol, TextIO
 from qd_cli.delivery import flush_outbox, wake_items
 from qd_cli.envelope import KIND_CHAT, STATE_DELIVERED, envelope_from, receipt_envelope
 from qd_cli.home import HomeCall, HomeStore, HomeStoreError
+from qd_cli.hooks import HOOK_MUTEX_WAIT_S, HookContext, reconcile_stops
 from qd_cli.journal import Journal
 from qd_cli.procinfo import ProcessTable, is_alive, process_start_time, resolve_owner
-from qd_cli.seat_dir import LockMeta, SeatDir
+from qd_cli.seat_dir import LockMeta, SeatBusyError, SeatDir
 
 EXIT_BUSY = 75
 EXIT_OWNER_STALE = 2
@@ -161,6 +163,13 @@ class Waiter:
             return False
         return self.seat.read_gen() == self.gen
 
+    def reconcile_stops(self) -> None:
+        if not self.seat.pending_stops():
+            return
+        context = HookContext(self.seat, self.journal, self.table, self.env, DEFAULT_RUNTIME, int(self.clock.time()))
+        with contextlib.suppress(SeatBusyError), self.seat.mutex(HOOK_MUTEX_WAIT_S):
+            reconcile_stops(context, self.journal.load())
+
     def backlog(self) -> tuple[int, int]:
         key = (self.seat.spool_names(), self.journal.size())
         if key != self.scan_key:
@@ -247,6 +256,7 @@ class Waiter:
         if now >= self.next_beat:
             self.seat.touch_beat()
             self.next_beat = now + self.config.beat_s
+        self.reconcile_stops()
         if self.check_wake(now):
             return Step.WAKE
         if self.pump_home(now) and self.check_wake(now):

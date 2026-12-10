@@ -5,10 +5,10 @@ from dataclasses import dataclass
 
 from qd_cli.contracts import ID_PATTERN, canonical_json
 from qd_cli.delivery import confirm_read, finish_offer, gc_spool, pending_items, record, recover_answers
-from qd_cli.envelope import KIND_NOTICE, Envelope
+from qd_cli.envelope import KIND_NOTICE, Envelope, encodable
 from qd_cli.journal import FENCE, INV_FAILED, INV_OK, OFFER, TURN_CLOSE, TURN_OPEN, Journal, JournalState, Offer
 from qd_cli.procinfo import ProcessTable, normalize_start, resolve_owner
-from qd_cli.seat_dir import DirView, SeatDir
+from qd_cli.seat_dir import DirView, SeatBusyError, SeatDir
 
 NORMAL_STOP = "NO_TOOL_CALL"
 UNCONFIRMED_STOP = "unconfirmed"
@@ -229,6 +229,7 @@ def pre_invocation(context: HookContext, payload: Payload) -> HookReply:
     seat = context.seat
     with seat.mutex(HOOK_MUTEX_WAIT_S):
         state = context.journal.load()
+        reconcile_stops(context, state)
         recover_answers(seat, context.journal, state)
         gen = sync_owner(context)
         view = seat.list_spool()
@@ -247,6 +248,7 @@ def post_invocation(context: HookContext, payload: Payload) -> HookReply:
     seat = context.seat
     with seat.mutex(HOOK_MUTEX_WAIT_S):
         state = context.journal.load()
+        reconcile_stops(context, state)
         gen = seat.read_gen()
         turn_id = state.open_turns.get(gen)
         if turn_id is None:
@@ -264,37 +266,70 @@ def reason_token(reason: str) -> str:
     return token if ID_PATTERN.fullmatch(token) else "UNKNOWN"
 
 
-def stop(context: HookContext, payload: Payload) -> HookReply:
+def close_turn(
+    context: HookContext, state: JournalState, gen: int, turn_id: str | None, reason: str, transcript: str
+) -> None:
+    offers = [offer for offer in state.offers if offer.gen == gen and offer.turn_id == turn_id]
+    if reason == NORMAL_STOP:
+        complete_invocations(context, state, gen, offers)
+        unconfirmed = settle_offers(context, state, offers, spooled_by_id(context.seat.list_spool()), transcript)
+        token = UNCONFIRMED_STOP
+    else:
+        unconfirmed = [offer for offer in offers if state.unsettled(offer)]
+        token = reason_token(reason)
+    failed = dict.fromkeys(offer.inv_id for offer in unconfirmed if (gen, offer.inv_id) not in state.failed)
+    context.journal.append_many(INV_FAILED, gen, [(inv_id, token) for inv_id in failed])
+    for inv_id in failed:
+        state.apply(INV_FAILED, gen, [inv_id, token])
+    if turn_id is not None:
+        record(context.journal, state, TURN_CLOSE, gen, turn_id)
+
+
+def reconcile_stops(context: HookContext, state: JournalState) -> None:
+    seat = context.seat
+    for pending in seat.pending_stops():
+        if pending.gen == seat.read_gen() and state.open_turns.get(pending.gen) == pending.turn_id:
+            close_turn(context, state, pending.gen, pending.turn_id, pending.reason, pending.transcript)
+            gc_spool(seat, state)
+        seat.clear_stop(pending.name)
+
+
+def defer_stop(context: HookContext, payload: Payload) -> None:
+    seat = context.seat
+    gen = seat.read_gen()
+    turn_id = context.journal.load().open_turns.get(gen)
+    if turn_id is None:
+        return
+    reason = reason_token(text_of(payload, "terminationReason"))
+    transcript = text_of(payload, "transcriptPath")
+    seat.defer_stop(gen, turn_id, reason, transcript if encodable(transcript) else "", context.now_unix)
+
+
+def end_turn(context: HookContext, payload: Payload) -> HookReply:
     seat = context.seat
     reason = text_of(payload, "terminationReason")
-    with seat.mutex(HOOK_MUTEX_WAIT_S):
-        state = context.journal.load()
-        gen = seat.read_gen()
-        turn_id = state.open_turns.get(gen)
-        offers = [offer for offer in state.offers if offer.gen == gen and offer.turn_id == turn_id]
-        if reason != NORMAL_STOP:
-            unfinished = dict.fromkeys(
-                offer.inv_id for offer in offers if state.unsettled(offer) and (gen, offer.inv_id) not in state.failed
-            )
-            context.journal.append_many(INV_FAILED, gen, [(inv_id, reason_token(reason)) for inv_id in unfinished])
-            if turn_id is not None:
-                record(context.journal, state, TURN_CLOSE, gen, turn_id)
-            return {}
-        complete_invocations(context, state, gen, offers)
-        unconfirmed = settle_offers(
-            context, state, offers, spooled_by_id(seat.list_spool()), text_of(payload, "transcriptPath")
-        )
-        missed = dict.fromkeys(offer.inv_id for offer in unconfirmed if (gen, offer.inv_id) not in state.failed)
-        context.journal.append_many(INV_FAILED, gen, [(inv_id, UNCONFIRMED_STOP) for inv_id in missed])
-        if turn_id is not None:
-            record(context.journal, state, TURN_CLOSE, gen, turn_id)
-        gc_spool(seat, state)
-        if armed(seat, gen) or payload.get("fullyIdle") is False:
-            return {}
-        if payload.get("continuationActive") is True:
-            seat.write_arm_failed(context.now_unix, gen)
-            return {}
+    state = context.journal.load()
+    reconcile_stops(context, state)
+    gen = seat.read_gen()
+    close_turn(context, state, gen, state.open_turns.get(gen), reason, text_of(payload, "transcriptPath"))
+    if reason != NORMAL_STOP:
+        return {}
+    gc_spool(seat, state)
+    if armed(seat, gen) or payload.get("fullyIdle") is False:
+        return {}
+    if payload.get("continuationActive") is True:
+        seat.write_arm_failed(context.now_unix, gen)
+        return {}
     return {"decision": "continue", "reason": ARM_REASON}
+
+
+def stop(context: HookContext, payload: Payload) -> HookReply:
+    try:
+        with context.seat.mutex(HOOK_MUTEX_WAIT_S):
+            return end_turn(context, payload)
+    except SeatBusyError:
+        defer_stop(context, payload)
+        raise
 
 
 HOOKS: dict[str, Callable[[HookContext, Payload], HookReply]] = {

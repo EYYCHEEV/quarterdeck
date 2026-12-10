@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 import pathlib
+import stat
 import sys
 import time
 import unittest
@@ -16,10 +17,11 @@ from qd_cli.procinfo import Owner
 from qd_cli.reply import flush_reads, mark_read, owed, reply
 from qd_cli.seat_dir import Grace, SeatBusyError, SeatError
 from qd_cli.status import seat_status
-from qd_cli.waiter import Arm, Step
+from qd_cli.waiter import Arm, Step, Waiter
 
 HOOK_BUDGET_S = 0.2
 UNFINISHED_STEPS = ("RUNNING", "PENDING", "GENERATING", "ERROR", "CANCELED", None)
+STOP_MARKER = ".stop-1-t1-1.json"
 
 ABNORMAL = (
     "USER_CANCELED",
@@ -978,6 +980,229 @@ class FailedOfferWakeTest(HookCase):
                 self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n" if retried else "")
         self.assertEqual(world.seat.read_gen(), MAX_FENCES + 1)
         self.assertEqual(world.journal.load().wake_unconfirmed(MAX_FENCES + 1), {"m-1"})
+
+
+class DeferredStopTest(HookCase):
+    def hidden(self, world: support.World) -> list[str]:
+        return sorted(name for name in os.listdir(world.seat.path) if name.startswith("."))
+
+    def marker(self, world: support.World) -> dict[str, object]:
+        value = json.loads((world.seat.path / STOP_MARKER).read_text(encoding="utf-8"))
+        assert isinstance(value, dict)
+        return value
+
+    def waiting(self, world: support.World) -> Waiter:
+        waiter = world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAIT)
+        return waiter
+
+    def contended_stop(self, world: support.World, **payload: object) -> None:
+        holder = os.open(world.seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            with self.assertRaises(SeatBusyError):
+                run_hook("Stop", world.context(), world.payload(**{"terminationReason": "NO_TOOL_CALL", **payload}))
+        finally:
+            os.close(holder)
+
+    def test_a_contended_zero_tool_stop_leaves_one_marker_and_the_waiter_fails_the_offer_and_wakes(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre(deliver=False)
+        world.post()
+        waiter = self.waiting(world)
+        before = world.lines()
+        holder = os.open(world.seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            for _ in range(2):
+                with self.assertRaises(SeatBusyError):
+                    world.stop()
+                self.assertEqual(self.hidden(world), [STOP_MARKER])
+                self.assertEqual(world.lines(), before)
+            self.assertIs(waiter.step(), Step.WAIT)
+            self.assertEqual(self.hidden(world), [STOP_MARKER])
+            self.assertEqual(world.lines(), before)
+        finally:
+            os.close(holder)
+        self.assertEqual(
+            self.marker(world),
+            {
+                "at_unix": int(world.clock.time()),
+                "gen": 1,
+                "reason": "NO_TOOL_CALL",
+                "transcript_path": str(world.transcript),
+                "turn_id": "t1-1",
+            },
+        )
+        self.assertEqual(stat.S_IMODE((world.seat.path / STOP_MARKER).stat().st_mode), 0o600)
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
+        self.assertEqual(world.lines(), [*before, "inv_failed 1 t1-1-i0 unconfirmed", "turn_close 1 t1-1"])
+        self.assertEqual(self.hidden(world), [])
+
+    def test_the_waiter_wakes_after_each_contended_zero_tool_stop_until_the_fence_cap(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        for fenced in range(MAX_FENCES + 1):
+            with self.subTest(fenced=fenced):
+                rows = offered_rows(world.pre(deliver=False))
+                self.assertEqual([(row["id"], row.get("redelivery", 0)) for row in rows], [("m-1", fenced)])
+                world.post()
+                waiter = self.waiting(world)
+                self.contended_stop(world)
+                woke = waiter.step()
+                waiter.release()
+                gen = fenced + 1
+                self.assertEqual(
+                    world.lines()[-2:], [f"inv_failed {gen} t{gen}-1-i0 unconfirmed", f"turn_close {gen} t{gen}-1"]
+                )
+                retried = fenced < MAX_FENCES
+                self.assertIs(woke, Step.WAKE if retried else Step.WAIT)
+                self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n" if retried else "")
+        self.assertEqual(world.seat.read_gen(), MAX_FENCES + 1)
+        self.assertEqual(world.journal.load().wake_unconfirmed(MAX_FENCES + 1), {"m-1"})
+        self.assertEqual(self.hidden(world), [])
+
+    def test_a_contended_stop_still_confirms_an_offer_the_transcript_shows(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        world.home.down = True
+        waiter = self.waiting(world)
+        before = world.lines()
+        self.contended_stop(world)
+        self.assertEqual(self.hidden(world), [STOP_MARKER])
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertEqual(world.lines(), [*before, "inv_ok 1 t1-1-i0", "read 1 m-1", "turn_close 1 t1-1"])
+        self.assertEqual([item["id"] for item in world.outbox()], ["receipt-read-m-1"])
+        self.assertEqual(support.printed(waiter), "")
+        self.assertEqual(self.hidden(world), [])
+
+    def test_a_marker_from_an_older_gen_never_fails_or_closes_a_newer_turn(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre(deliver=False)
+        world.post()
+        self.contended_stop(world)
+        self.assertEqual(self.hidden(world), [STOP_MARKER])
+        world.seat.bump_gen()
+        rows = offered_rows(world.pre(deliver=False))
+        self.assertEqual([(row["id"], row["redelivery"]) for row in rows], [("m-1", 1)])
+        self.assertEqual(self.hidden(world), [])
+        world.seat.defer_stop(1, "t1-1", "NO_TOOL_CALL", str(world.transcript), 1)
+        before = world.lines()
+        self.assertEqual(before[-2:], ["turn_open 2 t2-1", "offer 2 t2-1 t2-1-i0 m-1"])
+        self.assertFalse([line for line in before if line.startswith(("inv_failed ", "turn_close "))])
+        waiter = self.waiting(world)
+        self.assertEqual(waiter.gen, 2)
+        self.assertEqual(world.lines(), before)
+        self.assertEqual(self.hidden(world), [])
+
+    def test_a_marker_that_names_no_open_turn_or_does_not_parse_is_dropped_without_a_journal_write(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre(deliver=False)
+        world.post()
+        world.seat.defer_stop(1, "t1-9", "USER_CANCELED", "", 1)
+        open_turn = '"reason":"USER_CANCELED","transcript_path":"","turn_id":"t1-1"}'
+        planted = {
+            ".stop-junk": "{not json",
+            ".stop-list.json": "[1]",
+            ".stop-text-gen.json": '{"at_unix":1,"gen":"1",' + open_turn,
+            ".stop-bool-gen.json": '{"at_unix":1,"gen":true,' + open_turn,
+            ".stop-no-reason.json": '{"at_unix":1,"gen":1,"transcript_path":"","turn_id":"t1-1"}',
+        }
+        for name, text in planted.items():
+            (world.seat.path / name).write_text(text, encoding="utf-8")
+        self.assertEqual(self.hidden(world), sorted([".stop-1-t1-9.json", *planted]))
+        before = world.lines()
+        waiter = self.waiting(world)
+        self.assertEqual(world.lines(), before)
+        self.assertEqual(self.hidden(world), [])
+        self.assertEqual(support.printed(waiter), "")
+
+    def test_an_abnormal_reason_survives_the_marker(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        waiter = self.waiting(world)
+        before = world.lines()
+        self.contended_stop(world, terminationReason="USER_CANCELED")
+        self.assertEqual(self.marker(world)["reason"], "USER_CANCELED")
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(world.lines(), [*before, "inv_failed 1 t1-1-i0 USER_CANCELED", "turn_close 1 t1-1"])
+        self.assertEqual(world.outbox(), [])
+        self.assertEqual(self.hidden(world), [])
+
+    def test_an_unsafe_reason_reaches_the_journal_as_a_safe_token_through_the_marker(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        self.contended_stop(world, terminationReason="BAD REASON\nread 1 m-1")
+        self.assertEqual(self.marker(world)["reason"], "BAD_REASON_read_1_m-1")
+        world.seat.defer_stop(1, "t1-1", "BAD REASON\nread 1 m-1", "", 1)
+        waiter = world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(world.lines()[-2:], ["inv_failed 1 t1-1-i0 BAD_REASON_read_1_m-1", "turn_close 1 t1-1"])
+        self.assertNotIn("read 1 m-1", world.lines())
+
+    def test_a_transcript_path_with_a_lone_surrogate_still_leaves_a_marker_and_confirms_nothing(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        before = world.lines()
+        self.contended_stop(world, transcriptPath="\ud800")
+        self.assertEqual(self.marker(world)["transcript_path"], "")
+        world.stop()
+        self.assertEqual(
+            world.lines(), [*before, "inv_ok 1 t1-1-i0", "inv_failed 1 t1-1-i0 unconfirmed", "turn_close 1 t1-1"]
+        )
+        self.assertEqual(world.outbox(), [])
+        self.assertEqual(self.hidden(world), [])
+
+    def test_a_contended_stop_with_no_open_turn_leaves_no_marker(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        self.contended_stop(world)
+        self.assertEqual(self.hidden(world), [])
+        world.pre()
+        world.stop()
+        self.contended_stop(world)
+        self.assertEqual(self.hidden(world), [])
+
+    def test_the_next_hook_of_any_kind_finishes_a_deferred_stop_without_a_waiter(self) -> None:
+        after = {
+            "PreInvocation": ["fence 1 m-1", "turn_open 2 t2-1", "offer 2 t2-1 t2-1-i0 m-1"],
+            "PostInvocation": [],
+            "Stop": [],
+        }
+        for event, later in after.items():
+            with self.subTest(event=event):
+                world = support.World(self.tmp / event)
+                world.session_start()
+                world.chat("m-1")
+                world.pre(deliver=False)
+                world.post()
+                before = world.lines()
+                self.contended_stop(world)
+                self.assertEqual(self.hidden(world), [STOP_MARKER])
+                run_hook(event, world.context(), world.payload(invocationNum=0, terminationReason="NO_TOOL_CALL"))
+                self.assertEqual(
+                    world.lines(), [*before, "inv_failed 1 t1-1-i0 unconfirmed", "turn_close 1 t1-1", *later]
+                )
+                self.assertEqual(self.hidden(world), [])
 
 
 class StatusTest(HookCase):

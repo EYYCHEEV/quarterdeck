@@ -48,6 +48,7 @@ const WAKE_ABSENT_REMINDER = "[Quarterdeck] Mail wake is not running. At the nex
 const WAKE_ABSENT_NO_LINE_REMINDER = "[Quarterdeck] Mail wake is not running, and this seat has no approved launch line on file. Ask your lead or whoever runs your agents for it; do not start a second mail waiter.";
 const SEAT_WAKE_MESSAGE_TYPE = "quarterdeck.seat-wake";
 const SEAT_INBOX_MESSAGE_TYPE = "quarterdeck.seat-inbox";
+const SEAT_OWED_MESSAGE_TYPE = "quarterdeck.seat-owed";
 const SEAT_RUNTIME = "stronk-omp";
 const SEAT_SPOOL = "spool";
 const SEAT_OUTBOX = "outbox";
@@ -65,6 +66,9 @@ const SEAT_GENERATION = /^\d{1,15}$/;
 const SEAT_UNSAFE_REASON = /[^A-Za-z0-9._:@+=-]/g;
 const SEAT_MAX_ENVELOPE_BYTES = 8 * 1024 * 1024;
 const SEAT_MAX_FENCES = 3;
+const SEAT_MAX_WAKE_ATTEMPTS = SEAT_MAX_FENCES + 1;
+const SEAT_WAKE_ACK_MS = 10_000;
+const SEAT_OWED_INTERVAL_MS = 10 * 60 * 1_000;
 const SEAT_MAX_OFFERS = 32;
 const SEAT_MAX_TEXT_CHARS = 65_536;
 const SEAT_MAX_INBOX_CHARS = 262_144;
@@ -81,6 +85,7 @@ const SEAT_LOCK_EXCLUSIVE_NOW = 2 | 4;
 const SEAT_CHAT_REQUIRED = ["format", "id", "kind", "sender", "sent_at_unix", "text"];
 const SEAT_CHAT_OPTIONAL = ["attachments", "quote"];
 const SEAT_REPLY_KEYS = ["answers", "at_unix", "body", "client_id", "format", "gen", "id", "kind", "seat_id"];
+const SEAT_RECEIPT_KEYS = ["at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"];
 
 export interface QuarterdeckConfig {
   botConfigPath?: string;
@@ -126,8 +131,11 @@ export interface SeatBridgeOptions {
   pollMs?: number;
   coalesceMs?: number;
   beatMs?: number;
+  wakeAckMs?: number;
+  owedIntervalMs?: number;
   sendOutbox?: SeatOutboxSender;
   beforeJournalAppend?: (records: readonly string[]) => void | Promise<void>;
+  beforeHomeFetch?: () => void | Promise<void>;
 }
 
 export interface QuarterdeckExtensionOptions {
@@ -191,7 +199,7 @@ type SeatOffer = { id: string; kind: SeatKind; invocation: string; admitted: boo
 
 type SeatTurn = { id: string; invocations: number; offers: SeatOffer[] };
 
-type SeatOwner = { pid: number; runtime: string; start_time: string };
+type SeatOwner = { bridge_id: string; pid: number; runtime: string; start_time: string };
 
 type SeatSettings = {
   directory: string;
@@ -202,12 +210,23 @@ type SeatSettings = {
   pollMs: number;
   coalesceMs: number;
   beatMs: number;
+  wakeAckMs: number;
+  owedIntervalMs: number;
   sendOutbox: SeatOutboxSender | undefined;
   homeStoreDirectory: string | undefined;
   beforeJournalAppend: SeatBridgeOptions["beforeJournalAppend"];
+  beforeHomeFetch: SeatBridgeOptions["beforeHomeFetch"];
 };
 
 type AsideOutcome = "admitted" | "refused" | "indeterminate";
+
+type WakeOutcome = "admitted" | "unconfirmed" | "refused";
+
+type SeatChat = SeatRecord & { id: string };
+
+type SeatReply = { client: string; generation: number; answers: string[]; body: string };
+
+type SeatOutboxItem = { id: string; reply: SeatReply | undefined };
 
 type MailConfig = QuarterdeckConfig & { botConfigPath: string };
 
@@ -1184,6 +1203,7 @@ class SeatJournal {
   readonly done = new Set<string>();
   revision = 0;
   private readonly answers = new Set<string>();
+  private readonly replies = new Set<string>();
   private readonly offers = new Map<string, Map<number, string>>();
   private readonly reads = new Map<string, Set<number>>();
   private readonly failed = new Set<string>();
@@ -1312,6 +1332,10 @@ class SeatJournal {
     return this.answers.has(`${id} ${client}`);
   }
 
+  hasReply(client: string) {
+    return this.replies.has(client);
+  }
+
   nextTurn(generation: number) {
     return generation === this.turnGeneration ? this.turnCount + 1 : 1;
   }
@@ -1320,6 +1344,7 @@ class SeatJournal {
     this.answered.clear();
     this.done.clear();
     this.answers.clear();
+    this.replies.clear();
     this.offers.clear();
     this.reads.clear();
     this.failed.clear();
@@ -1371,8 +1396,9 @@ class SeatJournal {
       this.answered.add(first);
       this.answers.add(`${first} ${second}`);
       this.offers.delete(first);
-      this.reads.delete(first);
       this.fenced.delete(first);
+    } else if (verb === "reply" && arity === 2) {
+      this.replies.add(first);
     }
   }
 }
@@ -1391,8 +1417,10 @@ class SeatBridge {
   private outbox = new Map<string, string | undefined>();
   private outboxNames: string[] = [];
   private inbound = new Map<string, string>();
-  private readonly delivered = new Set<string>();
   private readonly woken = new Set<string>();
+  private readonly wakeAttempts = new Map<string, number>();
+  private wakeAck: { until: number; ids: string[] } | undefined;
+  private readonly owedNoticedAt = new Map<string, number>();
   private routineSince: number | undefined;
   private lastBeatAt = Number.NEGATIVE_INFINITY;
   private armRetryAt = Number.NEGATIVE_INFINITY;
@@ -1402,6 +1430,8 @@ class SeatBridge {
   private redeliverAt = Number.NEGATIVE_INFINITY;
   private fetchRetryAt = Number.NEGATIVE_INFINITY;
   private fetchBackoffMs: number;
+  private fetching = false;
+  private fetched: Promise<void> = Promise.resolve();
   private draining = false;
   private drained: Promise<void> = Promise.resolve();
   private drainRetryAt = Number.NEGATIVE_INFINITY;
@@ -1422,7 +1452,12 @@ class SeatBridge {
     await ensurePrivateDirectory(directory);
     await ensurePrivateDirectory(join(directory, SEAT_SPOOL));
     await ensurePrivateDirectory(join(directory, SEAT_OUTBOX));
-    const owner: SeatOwner = { pid: process.pid, runtime: SEAT_RUNTIME, start_time: await processStartTime(process.pid) };
+    const owner: SeatOwner = {
+      bridge_id: randomUUID(),
+      pid: process.pid,
+      runtime: SEAT_RUNTIME,
+      start_time: await processStartTime(process.pid),
+    };
     const generation = await withSeatMutex(directory, async () => {
       const next = (await readSeatGeneration(directory)) + 1;
       await replaceSeatFile(directory, SEAT_GEN_FILE, `${next}\n`);
@@ -1454,7 +1489,8 @@ class SeatBridge {
 
   runSettled(event: unknown, context: ExtensionContext) {
     return this.enqueue(async () => {
-      if (!this.stopped) await this.fenced(() => this.closeTurn(event, context));
+      if (this.stopped) return;
+      if (await this.fenced(() => this.closeTurn(event, context))) await this.remindOwed();
     });
   }
 
@@ -1511,7 +1547,7 @@ class SeatBridge {
       this.timer = undefined;
       const ticked = this.enqueue(() => this.tick()).catch(() => undefined);
       void ticked.then(() => this.schedule(this.nextDelay())).catch(() => undefined);
-      return ticked.then(() => this.drained);
+      return ticked.then(() => Promise.all([this.drained, this.fetched]));
     }, delay);
   }
 
@@ -1523,17 +1559,20 @@ class SeatBridge {
 
   private async tick() {
     if (this.stopped) return;
-    if (!(await this.fenced(() => this.refresh(true)))) return;
+    if (!(await this.fenced(() => this.refresh()))) return;
     if (!this.lease && Date.now() >= this.armRetryAt) await this.arm();
     if (!this.lease) return;
     await this.beat();
     await this.wake();
+    await this.remindOwed();
     this.drain();
+    this.fetch();
   }
 
   private async ownsSeat() {
     const owner = await readSeatEnvelope(join(this.state.directory, SEAT_OWNER_FILE));
-    if (owner?.pid !== this.state.owner.pid || owner?.start_time !== this.state.owner.start_time) return false;
+    const mine = this.state.owner;
+    if (owner?.bridge_id !== mine.bridge_id || owner.pid !== mine.pid || owner.start_time !== mine.start_time) return false;
     const generation = await readSeatGeneration(this.state.directory);
     if (generation > this.generation) {
       this.generation = generation;
@@ -1587,10 +1626,9 @@ class SeatBridge {
     this.armBackoffMs = nextBackoff(this.armBackoffMs, retry);
   }
 
-  private async refresh(inbound = false) {
+  private async refresh() {
     await this.state.journal.refresh();
     await this.scanOutbox();
-    if (inbound) await this.fetchHome();
     await this.scanSpool();
   }
 
@@ -1606,9 +1644,9 @@ class SeatBridge {
         continue;
       }
       try {
-        const envelope = await readSeatEnvelope(join(directory, name));
-        if (envelope) await this.recordAnswers(envelope);
-        outbox.set(name, envelope?.seat_id === this.state.seatId && typeof envelope.id === "string" ? envelope.id : undefined);
+        const item = seatOutboxItem(await readSeatEnvelope(join(directory, name)), this.state.seatId);
+        if (item?.reply) await this.recordReply(item.reply);
+        outbox.set(name, item?.id);
       } catch {
         complete = false;
       }
@@ -1617,23 +1655,33 @@ class SeatBridge {
     this.outboxNames = complete ? names : [...outbox.keys()];
   }
 
-  private async recordAnswers(envelope: SeatRecord) {
-    const reply = seatReply(envelope, this.state.seatId);
-    if (!reply) return;
+  private async recordReply(reply: SeatReply) {
     const journal = this.state.journal;
     const missing = new Set<string>();
+    if (!journal.hasReply(reply.client)) {
+      missing.add(`reply ${reply.generation} ${reply.client} ${replyDigest(reply.body, this.state.seatId)}`);
+    }
     for (const id of reply.answers) {
       if (!journal.hasAnswer(id, reply.client)) missing.add(`answer ${reply.generation} ${id} ${reply.client}`);
     }
     await journal.append([...missing]);
   }
 
-  private async fetchHome() {
+  private fetch() {
     const root = this.state.homeStoreDirectory;
-    if (root === undefined || !this.lease || Date.now() < this.fetchRetryAt) return;
-    const directory = join(root, HOME_STORE_TO_SEAT);
+    if (root === undefined || this.fetching || Date.now() < this.fetchRetryAt) return;
+    this.fetching = true;
+    this.fetched = this.fetchHome(join(root, HOME_STORE_TO_SEAT))
+      .catch(() => undefined)
+      .finally(() => {
+        this.fetching = false;
+      });
+  }
+
+  private async fetchHome(directory: string) {
     let names: string[];
     try {
+      await this.state.beforeHomeFetch?.();
       names = (await readdir(directory)).filter((name) => !name.startsWith(".") && name.endsWith(".json")).sort(byPublishOrder);
     } catch {
       this.fetchRetryAt = Date.now() + this.fetchBackoffMs;
@@ -1643,34 +1691,45 @@ class SeatBridge {
     this.fetchBackoffMs = this.state.retry.initialMs;
     const journal = this.state.journal;
     const inbound = new Map<string, string>();
-    const held = new Set(this.items.keys());
-    const queued = new Set(this.outbox.values());
-    const chats: string[] = [];
-    const receipts: string[] = [];
-    const acknowledged: string[] = [];
-    const at = Math.floor(Date.now() / 1_000);
+    const arrived: SeatChat[] = [];
     for (const name of names) {
       const known = this.inbound.get(name);
-      if (known !== undefined) inbound.set(name, known);
-      if (known !== undefined && (journal.answered.has(known) || (held.has(known) && this.delivered.has(known)))) continue;
+      if (known !== undefined && (journal.answered.has(known) || this.items.has(known))) {
+        inbound.set(name, known);
+        continue;
+      }
       const envelope = await readSeatEnvelope(join(directory, name)).catch(() => undefined);
       if (!envelope || !validSeatChat(envelope)) continue;
-      const { id } = envelope;
-      inbound.set(name, id);
-      if (journal.answered.has(id)) continue;
-      if (!held.has(id)) {
-        chats.push(canonicalJson(envelope));
-        held.add(id);
-        this.delivered.delete(id);
-      }
-      if (this.delivered.has(id) || acknowledged.includes(id)) continue;
-      acknowledged.push(id);
-      if (!queued.has(`receipt-delivered-${id}`)) receipts.push(seatReceipt("delivered", id, this.state.seatId, this.generation, at));
+      inbound.set(name, envelope.id);
+      if (!journal.answered.has(envelope.id) && !this.items.has(envelope.id)) arrived.push(envelope);
     }
     this.inbound = inbound;
-    await publishSeatFiles(join(this.state.directory, SEAT_SPOOL), chats);
+    if (arrived.length === 0) return;
+    await this.enqueue(async () => {
+      if (this.stopped) return;
+      if ((await this.fenced(() => this.spoolArrived(arrived)))?.value) await this.wake();
+    });
+  }
+
+  private async spoolArrived(arrived: readonly SeatChat[]) {
+    if (!this.lease) return false;
+    await this.refresh();
+    const journal = this.state.journal;
+    const queued = new Set(this.outbox.values());
+    const at = Math.floor(Date.now() / 1_000);
+    const chats = new Map<string, string>();
+    const receipts: string[] = [];
+    for (const envelope of arrived) {
+      const { id } = envelope;
+      if (journal.answered.has(id) || this.items.has(id) || chats.has(id)) continue;
+      chats.set(id, canonicalJson(envelope));
+      if (!queued.has(`receipt-delivered-${id}`)) receipts.push(seatReceipt("delivered", id, this.state.seatId, this.generation, at));
+    }
+    if (chats.size === 0) return false;
+    await publishSeatFiles(join(this.state.directory, SEAT_SPOOL), [...chats.values()]);
     await publishSeatFiles(join(this.state.directory, SEAT_OUTBOX), receipts);
-    for (const id of acknowledged) this.delivered.add(id);
+    await this.scanSpool();
+    return true;
   }
 
   private async scanSpool() {
@@ -1705,6 +1764,12 @@ class SeatBridge {
     for (const id of this.woken) {
       if (!items.has(id)) this.woken.delete(id);
     }
+    for (const id of this.wakeAttempts.keys()) {
+      if (!items.has(id)) this.wakeAttempts.delete(id);
+    }
+    for (const id of this.owedNoticedAt.keys()) {
+      if (!items.has(id)) this.owedNoticedAt.delete(id);
+    }
     this.spool = spool;
     this.items = items;
     this.spoolNames = complete ? names : undefined;
@@ -1738,6 +1803,7 @@ class SeatBridge {
   private async wake() {
     const journal = this.state.journal;
     const now = Date.now();
+    this.expireWakeAck(now);
     const redeliver = this.turn === undefined && now >= this.redeliverAt;
     const fresh: string[] = [];
     let urgent = 0;
@@ -1756,19 +1822,61 @@ class SeatBridge {
       if (now - this.routineSince < this.state.coalesceMs) return;
     }
     if (now < this.wakeRetryAt) return;
-    const admitted = await sendSeatWake(this.state.pi, {
+    const outcome = await sendSeatWake(this.state.pi, {
       customType: SEAT_WAKE_MESSAGE_TYPE,
       content: `qd: ${fresh.length} new (${urgent} urgent)`,
       display: true,
     });
-    if (!admitted) {
-      this.wakeRetryAt = Date.now() + this.wakeBackoffMs;
-      this.wakeBackoffMs = nextBackoff(this.wakeBackoffMs, this.state.retry);
+    if (outcome === "refused") {
+      this.backOffWake();
       return;
     }
     this.wakeBackoffMs = this.state.retry.initialMs;
     this.routineSince = undefined;
     for (const id of fresh) this.woken.add(id);
+    if (outcome === "unconfirmed") this.awaitWakeAck(fresh);
+  }
+
+  private backOffWake() {
+    this.wakeRetryAt = Date.now() + this.wakeBackoffMs;
+    this.wakeBackoffMs = nextBackoff(this.wakeBackoffMs, this.state.retry);
+  }
+
+  private awaitWakeAck(ids: readonly string[]) {
+    for (const id of ids) this.wakeAttempts.set(id, (this.wakeAttempts.get(id) ?? 0) + 1);
+    this.wakeAck = { until: Date.now() + this.state.wakeAckMs, ids: [...(this.wakeAck?.ids ?? []), ...ids] };
+  }
+
+  private expireWakeAck(now: number) {
+    const pending = this.wakeAck;
+    if (pending === undefined || this.turn !== undefined || now < pending.until) return;
+    this.wakeAck = undefined;
+    for (const id of pending.ids) {
+      if ((this.wakeAttempts.get(id) ?? 0) < SEAT_MAX_WAKE_ATTEMPTS) this.woken.delete(id);
+    }
+  }
+
+  private async remindOwed() {
+    const now = Date.now();
+    if (this.stopped || this.turn !== undefined || now < this.wakeRetryAt) return;
+    const journal = this.state.journal;
+    const due: string[] = [];
+    for (const item of this.items.values()) {
+      if (item.kind !== "captain_chat" || !journal.readIn(item.id, this.generation)) continue;
+      const noticed = this.owedNoticedAt.get(item.id);
+      if (noticed === undefined || now - noticed >= this.state.owedIntervalMs) due.push(item.id);
+    }
+    if (due.length === 0) return;
+    const outcome = await sendSeatWake(this.state.pi, {
+      customType: SEAT_OWED_MESSAGE_TYPE,
+      content: `qd: ${due.length} owed. Answer Captain chat with qd reply --to <id>; qd owed lists the ids.`,
+      display: true,
+    });
+    if (outcome === "refused") {
+      this.backOffWake();
+      return;
+    }
+    for (const id of due) this.owedNoticedAt.set(id, now);
   }
 
   private drain() {
@@ -1787,12 +1895,17 @@ class SeatBridge {
         if (this.stopped) break;
         const path = join(directory, name);
         const envelope = await readSeatEnvelope(path);
-        if (envelope?.seat_id !== this.state.seatId || typeof envelope.id !== "string") continue;
-        if (!sent.has(envelope.id)) {
+        const item = seatOutboxItem(envelope, this.state.seatId);
+        if (!envelope || !item) continue;
+        if (!sent.has(item.id)) {
           await send(envelope);
-          sent.add(envelope.id);
+          sent.add(item.id);
         }
-        if (!(await this.enqueue(() => this.fenced(() => this.recordAnswers(envelope))))) break;
+        const { reply } = item;
+        const recorded = await this.enqueue(() => this.fenced(async () => {
+          if (reply) await this.recordReply(reply);
+        }));
+        if (!recorded) break;
         await removeIfPresent(path);
         removed = true;
       }
@@ -1809,6 +1922,8 @@ class SeatBridge {
 
   private async openTurn() {
     await this.refresh();
+    this.wakeAck = undefined;
+    this.wakeAttempts.clear();
     if (this.turn) return this.turn;
     await this.fence();
     const generation = this.generation;
@@ -2221,9 +2336,12 @@ function seatSettings(
     pollMs: normalizeSeatInterval(options.pollMs ?? SEAT_POLL_MS, 1, "seat poll interval"),
     coalesceMs: normalizeSeatInterval(options.coalesceMs ?? SEAT_COALESCE_MS, 0, "seat coalesce window"),
     beatMs: normalizeSeatInterval(options.beatMs ?? SEAT_BEAT_MS, 1, "seat beat interval"),
+    wakeAckMs: normalizeSeatInterval(options.wakeAckMs ?? SEAT_WAKE_ACK_MS, 1, "seat wake acknowledgment window"),
+    owedIntervalMs: normalizeSeatInterval(options.owedIntervalMs ?? SEAT_OWED_INTERVAL_MS, 1, "seat owed interval"),
     sendOutbox: options.sendOutbox ?? (homeStoreDirectory === undefined ? undefined : homeStoreSender(resolve(homeStoreDirectory))),
     homeStoreDirectory: homeStoreDirectory === undefined ? undefined : resolve(homeStoreDirectory),
     beforeJournalAppend: options.beforeJournalAppend,
+    beforeHomeFetch: options.beforeHomeFetch,
   };
 }
 
@@ -2340,16 +2458,16 @@ async function sendMailWake(pi: ExtensionApi, message: WakeMessage) {
   return true;
 }
 
-async function sendSeatWake(pi: ExtensionApi, message: WakeMessage) {
+async function sendSeatWake(pi: ExtensionApi, message: WakeMessage): Promise<WakeOutcome> {
   try {
     if (typeof pi.sendMessageWithReceipt === "function") {
       const receipt = await pi.sendMessageWithReceipt(message, { deliverAs: "aside", triggerTurn: true });
-      return receipt.admitted;
+      return receipt.admitted ? "admitted" : "refused";
     }
     pi.sendMessage(message, { deliverAs: "aside", triggerTurn: true });
-    return true;
+    return "unconfirmed";
   } catch {
-    return false;
+    return "refused";
   }
 }
 
@@ -2392,7 +2510,7 @@ async function withSeatMutex<T>(directory: string, operation: () => Promise<T>):
   }
 }
 
-function validSeatChat(envelope: SeatRecord): envelope is SeatRecord & { id: string } {
+function validSeatChat(envelope: SeatRecord): envelope is SeatChat {
   for (const key of SEAT_CHAT_REQUIRED) {
     if (!Object.hasOwn(envelope, key)) return false;
   }
@@ -2409,7 +2527,7 @@ function validSeatChat(envelope: SeatRecord): envelope is SeatRecord & { id: str
     && (!Object.hasOwn(envelope, "attachments") || Array.isArray(envelope.attachments));
 }
 
-function seatReply(envelope: SeatRecord, seatId: string) {
+function seatReply(envelope: SeatRecord, seatId: string): SeatReply | undefined {
   if (Object.keys(envelope).length !== SEAT_REPLY_KEYS.length) return undefined;
   for (const key of SEAT_REPLY_KEYS) {
     if (!Object.hasOwn(envelope, key)) return undefined;
@@ -2418,14 +2536,14 @@ function seatReply(envelope: SeatRecord, seatId: string) {
   if (envelope.format !== "chat-reply/1" || envelope.kind !== "reply" || envelope.seat_id !== seatId) return undefined;
   if (typeof client !== "string" || !SEAT_TOKEN.test(client) || envelope.id !== `reply-${client}`) return undefined;
   if (typeof body !== "string" || body.length === 0 || !body.isWellFormed()) return undefined;
-  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return undefined;
+  if (typeof generation !== "number" || !SEAT_GENERATION.test(String(generation))) return undefined;
   if (!Number.isSafeInteger(envelope.at_unix) || !Array.isArray(answers)) return undefined;
   const listed: string[] = [];
   for (const answer of answers) {
     if (typeof answer !== "string" || !SEAT_TOKEN.test(answer)) return undefined;
     listed.push(answer);
   }
-  return { client, generation, answers: listed };
+  return { client, generation, answers: listed, body };
 }
 
 function seatReceipt(state: "delivered" | "read", id: string, seatId: string, generation: number, at: number) {
@@ -2439,6 +2557,30 @@ function seatReceipt(state: "delivered" | "read", id: string, seatId: string, ge
     seat_id: seatId,
     state,
   });
+}
+
+function validSeatReceipt(envelope: SeatRecord, seatId: string): envelope is SeatRecord & { id: string } {
+  if (Object.keys(envelope).length !== SEAT_RECEIPT_KEYS.length) return false;
+  for (const key of SEAT_RECEIPT_KEYS) {
+    if (!Object.hasOwn(envelope, key)) return false;
+  }
+  const { msg_id: message, state } = envelope;
+  return envelope.format === "chat-receipt/1" && envelope.kind === "receipt" && envelope.seat_id === seatId
+    && (state === "delivered" || state === "read")
+    && typeof message === "string" && SEAT_TOKEN.test(message)
+    && envelope.id === `receipt-${state}-${message}`
+    && Number.isSafeInteger(envelope.gen) && Number.isSafeInteger(envelope.at_unix);
+}
+
+function seatOutboxItem(envelope: SeatRecord | undefined, seatId: string): SeatOutboxItem | undefined {
+  if (!envelope) return undefined;
+  const reply = seatReply(envelope, seatId);
+  if (reply) return { id: `reply-${reply.client}`, reply };
+  return validSeatReceipt(envelope, seatId) ? { id: envelope.id, reply: undefined } : undefined;
+}
+
+function replyDigest(body: string, seatId: string) {
+  return createHash("sha256").update(canonicalJson({ body, seat_id: seatId })).digest("hex");
 }
 
 function byPublishOrder(left: string, right: string) {

@@ -74,7 +74,7 @@ Derived operators that correspond to code:
 | `WaiterWakeExit` | Local backlog found. One atomic step in the model. The code order is: write the count-only line to stdout and flush it, then release the lock, then exit. While that write blocks on a full stdout pipe the waiter still holds `waiter.lock`, so a second `qd seat arm` of the same gen prints `ALREADY_ARMED` and no other waiter can arm before the line is out. | `qd_cli/waiter.py`: `Waiter.backlog`, `Waiter.check_wake` (write, flush), `Waiter.step`, then the `finally` of `Waiter.run` (`Waiter.release`). |
 | `WaiterStaleExit` | Owner or gen mismatch seen on the 1 s poll: silent exit. | `qd_cli/waiter.py`: `Waiter.owner_matches`, `Waiter.step`. |
 | `WaiterKill` | `SIGKILL` of the waiter. The kernel releases the `flock`. | None (fault). |
-| `OutboxFlush` | Home store applies one outbox item. Receipts only move up. A reply moves every id in `answers[]` to `Read`, clears it from `owed`, and the flush cleanup journals `answer` before the outbox file is deleted. | Seat half: `qd_cli/delivery.py`: `flush_outbox` (send, then `record_reply_answers`, then delete), called by `qd_cli/waiter.py`: `Waiter.drain_outbox` and by the inline flush of `qd_cli/reply.py`: `flush_inline`, `flush_reads`. Home half (receipt moves, `owed` cleared): home server, not in this repository; test double `HomeModel.send`. |
+| `OutboxFlush` | Home store applies one outbox item. Receipts only move up. A reply moves every id in `answers[]` to `Read`, clears it from `owed`, and the flush cleanup journals `answer` before the outbox file is deleted. | Seat half: `qd_cli/delivery.py`: `flush_outbox` (send, then `record_reply_answers` inside the seat mutex, then delete), called by `qd_cli/waiter.py`: `Waiter.drain_outbox` and by the inline flush of `qd_cli/reply.py`: `flush_inline`, `flush_reads`. Home half (receipt moves, `owed` cleared): home server, not in this repository; test double `HomeModel.send`. |
 | `RecoverAnswers` | `PreInvocation` step 1: journal the missing `answer` records of replies still in `outbox/`. Recovery from an already flushed reply happens inside `OutboxFlush`. | `qd_cli/delivery.py`: `recover_answers`, called first in `qd_cli/hooks.py`: `pre_invocation`. |
 | `PreInvocationReconcile` | `PreInvocation` step 3. Finalize normally completed same gen offers (`read` receipt to `outbox/` first, then journal; `done` for notices). Then fence every other unfinished offer that has not had its final offer: charge one fence to each and `gen + 1`. | `qd_cli/hooks.py`: `reconcile_offers`, `settle_offers`. `qd_cli/delivery.py`: `finish_offer`. `qd_cli/journal.py`: `Journal.append_many` (`fence`). `qd_cli/seat_dir.py`: `SeatDir.bump_gen`. |
 | `PreInvocationOffer` | `PreInvocation` step 5. In the model: inject every unoffered item that is not capped, journal `offer`, body enters the transcript, invocation starts. The code injects a bounded batch of those items per invocation, urgent first: at most 32 items (`MAX_OFFERS`), stopping before a row that no longer fits in 262144 characters of rows (`MAX_INJECT_CHARS`). The first row always goes, and a row carries at most 65536 characters of text (`MAX_TEXT_CHARS`). An item left out gets no `offer` record and stays eligible for the next `PreInvocation` (deviation 22). An item offered with its fence cap already reached joins `unconfirmed`. Third disjunct: the hook dies after journaling and before body delivery (charged to the crash budget). First disjunct: nothing to inject, the wake is consumed. | `qd_cli/hooks.py`: `pre_invocation`, `open_turn`, `offer_pending`, `offer_row`. |
@@ -83,7 +83,7 @@ Derived operators that correspond to code:
 | `PostInvocationOutboxRead` | Durably publish the idempotent `read` receipt. | `qd_cli/hooks.py`: `post_invocation`, `settle_offers`. `qd_cli/delivery.py`: `confirm_read`. `qd_cli/seat_dir.py`: `SeatDir.publish_outbox`. |
 | `PostInvocationJournalRead` | Append `read <gen> <msg_id>`. A crash between the two steps is a reachable state. | `qd_cli/delivery.py`: `confirm_read`, `record`. `qd_cli/journal.py`: `Journal.append`. |
 | `NoticeDone` | Append local-only `done <gen> <msg_id>` for a confirmed notice. | `qd_cli/hooks.py`: `settle_offers`. `qd_cli/delivery.py`: `finish_offer`. |
-| `StopHook` | After a failure: append `inv_failed <gen> <inv_id> <reason>`. After normal completion: runs once every confirmation is finished. Back to `idle`. | `qd_cli/hooks.py`: `stop`. After a normal completion it also appends `inv_failed <gen> <inv_id> unconfirmed` for every offer of the turn that `settle_offers` could not confirm, so the item is offered again and counts in the waiter backlog (deviation 5). It asks for the arm turn only when the payload does not say `fullyIdle: false`, and records `arm_failed` only when the payload says `continuationActive: true`. |
+| `StopHook` | After a failure: append `inv_failed <gen> <inv_id> <reason>`. After normal completion: runs once every confirmation is finished. Back to `idle`. | `qd_cli/hooks.py`: `stop`, which runs `end_turn` and `close_turn` inside the seat mutex. After a normal completion it also appends `inv_failed <gen> <inv_id> unconfirmed` for every offer of the turn that `settle_offers` could not confirm, so the item is offered again and counts in the waiter backlog (deviation 5). It asks for the arm turn only when the payload does not say `fullyIdle: false`, and records `arm_failed` only when the payload says `continuationActive: true`. A `Stop` that cannot take the seat mutex within 60 ms (`HOOK_MUTEX_WAIT_S`) writes a pending-stop marker, `.stop-<gen>-<turn_id>.json` in the seat folder, without the mutex (`defer_stop`, `SeatDir.defer_stop`) and then fails as before. `reconcile_stops` finishes it inside the mutex with the same `close_turn`: the next hook of any kind runs it, and so does every waiter step before `check_wake` (`qd_cli/waiter.py`: `Waiter.reconcile_stops`). A marker of another gen, or of a turn that is no longer open, is removed and changes nothing. |
 | `ReplyOutboxCommit` | `qd reply` step 1: reply envelope with `answers[]` durably in `outbox/`. | `qd_cli/reply.py`: `reply`, `resolve_answers`. `qd_cli/seat_dir.py`: `SeatDir.publish_outbox`. |
 | `ReplyJournalAnswer` | `qd reply` step 2: append `answer <gen> <msg_id> <client_id>`. | `qd_cli/reply.py`: `reply`. `qd_cli/journal.py`: `Journal.append`. |
 | `RuntimeCrash` | Runtime process dies. In-flight invocation, hook and reply steps are lost. Every durable file stays. | None (fault). |
@@ -132,7 +132,7 @@ as `Quiet since`), `SpoolGC`, `WaiterKill`, `InvocationFail`, `RuntimeCrash`, `H
 | `WF_vars(\E m \in Chat : PostInvocationOutboxRead(m))` | `post_invocation` and the zero tool path of `stop` call `settle_offers` for every confirmed offer. Local I/O, under 200 ms. A hook waits at most 60 ms (`HOOK_MUTEX_WAIT_S`) for the seat mutex and then fails with `SeatBusyError`; the next hook run retries, which assumes the mutex is not held forever. |
 | `WF_vars(\E m \in Chat : PostInvocationJournalRead(m))` | Next statement of `settle_offers` after the durable publish. |
 | `WF_vars(\E m \in Notice : NoticeDone(m))` | Same loop of `settle_offers`, notice branch. |
-| `WF_vars(StopHook)` | The runtime calls `Stop` at every turn end. `stop` is local and bounded. |
+| `WF_vars(StopHook)` | The runtime calls `Stop` at every turn end. `stop` is local and bounded. A `Stop` that lost the seat mutex leaves its marker, and `reconcile_stops` ends that turn at the next hook or waiter step. |
 | `WF_vars(ReplyJournalAnswer)` | `reply` continues to `Journal.append` right after `SeatDir.publish_outbox` returns. |
 
 ## 5. Running TLC
@@ -298,11 +298,14 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
 8. `SessionStart` stands for both a cold start and the `PreInvocation` owner change after a resume.
    A graceful restart therefore costs two gen bumps (`GraceRestart`, then `SessionStart`).
 9. `WaiterFetchPublish` is one atomic step. The window between the spool publish and the `delivered`
-   receipt enqueue is not modeled.
+   receipt enqueue is not modeled. The omp extension queues that receipt only for a chat it
+   publishes itself (`SeatBridge.spoolArrived`), so a chat already in `spool/` after a restart gets no
+   second one; a crash inside the window leaves that chat without `Delivered` until its `Read`.
 10. `OutboxFlush` of a reply applies it at the home store, journals `answer` and deletes the outbox
     file in one step. In the model a flush needs a running waiter. The code also flushes inline from
     `qd reply` and `qd read` (`qd_cli/reply.py`: `flush_inline`, `flush_reads`), outside the seat
-    mutex. That flush sends its items one after another (`qd_cli/delivery.py`: `flush_outbox`) and
+    mutex. That flush sends its items one after another (`qd_cli/delivery.py`: `flush_outbox`),
+    takes the mutex only to journal the answers of a reply it sent (`record_reply_answers`), and
     waits at most 2 s (`INLINE_FLUSH_S`) for each send (`qd_cli/home.py`: `send_within`), not 2 s
     for the whole flush. `qd reply` flushes only its own reply, which is one send. `qd read`
     flushes at most one `read` receipt per id it names, so it can wait up to 2 s times the number
@@ -351,19 +354,36 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
     - The seat mutex. Every read of `gen` and `owner` that leads to a write, and every journal,
       `outbox/` and `spool/` write, runs inside `withSeatMutex`, a `flock` on the seat directory,
       the same lock `SeatDir.mutex` takes. `SeatBridge.fenced` runs its step only while
-      `SeatBridge.ownsSeat` finds its own pid and start time in `owner` and its own gen in `gen`.
-      A superseded bridge writes nothing and stops.
+      `SeatBridge.ownsSeat` finds its own bridge id, pid and start time in `owner` and its own gen
+      in `gen`. The bridge id is a random UUID made once per bridge and stored as `bridge_id` in
+      `owner`, so two bridges of one process are told apart. A bridge follows a higher `gen` only
+      while `owner` still names its bridge id. A superseded bridge writes nothing and stops.
     - The backlog of deviation 5. `SeatJournal.retryable` is the TypeScript `retry_ids`, and
       `SeatBridge.wake` asks for a turn for such an item once its pause (`redeliverAt`) is over. A
       host with no receipt API cannot prove a handoff, so `deliverAside` reports `indeterminate`
       and `SeatBridge.closeTurn` marks the invocation `inv_failed <gen> <inv_id> unconfirmed`.
+      On such a host a wake is unconfirmed too: `SeatBridge.awaitWakeAck` keeps its ids, and
+      `SeatBridge.expireWakeAck` offers them for a wake again when no turn opened within 10
+      seconds (`SEAT_WAKE_ACK_MS`), at most 4 wakes per id (`SEAT_MAX_WAKE_ATTEMPTS`) until a turn
+      opens. `SeatBridge.openTurn` is the acknowledgment and renews that allowance.
     - The torn tail rule. `SeatJournal.append` seals a last line with no newline with ` ~` and a
       newline before it appends, as `Journal.append_many` does.
-    - `WaiterFetchPublish`. `SeatBridge.fetchHome` reads `<QD_HOME_DIR>/to-seat`, publishes each
-      valid chat to `spool/` and queues its `delivered` receipt, as `Waiter.fetch_home` does. It
-      leaves the home store file in place.
-    It does not write the `reply` binding of deviation 23; a client id it used is refused by
-    `qd reply` with `client_id_conflict` rather than matched.
+    - `WaiterFetchPublish`. `SeatBridge.fetchHome` reads `<QD_HOME_DIR>/to-seat` and leaves the
+      home store file in place. `SeatBridge.fetch` starts that read off the poll and outside the
+      seat mutex, one read at a time, so a home store that does not answer delays neither the
+      wake nor the outbox nor the beat. `SeatBridge.spoolArrived` then publishes each valid chat that is
+      neither answered nor already spooled to `spool/` and queues its `delivered` receipt, inside
+      the mutex and the owner check.
+    - The outbox rule of deviation 23. `seatOutboxItem` accepts only a valid reply or a valid
+      receipt of this seat (`seatReply`, `validSeatReceipt`); any other file reserves no id and is
+      neither sent nor removed.
+    - The `reply` binding of deviation 23. `SeatBridge.recordReply` writes
+      `reply <gen> <client_id> <digest>` (`replyDigest`) and the missing `answer` lines for a reply
+      found in `outbox/`, before the file is removed, so `qd reply` replays or refuses that client
+      id the same way after either runtime flushed it.
+    - The owed reminder. `SeatBridge.remindOwed` sends one `quarterdeck.seat-owed` aside for the
+      chats that were read in this gen and are not answered, at the end of a turn and then once
+      per 10 minutes per chat. It needs no mail configuration.
 21. The model lets a reply name only `Replyable` chats: in `spool/`, `Seen(m)` (handed off, or
     offered in an invocation that is in the transcript), not answered and not already queued. The
     code enforces a weaker rule for explicit ids. `qd reply --to <id>` (`qd_cli/reply.py`:

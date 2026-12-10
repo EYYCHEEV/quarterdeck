@@ -55,15 +55,14 @@ def recover_answers(seat: SeatDir, journal: Journal, state: JournalState) -> Non
 def flush_outbox(seat: SeatDir, journal: Journal, send: Send, only: Container[str] | None = None) -> bool:
     view = seat.list_outbox()
     queued = [item for item in view.items if only is None or item.envelope.id in only]
-    if not queued:
-        return True
-    state = journal.load()
     for item in queued:
         try:
             send(item.envelope.raw)
         except HomeStoreError:
             return False
-        record_reply_answers(journal, state, item.envelope)
+        if item.envelope.kind == KIND_REPLY:
+            with seat.mutex():
+                record_reply_answers(journal, journal.load(), item.envelope)
         seat.remove_published(item.path)
         for copy in view.shadowed:
             if copy.envelope.id == item.envelope.id:
