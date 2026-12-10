@@ -4450,6 +4450,8 @@ describe("Plane A parity", () => {
 
     expect(await seatJournal(harness.seat)).toEqual([
       ...failedTurn,
+      "fence 1 chat-1",
+      "fence 1 notice-1",
       "turn_open 2 t2-1",
       "offer 2 t2-1 t2-1-i1 chat-1",
       "offer 2 t2-1 t2-1-i1 notice-1",
@@ -4460,6 +4462,81 @@ describe("Plane A parity", () => {
     expect((await seatEnvelopes(outbox)).map((envelope) => [envelope.id, envelope.gen])).toEqual([["receipt-read-chat-1", 2]]);
     expect(await seatFiles(spool)).toHaveLength(1);
     expect(seatWakes(harness.pi)).toHaveLength(1);
+  }, 20_000);
+
+  async function offerUntilCapped(id: string) {
+    const { harness, clock } = await startSeatBridge();
+    await publishSeat(join(harness.seat, "spool"), fleetNotice(id, true));
+    await clock.advance(1_000);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await startInvocation(harness.pi);
+      await harness.pi.emit("agent_activity_state", runEnded("interrupted"));
+    }
+    return { harness, clock };
+  }
+
+  async function journaled(seat: string, verb: string, id: string) {
+    return (await seatJournal(seat)).filter((line) => line.startsWith(`${verb} `) && line.endsWith(` ${id}`));
+  }
+
+  const cappedOffers = [
+    "offer 1 t1-1 t1-1-i1 n-1",
+    "offer 2 t2-1 t2-1-i1 n-1",
+    "offer 3 t3-1 t3-1-i1 n-1",
+    "offer 4 t4-1 t4-1-i1 n-1",
+  ];
+  const cappedFences = ["fence 1 n-1", "fence 2 n-1", "fence 3 n-1"];
+
+  test("a capped notice is not offered after a sibling fence", async () => {
+    const { harness, clock } = await offerUntilCapped("n-1");
+    const spool = join(harness.seat, "spool");
+    expect(await journaled(harness.seat, "offer", "n-1")).toEqual(cappedOffers);
+
+    await publishSeat(spool, fleetNotice("n-2", true));
+    await clock.advance(1_000);
+    await startInvocation(harness.pi);
+    await harness.pi.emit("agent_activity_state", runEnded("interrupted"));
+    await startInvocation(harness.pi);
+
+    expect(await readFile(join(harness.seat, "gen"), "utf8")).toBe("5\n");
+    expect(await journaled(harness.seat, "offer", "n-2")).toEqual(["offer 4 t4-2 t4-2-i1 n-2", "offer 5 t5-1 t5-1-i1 n-2"]);
+    expect(await journaled(harness.seat, "offer", "n-1")).toEqual(cappedOffers);
+    expect(await journaled(harness.seat, "fence", "n-2")).toEqual(["fence 4 n-2"]);
+    expect(await journaled(harness.seat, "fence", "n-1")).toEqual(cappedFences);
+    expect(seatInbox(harness.pi).at(-1)).toEqual([
+      "[qd offer gen=5 inv=t5-1-i1 count=1]",
+      seatInboxNote,
+      '{"id":"n-2","kind":"fleet_notice","redelivery":1,"sender":"sfleet:main","text":"Decision needed for n-2","urgent":true}',
+      seatReplyNote,
+    ]);
+
+    await harness.pi.emit("agent_activity_state", runEnded());
+    await clock.advance(30_000);
+
+    expect(await journaled(harness.seat, "offer", "n-1")).toEqual(cappedOffers);
+    expect(await seatFiles(spool)).toHaveLength(1);
+    expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)", "qd: 1 new (1 urgent)"]);
+  }, 15_000);
+
+  test("a restart gives a capped notice one more offer and no further fence", async () => {
+    const { harness, clock } = await offerUntilCapped("n-1");
+    await harness.pi.emit("session_shutdown");
+    const next = await makeHarness([], { shared: harness });
+    next.pi.context.now = clock.now;
+    const restarted = useClock(next);
+    installSeat(next);
+    await next.pi.emit("session_start");
+    await restarted.advance(1_000);
+    expect(seatWakes(next.pi)).toEqual(["qd: 1 new (1 urgent)"]);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await startInvocation(next.pi);
+      await next.pi.emit("agent_activity_state", runEnded("interrupted"));
+    }
+
+    expect(await readFile(join(harness.seat, "gen"), "utf8")).toBe("5\n");
+    expect(await journaled(harness.seat, "offer", "n-1")).toEqual([...cappedOffers, "offer 5 t5-1 t5-1-i1 n-1"]);
+    expect(await journaled(harness.seat, "fence", "n-1")).toEqual(cappedFences);
   }, 20_000);
 
   test("a completed run that still has pending host messages asserts nothing until a later completed run", async () => {

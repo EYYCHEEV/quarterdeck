@@ -1164,6 +1164,8 @@ class SeatJournal {
   private readonly offers = new Map<string, Map<number, string>>();
   private readonly reads = new Map<string, Set<number>>();
   private readonly failed = new Set<string>();
+  private readonly fenced = new Map<string, Set<number>>();
+  private readonly fenceGenerations = new Set<number>();
   private turnGeneration = -1;
   private turnCount = 0;
   private offset = 0;
@@ -1245,12 +1247,29 @@ class SeatJournal {
     return count;
   }
 
-  fences(id: string, generation: number) {
-    let count = 0;
-    for (const offered of this.offers.get(id)?.keys() ?? []) {
-      if (offered < generation && !this.readIn(id, offered)) count += 1;
+  fencedIn(id: string, generation: number) {
+    return this.fenced.get(id)?.has(generation) ?? false;
+  }
+
+  finalOffer(id: string, generation: number) {
+    const fenced = this.fenced.get(id);
+    if (!fenced || fenced.size < SEAT_MAX_FENCES) return false;
+    for (const fence of fenced) {
+      if (fence >= generation) return false;
     }
-    return count;
+    return true;
+  }
+
+  capped(id: string, generation: number) {
+    let last = -1;
+    for (const offered of this.offers.get(id)?.keys() ?? []) {
+      if (offered > last) last = offered;
+    }
+    if (!this.finalOffer(id, last)) return false;
+    for (let since = last; since < generation; since += 1) {
+      if (!this.fenceGenerations.has(since)) return false;
+    }
+    return true;
   }
 
   failedOffer(id: string, generation: number) {
@@ -1277,6 +1296,8 @@ class SeatJournal {
     this.offers.clear();
     this.reads.clear();
     this.failed.clear();
+    this.fenced.clear();
+    this.fenceGenerations.clear();
     this.turnGeneration = -1;
     this.turnCount = 0;
     this.offset = 0;
@@ -1305,6 +1326,11 @@ class SeatJournal {
       offered.set(generation, second);
     } else if (verb === "inv_failed" && arity === 2) {
       this.failed.add(`${generation} ${first}`);
+    } else if (verb === "fence" && arity === 1) {
+      let fenced = this.fenced.get(first);
+      if (!fenced) this.fenced.set(first, fenced = new Set());
+      fenced.add(generation);
+      this.fenceGenerations.add(generation);
     } else if (verb === "read" && arity === 1) {
       let read = this.reads.get(first);
       if (!read) this.reads.set(first, read = new Set());
@@ -1313,11 +1339,13 @@ class SeatJournal {
       this.done.add(first);
       this.offers.delete(first);
       this.reads.delete(first);
+      this.fenced.delete(first);
     } else if (verb === "answer" && arity === 2) {
       this.answered.add(first);
       this.answers.add(`${first} ${second}`);
       this.offers.delete(first);
       this.reads.delete(first);
+      this.fenced.delete(first);
     }
   }
 }
@@ -1590,7 +1618,8 @@ class SeatBridge {
     const journal = this.state.journal;
     return !journal.resolved(item)
       && !journal.offeredIn(item.id, this.generation)
-      && !journal.readIn(item.id, this.generation);
+      && !journal.readIn(item.id, this.generation)
+      && !journal.capped(item.id, this.generation);
   }
 
   private async beat() {
@@ -1693,15 +1722,16 @@ class SeatBridge {
   private async fence() {
     const journal = this.state.journal;
     const generation = this.generation;
+    const charged: string[] = [];
     let fenced = false;
     for (const item of this.items.values()) {
       if (journal.finished(item.id, generation) || !journal.failedOffer(item.id, generation)) continue;
-      if (journal.fences(item.id, generation) < SEAT_MAX_FENCES) {
-        fenced = true;
-        break;
-      }
+      if (journal.finalOffer(item.id, generation)) continue;
+      fenced = true;
+      if (!journal.fencedIn(item.id, generation)) charged.push(`fence ${generation} ${item.id}`);
     }
     if (!fenced) return;
+    await journal.append(charged);
     const next = Math.max(generation, await readSeatGeneration(this.state.directory)) + 1;
     await replaceSeatFile(this.state.directory, SEAT_GEN_FILE, `${next}\n`);
     this.generation = next;

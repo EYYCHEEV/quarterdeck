@@ -45,7 +45,7 @@ The only code that plays them is the test double `tests/support.py`: `HomeModel`
 | `replyPend` | Program counter of `qd reply`: the `answers[]` of a reply already in `outbox/` while its `answer` records are not yet journaled. | `qd_cli/reply.py`: `reply` (between `SeatDir.publish_outbox` and `Journal.append`). |
 | `transcript` | `(gen, inv)` pairs present in `transcriptPath`. | Runtime owned. Read by `qd_cli/hooks.py`: `transcript_invocations`, which matches the offer marker row `[qd offer gen=G inv=I count=N]` only in `SYSTEM_MESSAGE` rows whose `status` is `DONE` or `COMPLETED` (`FINISHED_STEPS`). A `RUNNING` row, or a row with no `status`, is not in the set. |
 | `outcome` | Terminal outcome per `(gen, inv)`: `running`, `ok`, `USER_CANCELED`, `ERROR`. | Runtime owned. `ok` is the journal record `inv_ok <gen> <inv_id>`, written by `qd_cli/hooks.py`: `complete_invocations` from `post_invocation` and from a `stop` whose `terminationReason` is `NO_TOOL_CALL`. Every other ending is `inv_failed`, written by `stop`. `running` is neither record. `qd_cli/journal.py`: `JournalState.handed_off` is true only with `inv_ok` and without `inv_failed`. |
-| `handedOff` | Ids whose body entered a normally completed invocation in any gen (what the conversation history durably contains). | Runtime transcript. Read by `qd_cli/hooks.py`: `settle_offers`. Bounds what `qd_cli/reply.py`: `resolve_answers` may name. |
+| `handedOff` | Ids whose body entered a normally completed invocation in any gen (what the conversation history durably contains). | Runtime transcript. Read by `qd_cli/hooks.py`: `settle_offers`. In the model it bounds `Replyable` through `Seen(m)`. No code enforces that bound: `qd_cli/reply.py`: `resolve_answers` accepts any id named with `--to` (deviation 21). |
 | `used` | Fault budget spent so far: `crash`, `kill`, `fail`, `restart`. | None (adversary bound). Matches the fault injection points of the Layer D tests. |
 | `fences` | Number of fence bumps charged to each id. | Journal records `fence <gen> <msg_id>`, written by `qd_cli/hooks.py`: `reconcile_offers` before it bumps `gen`. Read as `qd_cli/journal.py`: `JournalState.fenced`. |
 | `unconfirmed` | Ids that got their final offer: offered once more after the fence cap was reached, and not offered again until a restart (`Wake path unconfirmed`). | `qd_cli/journal.py`: `JournalState.final_offer`, `last_offers`, `capped_ids`. The alarm subset is `wake_unconfirmed` (final offer made and still unfinished). |
@@ -55,11 +55,11 @@ Derived operators that correspond to code:
 | TLA+ operator | Implementation |
 | --- | --- |
 | `Backlog` | `qd_cli/waiter.py`: `Waiter.backlog`. `qd_cli/delivery.py`: `wake_items`, `pending_items`. `qd_cli/journal.py`: `JournalState.retry_ids`, `capped_ids`. |
-| `Inject` | `qd_cli/hooks.py`: `offer_pending`. `qd_cli/delivery.py`: `pending_items`, which leaves out `capped_ids`. |
+| `Inject` | `qd_cli/hooks.py`: `offer_pending`, which offers a bounded batch of it per invocation (deviation 22). `qd_cli/delivery.py`: `pending_items`, which leaves out `capped_ids`. |
 | `Unfinished`, `Confirmable`, `HandoffOk` | `qd_cli/hooks.py`: `settle_offers`. `qd_cli/journal.py`: `JournalState.unsettled`, `handed_off`. |
 | `Fenceable` | `qd_cli/hooks.py`: `reconcile_offers`. `qd_cli/journal.py`: `JournalState.fenceable`, `MAX_FENCES`. |
 | `Recoverable` | `qd_cli/delivery.py`: `recover_answers`. |
-| `Replyable` | `qd_cli/reply.py`: `turn_candidates`, `resolve_answers`. `qd_cli/delivery.py`: `owed_ids`. |
+| `Replyable` | The code never checks `Seen(m)`. Without `--to`, `qd_cli/reply.py`: `turn_candidates` lists the unanswered chats in `spool/` that were offered in the open turn of the current gen, and `resolve_answers` uses that list only when it holds exactly one id. With `--to`, `resolve_answers` returns the named ids as given and refuses only notices (deviations 18 and 21). `qd_cli/delivery.py`: `owed_ids` is the seat's list of unanswered chats in `spool/`. |
 | `Stale`, `Live` | `qd_cli/waiter.py`: `Waiter.owner_matches`, called first in `Waiter.step` (1 s owner and gen poll). |
 
 ## 2. Actions
@@ -71,13 +71,13 @@ Derived operators that correspond to code:
 | `SessionStart` | Runtime (re)start: `gen + 1`, new `owner`, first turn pending, `unconfirmed` emptied. Also stands for the `PreInvocation` owner change branch after a resume and for the owner rebind of `qd seat arm`. | `qd_cli/hooks.py`: `session_start`, `sync_owner`. `qd_cli/waiter.py`: `Waiter.claim_owner`. `qd_cli/seat_dir.py`: `SeatDir.bump_gen`, `SeatDir.write_owner`. |
 | `WaiterArm` | `flock` acquire and metadata write. Clears `grace` (in the code the restart driver does that with `qd seat grace --clear` once it sees the lock). Second disjunct: loser with a same gen holder is a no-op (`ALREADY_ARMED`). With a stale gen holder the action is disabled until `WaiterStaleExit`. | `qd_cli/waiter.py`: `Waiter.acquire`. `qd_cli/seat_dir.py`: `SeatDir.try_lock`, `SeatDir.write_lock_meta`. `qd_cli/cli.py`: `cmd_grace` (`SeatDir.clear_grace`). |
 | `WaiterFetchPublish` | Publish a new chat into `spool/`, then queue the `delivered` receipt in `outbox/`. | `qd_cli/waiter.py`: `Waiter.fetch_home`, `Waiter.queue_delivered`, run off the main loop by `Waiter.pump_home` (`qd_cli/home.py`: `HomeCall`). `qd_cli/seat_dir.py`: `SeatDir.publish_spool`, `SeatDir.publish_outbox`. |
-| `WaiterWakeExit` | Local backlog found: release the lock, print the count-only line, exit. | `qd_cli/waiter.py`: `Waiter.backlog`, `Waiter.check_wake`, `Waiter.step`. |
+| `WaiterWakeExit` | Local backlog found. One atomic step in the model. The code order is: write the count-only line to stdout and flush it, then release the lock, then exit. While that write blocks on a full stdout pipe the waiter still holds `waiter.lock`, so a second `qd seat arm` of the same gen prints `ALREADY_ARMED` and no other waiter can arm before the line is out. | `qd_cli/waiter.py`: `Waiter.backlog`, `Waiter.check_wake` (write, flush), `Waiter.step`, then the `finally` of `Waiter.run` (`Waiter.release`). |
 | `WaiterStaleExit` | Owner or gen mismatch seen on the 1 s poll: silent exit. | `qd_cli/waiter.py`: `Waiter.owner_matches`, `Waiter.step`. |
 | `WaiterKill` | `SIGKILL` of the waiter. The kernel releases the `flock`. | None (fault). |
 | `OutboxFlush` | Home store applies one outbox item. Receipts only move up. A reply moves every id in `answers[]` to `Read`, clears it from `owed`, and the flush cleanup journals `answer` before the outbox file is deleted. | Seat half: `qd_cli/delivery.py`: `flush_outbox` (send, then `record_reply_answers`, then delete), called by `qd_cli/waiter.py`: `Waiter.drain_outbox` and by the inline flush of `qd_cli/reply.py`: `flush_inline`, `flush_reads`. Home half (receipt moves, `owed` cleared): home server, not in this repository; test double `HomeModel.send`. |
 | `RecoverAnswers` | `PreInvocation` step 1: journal the missing `answer` records of replies still in `outbox/`. Recovery from an already flushed reply happens inside `OutboxFlush`. | `qd_cli/delivery.py`: `recover_answers`, called first in `qd_cli/hooks.py`: `pre_invocation`. |
 | `PreInvocationReconcile` | `PreInvocation` step 3. Finalize normally completed same gen offers (`read` receipt to `outbox/` first, then journal; `done` for notices). Then fence every other unfinished offer that has not had its final offer: charge one fence to each and `gen + 1`. | `qd_cli/hooks.py`: `reconcile_offers`, `settle_offers`. `qd_cli/delivery.py`: `finish_offer`. `qd_cli/journal.py`: `Journal.append_many` (`fence`). `qd_cli/seat_dir.py`: `SeatDir.bump_gen`. |
-| `PreInvocationOffer` | `PreInvocation` step 5. Inject every unoffered item that is not capped, journal `offer`, body enters the transcript, invocation starts. An item offered with its fence cap already reached joins `unconfirmed`. Third disjunct: the hook dies after journaling and before body delivery (charged to the crash budget). First disjunct: nothing to inject, the wake is consumed. | `qd_cli/hooks.py`: `pre_invocation`, `open_turn`, `offer_pending`. |
+| `PreInvocationOffer` | `PreInvocation` step 5. In the model: inject every unoffered item that is not capped, journal `offer`, body enters the transcript, invocation starts. The code injects a bounded batch of those items per invocation, urgent first: at most 32 items (`MAX_OFFERS`), stopping before a row that no longer fits in 262144 characters of rows (`MAX_INJECT_CHARS`). The first row always goes, and a row carries at most 65536 characters of text (`MAX_TEXT_CHARS`). An item left out gets no `offer` record and stays eligible for the next `PreInvocation` (deviation 22). An item offered with its fence cap already reached joins `unconfirmed`. Third disjunct: the hook dies after journaling and before body delivery (charged to the crash budget). First disjunct: nothing to inject, the wake is consumed. | `qd_cli/hooks.py`: `pre_invocation`, `open_turn`, `offer_pending`, `offer_row`. |
 | `InvocationComplete` | Invocation terminates normally. | Runtime. Recorded as `inv_ok` by `qd_cli/hooks.py`: `complete_invocations`, called from `post_invocation` and `stop`. |
 | `InvocationFail` | Invocation terminates with `USER_CANCELED` or `ERROR`. | Runtime. Seen by `qd_cli/hooks.py`: `stop`. |
 | `PostInvocationOutboxRead` | Durably publish the idempotent `read` receipt. | `qd_cli/hooks.py`: `post_invocation`, `settle_offers`. `qd_cli/delivery.py`: `confirm_read`. `qd_cli/seat_dir.py`: `SeatDir.publish_outbox`. |
@@ -264,8 +264,8 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
    append-only. The consequence is that the model cannot express a bug that matches an offer against
    an older generation. Without this projection the state space is about 8 times larger.
 3. `handedOff` keeps the one cross generation fact that still matters: which ids already entered a
-   normally completed invocation. It justifies home `Read` after a later gen bump and bounds what the
-   agent can reply to.
+   normally completed invocation. It justifies home `Read` after a later gen bump and, in the model
+   only, bounds what a reply can name (deviation 21).
 4. Normal completion needs positive evidence. `PreInvocationReconcile` finalizes an offer only when
    its `(gen, inv)` is in the transcript and `outcome` is `ok`. An offer with neither `inv_failed` nor
    a recorded normal completion (for example `Stop` died before appending anything) is fenced.
@@ -278,7 +278,7 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
    item has had its final offer. This is what makes a failed offer heal without a manual turn and
    keeps the wake loop bounded. Spec 6.2 step 3 is ambiguous on this point. The code does the same in
    `JournalState.retry_ids`.
-6. `turn_open` and `turn_close` are not modeled. `qd reply` always names explicit ids
+6. `turn_open` and `turn_close` are not modeled. In the model `qd reply` always names explicit ids
    (`--to` semantics), so the auto population rule is out of scope. Replies with `answers: []` are not
    modeled.
 7. `phase = "idle"` means between invocations. `qd reply` runs there. The zero tool `Stop`
@@ -290,10 +290,15 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
    receipt enqueue is not modeled.
 10. `OutboxFlush` of a reply applies it at the home store, journals `answer` and deletes the outbox
     file in one step. In the model a flush needs a running waiter. The code also flushes inline from
-    `qd reply` and `qd read` (`qd_cli/reply.py`: `flush_inline`, `flush_reads`), outside the seat mutex
-    and for at most 2 s (`INLINE_FLUSH_S`); what is not sent stays in `outbox/` for the waiter. That
-    inline flush is not modeled. A home store outage, or a home call that never returns, is only
-    visible as a period without flush or fetch steps.
+    `qd reply` and `qd read` (`qd_cli/reply.py`: `flush_inline`, `flush_reads`), outside the seat
+    mutex. That flush sends its items one after another (`qd_cli/delivery.py`: `flush_outbox`) and
+    waits at most 2 s (`INLINE_FLUSH_S`) for each send (`qd_cli/home.py`: `send_within`), not 2 s
+    for the whole flush. `qd reply` flushes only its own reply, which is one send. `qd read`
+    flushes at most one `read` receipt per id it names, so it can wait up to 2 s times the number
+    of ids. The first send that fails or runs out of time ends the flush; that item and the ones
+    after it stay in `outbox/` for the waiter. That inline flush is not modeled. A home store
+    outage, or a home call that never returns, is only visible as a period without flush or fetch
+    steps.
 11. `MaxFence` is 2 in the checked instance, the code cap (`MAX_FENCES`) is 3. The cap is per id. A
     fence bump is charged to every unfinished item it covers. In the model `fences` is a counter; in
     the code it is the set of gens that carry a `fence <gen> <msg_id>` record, so a restart, a grace
@@ -326,5 +331,36 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
     command prints `OWNER_STALE` on stderr and exits 2 without touching the lock. That exit is not
     modeled: the model's `WaiterArm` is only enabled while the runtime is up.
 20. The omp extension (`omp-quarterdeck/quarterdeck.ts`) keeps its own TypeScript copy of the offer
-    and fence logic. It was not changed with the `inv_ok` and `fence` records; it skips journal verbs
-    it does not know.
+    and fence logic. It writes and reads the same `fence <gen> <msg_id>` records
+    (`SeatBridge.fence`, `SeatJournal.finalOffer`) and leaves a capped id out of its offers and
+    wakes (`SeatJournal.capped`, `SeatBridge.pending`) under the rule of deviation 11. It fences
+    only offers whose invocation it marked `inv_failed`. It writes no `inv_ok`: it confirms a
+    handoff in process, from an admitted inbox aside and a completed run, and it skips journal
+    verbs it does not know.
+21. The model lets a reply name only `Replyable` chats: in `spool/`, `Seen(m)` (handed off, or
+    offered in an invocation that is in the transcript), not answered and not already queued. The
+    code enforces none of that for explicit ids. `qd reply --to <id>` (`qd_cli/reply.py`:
+    `resolve_answers`) takes the named ids as given and refuses only an id that is a `fleet_notice`
+    in `spool/` or has a `done` record (deviation 18). It does not check for an offer, an
+    invocation, a spool file or an earlier `answer`. For an id that was never offered, `reply`
+    still publishes the reply to `outbox/` and then appends `answer <gen> <msg_id> <client_id>`.
+    If a chat with that id is in `spool/` it is collected without ever being offered, and the
+    waiter does not publish a fetched chat whose id is already answered (`Waiter.fetch_home`). If
+    no such chat is in `spool/`, `qd owed` (`owed_ids`) shows no change. The step order is the one
+    of a modeled reply (durable `outbox/` commit before `answer`). With `Seen(m)` removed from
+    `Replyable` in a scratch copy of the model, bounds of `SpoolWaiterReceipts.cfg`, TLC finds no
+    error (546,237 states generated, 173,520 distinct, depth 37), so no checked invariant or
+    property depends on `Seen(m)`. That run still requires the chat to be in `spool/`; a reply
+    that names an id with no spool file is outside the model. What the model assumes and the code
+    does not enforce is that an answered chat was seen first. That holds only while the agent
+    names ids it was offered. Without `--to` the reply names the single `turn_candidates` id,
+    which has an `offer` record in the open turn; the transcript is not checked there either.
+22. `Inject` is the whole set of eligible items and `PreInvocationOffer` offers all of it in one
+    step. `qd_cli/hooks.py`: `offer_pending` offers a bounded batch per invocation. It sorts the
+    eligible items urgent first, keeps the first 32 (`MAX_OFFERS`), and adds rows until the next
+    one would not fit in the 262144 character budget (`MAX_INJECT_CHARS`). The first row is always
+    added, so an invocation with any eligible item offers at least one. `offer_row` cuts a text
+    to 65536 characters (`MAX_TEXT_CHARS`) and marks that row `truncated`. An item left out gets
+    no `offer` record in that invocation: it stays in `pending_items` for the next `PreInvocation`
+    of the gen and in the waiter backlog (`wake_items`). The model does not check this batching,
+    and the checked instance of one chat and one notice could not reach it.
