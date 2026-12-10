@@ -11,7 +11,7 @@ import unittest
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, ClassVar, TypedDict
 from unittest import mock
 
 import lane_paths
@@ -913,6 +913,118 @@ class QuoteSendTests(MailCase):
         with self.assertRaises(security.SecurityRefused):
             adapter(source).send_chat("bot-b", "CHAT: bot-c", make(), self.KEY)
         self.assertEqual(source.emails, {})
+
+
+class FileAndOriginSendTests(MailCase):
+    FILE: ClassVar[dict[str, object]] = {
+        "sha256": "a" * 64,
+        "mime": "text/plain; charset=utf-8",
+        "size": 17,
+        "name": "notes.txt",
+    }
+    OTHER: ClassVar[dict[str, object]] = {"sha256": "b" * 64, "mime": "image/png", "size": 4, "name": "dot.png"}
+    ORIGIN: ClassVar[dict[str, object]] = {
+        "seatId": "bot-c",
+        "messageId": message_id("c1"),
+        "from": "bot",
+        "at": "2026-11-07T02:01:00-05:00",
+        "textSha256": "c" * 64,
+    }
+    SENDS: ClassVar[tuple[tuple[str, str, dict[str, object]], ...]] = (
+        ("a file with a caption", "See this", {"attachments": [FILE]}),
+        ("a file without a caption", "", {"attachments": [FILE]}),
+        ("forwarded words", "lunch", {"forwardedFrom": ORIGIN}),
+        ("a forwarded file without a caption", "", {"attachments": [FILE], "forwardedFrom": ORIGIN}),
+        (
+            "a quote, two files and an origin",
+            "Sure",
+            {"quote": {"id": message_id("b1"), "text": "lunch"}, "attachments": [FILE, OTHER], "forwardedFrom": ORIGIN},
+        ),
+    )
+    KEY = "chat:bot-b:k"
+
+    def body(self, text: str, **extra: object) -> str:
+        document = json.loads(chat_body("bot-b", text, client_id="k", fresh=False))
+        document.update(extra)
+        return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+    def send(self, box: mail_gateway.CaptainMailbox, body: str) -> tuple[str, bool]:
+        return box.send_chat("bot-b", "CHAT: bot-b", body, self.KEY)
+
+    def test_a_send_with_a_file_or_an_origin_is_one_mail_that_reads_back_as_it_was_sent(self) -> None:
+        for label, text, extra in self.SENDS:
+            with self.subTest(label=label):
+                source = JmapServer()
+                box = adapter(source, **option(True))
+                self.read(box, source)
+                body = self.body(text, **extra)
+                identifier, fresh = self.send(box, body)
+                self.assertEqual((identifier, fresh), (qd_jmap.message_id(ACCOUNT, self.KEY, HOST), False))
+                self.assertEqual(self.sent_bodies(source), [body])
+                self.assertEqual(len(source.emails), 1)
+                kept = (identifier, ACCOUNT, "CHAT: bot-b", body)
+                for rows in (self.read(box, source), self.full(source)):
+                    self.assertEqual([(row.id, row.sender, row.subject, row.body) for row in rows], [kept])
+
+    def test_repeating_a_send_with_a_file_or_an_origin_makes_no_second_mail(self) -> None:
+        for label, text, extra in self.SENDS:
+            with self.subTest(label=label):
+                source = JmapServer()
+                box = adapter(source)
+                first = self.send(box, self.body(text, **extra))
+                self.assertEqual(self.send(box, self.body(text, **extra)), first)
+                self.assertEqual(self.send(box, self.body(text, **extra, fresh=True)), first)
+                self.assertEqual(self.sent_bodies(source), [self.body(text, **extra)])
+                self.assertEqual(len(source.emails), 1)
+
+    def test_another_file_or_origin_under_the_same_key_is_refused_and_the_first_mail_is_kept(self) -> None:
+        both: dict[str, object] = {"attachments": [self.FILE], "forwardedFrom": self.ORIGIN}
+        cases: tuple[tuple[str, dict[str, object], dict[str, object]], ...] = (
+            ("another file", both, dict(both, attachments=[self.OTHER])),
+            ("one more file", both, dict(both, attachments=[self.FILE, self.OTHER])),
+            ("another name for the file", both, dict(both, attachments=[dict(self.FILE, name="other.txt")])),
+            ("no file", both, {"forwardedFrom": self.ORIGIN}),
+            ("another origin", both, dict(both, forwardedFrom=dict(self.ORIGIN, messageId=message_id("c2")))),
+            ("no origin", both, {"attachments": [self.FILE]}),
+            ("a file where there was none", {}, {"attachments": [self.FILE]}),
+            ("an origin where there was none", {}, {"forwardedFrom": self.ORIGIN}),
+        )
+        for label, before, after in cases:
+            with self.subTest(label=label):
+                source = JmapServer()
+                box = adapter(source)
+                self.send(box, self.body("Hi", **before))
+                with self.assertRaises(qd_jmap.Refused):
+                    self.send(box, self.body("Hi", **after))
+                self.assertEqual(self.sent_bodies(source), [self.body("Hi", **before)])
+                self.assertEqual(len(source.emails), 1)
+
+    def test_a_bad_file_a_bad_origin_a_stray_key_or_an_empty_message_is_refused_and_creates_no_mail(self) -> None:
+        file, origin = self.FILE, self.ORIGIN
+        cases: tuple[tuple[str, str, dict[str, object]], ...] = (
+            ("a stray key beside a file", "Hi", {"attachments": [file], "extra": 1}),
+            ("a stray key beside an origin", "Hi", {"forwardedFrom": origin, "extra": 1}),
+            ("a stray key beside both", "Hi", {"attachments": [file], "forwardedFrom": origin, "extra": 1}),
+            ("no files in the list", "Hi", {"attachments": []}),
+            ("nine files", "Hi", {"attachments": [file] * 9}),
+            ("files that are not a list", "Hi", {"attachments": file}),
+            ("files that are null", "Hi", {"attachments": None}),
+            ("a file with a fifth key", "Hi", {"attachments": [dict(file, url="https://example.com/x")]}),
+            ("a file with no size", "Hi", {"attachments": [{key: file[key] for key in ("sha256", "mime", "name")}]}),
+            ("a file whose digest is short", "Hi", {"attachments": [dict(file, sha256="a" * 63)]}),
+            ("an origin that is a string", "Hi", {"forwardedFrom": "bot-c"}),
+            ("an origin that is null", "Hi", {"forwardedFrom": None}),
+            ("an origin with a sixth key", "Hi", {"forwardedFrom": dict(origin, extra=1)}),
+            ("an origin from nobody", "Hi", {"forwardedFrom": dict(origin, **{"from": "steward"})}),
+            ("no text and no file", "", {}),
+            ("no text and only an origin", "", {"forwardedFrom": origin}),
+        )
+        for label, text, extra in cases:
+            with self.subTest(label=label):
+                source = JmapServer()
+                with self.assertRaises(security.SecurityRefused):
+                    self.send(adapter(source), self.body(text, **extra))
+                self.assertEqual(source.emails, {})
 
 
 class IncrementalRefreshTests(MailCase):

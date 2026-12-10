@@ -97,6 +97,7 @@ MARK_PER_CALL = 16
 MARK_CALLS = 8
 ANSWER_FIELDS = frozenset({"qd", "card", "rev", "pick", "note", "at"})
 ANSWER_SAME = ("qd", "card", "rev", "pick", "note")
+CHAT_OPTIONAL = frozenset({"quote", "attachments", "forwardedFrom"})
 
 
 class CaptainMailbox:
@@ -437,13 +438,16 @@ class CaptainMailbox:
     def send_chat(self, recipient: str, subject: str, body: str, resend_key: str) -> tuple[str, bool]:
         wanted = json.loads(body)
         fields = {"qd", "bot", "text", "clientId"}
-        if isinstance(wanted, dict) and "quote" in wanted:
-            fields = fields | {"quote"}
+        if isinstance(wanted, dict):
+            fields = fields | (CHAT_OPTIONAL & set(wanted))
         if (
             not isinstance(wanted, dict) or set(wanted) != fields | {"fresh"}
             or wanted["qd"] != "chat/1" or wanted["bot"] != recipient
             or subject != f"CHAT: {recipient}" or not isinstance(wanted["fresh"], bool)
             or ("quote" in fields and not isinstance(wanted["quote"], dict))
+            or ("attachments" in fields and cards.chat_attachments(wanted["attachments"]) is None)
+            or ("forwardedFrom" in fields and cards.chat_origin(wanted["forwardedFrom"]) is None)
+            or not (wanted["text"] or "attachments" in fields)
         ):
             raise security.SecurityRefused("Captain chat envelope is invalid")
         try:

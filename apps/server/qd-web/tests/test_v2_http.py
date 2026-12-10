@@ -20,8 +20,12 @@ if str(HERE) not in sys.path:
 support: Any = importlib.import_module("v2_support")
 chat: Any = importlib.import_module("test_chat_server")
 r3: Any = importlib.import_module("r3_helpers")
+gateway: Any = importlib.import_module("test_chat_r3_mail")
 application: Any = importlib.import_module("application")
 cards: Any = importlib.import_module("cards")
+mail_gateway: Any = importlib.import_module("mail_gateway")
+qd_jmap: Any = importlib.import_module("qd_jmap")
+security: Any = importlib.import_module("security")
 server: Any = importlib.import_module("server")
 v2_http: Any = importlib.import_module("v2_http")
 LEDGER = support.LEDGER
@@ -87,6 +91,9 @@ class HostedCase(unittest.TestCase):
     def new_gate(self) -> Any:
         return Gate(self.clock)
 
+    def new_mail(self) -> Any:
+        return r3.R3Mail()
+
     def setUp(self) -> None:
         self.root = support.folder(self)
         self.clock = support.Clock(float(int(time.time())))
@@ -96,14 +103,14 @@ class HostedCase(unittest.TestCase):
             (site / name).write_bytes(data)
         self.bots_path = self.root / "chat-bots.json"
         chat.write_bots(self.bots_path, self.bots, at=int(self.clock.now))
-        self.mail = r3.R3Mail()
+        self.mail = self.new_mail()
         self.gate = self.new_gate()
-        environment: dict[str, str] = {}
+        self.environment: dict[str, str] = {}
         if self.signing:
             path = self.root / "signing"
             path.write_bytes(support.SEED.hex().encode() + b"\n")
             os.chmod(path, 0o400)
-            environment = {v2_http.SIGNING_KEY_FILE: str(path)}
+            self.environment = {v2_http.SIGNING_KEY_FILE: str(path)}
         self.config = server.RuntimeConfig(
             8080,
             "https://jmap.invalid/session",
@@ -124,7 +131,7 @@ class HostedCase(unittest.TestCase):
             gate=self.gate,
             state=None,
             clock=self.clock,
-            environment=environment,
+            environment=self.environment,
         )
         self.hosted = self.app.v2
         self.store = self.hosted.store
@@ -239,6 +246,16 @@ class HostedCase(unittest.TestCase):
 
     def enrol_seats(self, tier: str = "A") -> None:
         self.seats = {bot: support.seat(self.store, bot, tier) for bot in ("bot-b", "bot-c")}
+
+    def upload(self, bot: str, data: bytes) -> dict[str, Any]:
+        reply = self.hosted.bots.upload(support.bearer_headers(self.seats[bot]), "", io.BytesIO(data), len(data))
+        self.assertEqual(reply.status, 200)
+        return {
+            "sha256": reply.payload["sha256"],
+            "mime": reply.payload["mime"],
+            "size": reply.payload["size"],
+            "name": "notes.txt",
+        }
 
 
 class WiringTests(HostedCase):
@@ -663,16 +680,6 @@ class SeatChatRouteTests(HostedCase):
         body.update(fields)
         return self.handle("POST", f"/captain/api/chat/{seat}/send", body)
 
-    def upload(self, bot: str, data: bytes) -> dict[str, Any]:
-        reply = self.hosted.bots.upload(support.bearer_headers(self.seats[bot]), "", io.BytesIO(data), len(data))
-        self.assertEqual(reply.status, 200)
-        return {
-            "sha256": reply.payload["sha256"],
-            "mime": reply.payload["mime"],
-            "size": reply.payload["size"],
-            "name": "notes.txt",
-        }
-
     def test_the_seat_is_named_in_the_path_for_reading_and_sending(self) -> None:
         status, sent = self.send("bot-b")
         self.assertEqual((status, sent["from"], sent["text"]), (200, "captain", "Hello"))
@@ -960,6 +967,142 @@ class SeatChatRouteTests(HostedCase):
             reply = self.send("bot-c", clientId="client-2", **fields)
             self.assertEqual(reply, (422, {"error": "forward"}))
         self.assertEqual(len(self.mail.send_calls), 1)
+
+
+class CaptainMailboxRouteTests(HostedCase):
+    def new_mail(self) -> Any:
+        self.jmap = gateway.JmapServer()
+        return self.mailbox()
+
+    def mailbox(self) -> Any:
+        credential = qd_jmap.Credential(bytearray(b"stand-in"))
+        return mail_gateway.CaptainMailbox(
+            qd_jmap.Mailbox(qd_jmap.Jmap(gateway.SESSION, credential, self.jmap)),
+            credential,
+            account_name=chat.ACCOUNT,
+            oversight_bot=chat.STEWARD,
+        )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enrol_seats()
+        self.held = self.upload("bot-b", b"notes from bot-b\n")
+
+    def send(self, **fields: Any) -> Any:
+        body = {"text": "Hello", "clientId": "client-1", "csrf": "t"}
+        body.update(fields)
+        return self.handle("POST", "/captain/api/chat/bot-c/send", body)
+
+    def forward(self, origin: dict[str, Any]) -> Any:
+        request = {
+            "fromSeatId": origin["seatId"],
+            "messageId": origin["messageId"],
+            "clientId": "client-1",
+            "csrf": "t",
+        }
+        return self.handle("POST", "/captain/api/chat/bot-c/forward", request)
+
+    def hear(self, name: str, text: str, **extra: Any) -> dict[str, Any]:
+        document = {"qd": "chat/1", "bot": "bot-b", "text": text, **extra}
+        self.jmap.add("inbox", "bot-b", chat.ACCOUNT, "CHAT: bot-b", json.dumps(document), f"j-{name}", name)
+        self.updates.check_once()
+        identifier = gateway.message_id(name)
+        heard = next(message for message in self.thread("bot-b")["messages"] if message["id"] == identifier)
+        return {
+            "seatId": "bot-b",
+            "messageId": identifier,
+            "from": "bot",
+            "at": heard["at"],
+            "textSha256": hashlib.sha256(text.encode()).hexdigest(),
+        }
+
+    def mailed(self) -> list[tuple[str, str, dict[str, Any]]]:
+        return [
+            (row["to"][0]["email"], row["messageId"][0], json.loads(row["bodyValues"]["1"]["value"]))
+            for row in self.jmap.emails.values()
+            if row["mailboxIds"].get("sent")
+        ]
+
+    def reread(self) -> list[dict[str, Any]]:
+        app, updates = server.assemble(
+            self.config,
+            mailbox=self.mailbox(),
+            checker=chat.Checker(),
+            gate=self.gate,
+            state=None,
+            clock=self.clock,
+            environment=self.environment,
+        )
+        self.addCleanup(app.v2.stop)
+        self.addCleanup(updates.stop)
+        updates.check_once()
+        status, body = chat.answer(app.handle(chat.request("GET", "/captain/api/chat/bot-c")))
+        self.assertEqual(status, 200, body)
+        return [
+            {name: message[name] for name in ("id", "from", "text", "attachments", "forwardedFrom") if name in message}
+            for message in body["messages"]
+        ]
+
+    def settled(self, reply: Any, text: str, **extra: Any) -> None:
+        status, sent = reply
+        self.assertEqual(status, 200, sent)
+        self.assertEqual({name: sent.get(name) for name in ("text", *extra)}, {"text": text, **extra})
+        envelope = {"qd": "chat/1", "bot": "bot-c", "text": text, "clientId": "client-1", "fresh": False, **extra}
+        self.assertEqual(self.mailed(), [("bot-c@qd.invalid", sent["id"], envelope)])
+        self.assertEqual(self.reread(), [{"id": sent["id"], "from": "captain", "text": text, **extra}])
+
+    def test_a_file_with_a_caption_is_mailed_and_read_back_from_the_mail(self) -> None:
+        self.settled(self.send(text="See the notes", attachments=[self.held]), "See the notes", attachments=[self.held])
+
+    def test_a_file_without_a_caption_is_mailed_and_read_back_from_the_mail(self) -> None:
+        self.settled(self.send(text="", attachments=[self.held]), "", attachments=[self.held])
+
+    def test_forwarded_words_are_mailed_with_where_they_came_from(self) -> None:
+        origin = self.hear("b1", "the original words")
+        self.settled(self.forward(origin), "the original words", forwardedFrom=origin)
+
+    def test_a_forwarded_file_without_a_caption_is_mailed_with_where_it_came_from(self) -> None:
+        origin = self.hear("b1", "", attachments=[self.held])
+        self.settled(self.forward(origin), "", forwardedFrom=origin, attachments=[self.held])
+
+    def test_a_send_that_names_its_origin_and_carries_its_file_is_mailed(self) -> None:
+        origin = self.hear("b1", "the original words", attachments=[self.held])
+        fields = {"attachments": [self.held], "forwardedFrom": origin}
+        self.settled(self.send(text="the original words", **fields), "the original words", **fields)
+
+    def test_a_repeat_makes_no_second_mail_and_a_changed_repeat_is_refused(self) -> None:
+        other = dict(self.upload("bot-b", b"other notes\n"), name="other.txt")
+        origin = self.hear("b1", "", attachments=[self.held])
+        twin = self.hear("b2", "", attachments=[self.held])
+        fields = {"attachments": [self.held], "forwardedFrom": origin}
+        first = self.send(text="", **fields)
+        again = self.send(text="", **fields)
+        self.assertEqual((first[0], again[0], again[1]["id"]), (200, 200, first[1]["id"]))
+        changed: tuple[dict[str, Any], ...] = (
+            {"attachments": [other], "forwardedFrom": origin},
+            {"attachments": [self.held, other], "forwardedFrom": origin},
+            {"attachments": [self.held], "forwardedFrom": twin},
+            {"attachments": [self.held]},
+        )
+        for number, change in enumerate(changed):
+            with self.subTest(number=number):
+                output, redirect = r3.captured()
+                with redirect:
+                    reply = self.send(text="", **change)
+                self.assertEqual(reply, (502, {"error": "mail"}))
+                self.assertIn("route=send status=502 error=mail cause=Refused ", output.getvalue())
+        self.settled(first, "", **fields)
+
+    def test_an_unknown_key_beside_a_file_or_an_origin_is_refused_and_mails_nothing(self) -> None:
+        origin = self.hear("b1", "Hello", attachments=[self.held])
+        fields = {"attachments": [self.held], "forwardedFrom": origin}
+        self.assertEqual(self.send(stray=1, **fields)[0], 400)
+        for names in ((), ("attachments",), ("forwardedFrom",), ("attachments", "forwardedFrom")):
+            envelope = {"qd": "chat/1", "bot": "bot-c", "text": "Hello", "clientId": "client-1", "fresh": False}
+            envelope.update({name: fields[name] for name in names}, stray=1)
+            with self.subTest(names=names), self.assertRaises(security.SecurityRefused):
+                self.mail.send_chat("bot-c", "CHAT: bot-c", json.dumps(envelope), "chat:bot-c:client-1")
+        self.assertEqual(self.mailed(), [])
 
 
 class FleetQuoteTests(HostedCase):

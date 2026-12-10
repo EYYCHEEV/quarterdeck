@@ -185,8 +185,8 @@ The home store lives in the folder named by `stateDir` (mode 0700; files 0600).
 
 ## Files
 
-- Shared with the approval app and taken unchanged: `auth_bridge.py`, `checker_adapter.py`, `mail_gateway.py`, `security.py`, `approval_app.py`, `approval_security.py`, `invite_prompt.py`, `door_policy.py`, `qd_cards.py`, `qd_jmap.py`.
-- Changed for qd-web: `application.py` (chat removed, one shared failure mapper), `cards.py` (chat receipts, answers, attachments), `live.py` (the state gate and the fixed event text), `server.py`.
+- Shared with the approval app and taken unchanged: `auth_bridge.py`, `checker_adapter.py`, `security.py`, `approval_app.py`, `approval_security.py`, `invite_prompt.py`, `door_policy.py`, `qd_cards.py`, `qd_jmap.py`.
+- Changed for qd-web: `application.py` (chat removed, one shared failure mapper), `cards.py` (chat receipts, answers, attachments), `live.py` (the state gate and the fixed event text), `mail_gateway.py` (owned by qd-web: the send line, incremental reads, read marks, and the chat envelope with its optional quote, attachments and forward origin), `server.py`.
 - Specific to qd-web: `webapp.py` (the router), `bundle.py`, `mailstate.py`, `package_plan.py`, `chat_api.py` (chat rows, threads, send, forward, mark read) and `bot_list.py` (the `chat-bots.json` reader).
 - The home store: `v2_store.py` (the two SQLite files and the state rules), `signer.py` (Ed25519 and the command envelope), `captain_v2.py` and `bot_routes.py` (the routes), `v2_http.py` (wiring, streaming and the media route), `v2_live.py`, `v2_media.py`, `media_rules.py`, `picture_clean.py`.
 
