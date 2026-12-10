@@ -4,7 +4,8 @@ import os
 import pathlib
 import threading
 from collections.abc import Callable, Mapping
-from typing import Generic, Protocol, TypeVar
+from dataclasses import dataclass
+from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 from qd_cli.contracts import canonical_json
 from qd_cli.seat_dir import FILE_MODE, PUBLISH_SUFFIX, fsync_dir, publish_order, write_all
@@ -12,6 +13,9 @@ from qd_cli.seat_dir import FILE_MODE, PUBLISH_SUFFIX, fsync_dir, publish_order,
 TO_SEAT = "to-seat"
 FROM_SEAT = "from-seat"
 HOME_DIR_ENV = "QD_HOME_DIR"
+HOME_URL_ENV = "QD_HOME_URL"
+HOME_SOCK_ENV = "QD_HOME_SOCK"
+RICH_HOME_ENVS = (HOME_URL_ENV, HOME_SOCK_ENV)
 INLINE_FLUSH_S = 2.0
 
 Result = TypeVar("Result")
@@ -21,10 +25,30 @@ class HomeStoreError(Exception):
     pass
 
 
+class HomeDeferredError(HomeStoreError):
+    pass
+
+
+class HomeRefusedError(HomeStoreError):
+    pass
+
+
+@dataclass(frozen=True)
+class StoredMedia:
+    sha256: str
+    mime: str
+    size_bytes: int
+
+
 class HomeStore(Protocol):
     def fetch(self) -> list[dict[str, object]]: ...
 
     def send(self, item: Mapping[str, object]) -> None: ...
+
+
+@runtime_checkable
+class RichHome(HomeStore, Protocol):
+    def put_media(self, name: str, path: pathlib.Path, /) -> StoredMedia: ...
 
 
 class HomeCall(Generic[Result]):

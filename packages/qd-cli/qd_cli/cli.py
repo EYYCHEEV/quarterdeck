@@ -2,27 +2,42 @@ import argparse
 import json
 import os
 import pathlib
-import secrets
 import signal
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from types import FrameType
 
 from qd_cli import VERSION
+from qd_cli.card_cmd import CATEGORIES, DOOR_TWO_WAY, DOORS, LETTERS, MAX_NUMBER, CardError, CardRequest, create_card
 from qd_cli.contracts import CONTRACT_FILES, ID_PATTERN, default_contracts_dir, verify_contracts
 from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, chat_envelope, envelope_from, notice_envelope
-from qd_cli.home import home_from
+from qd_cli.home import HOME_DIR_ENV, RICH_HOME_ENVS, HomeStore, RichHome, home_from
 from qd_cli.hooks import HOOKS, HookContext, run_hook
 from qd_cli.journal import Journal, JournalError
 from qd_cli.procinfo import system_table
+from qd_cli.receipts import PULL_TIERS, TIERS, ReceiptError, ack, inbox
 from qd_cli.reply import flush_reads, mark_read, owed, reply
+from qd_cli.reply_cmd import ReplyError, ReplyRequest, checked_client_id, mermaid_problems
+from qd_cli.reply_cmd import reply as rich_reply
 from qd_cli.seat_dir import Grace, SeatDir, SeatError, resolve_seat_path
+from qd_cli.sendq import FlushResult
 from qd_cli.status import seat_status
 from qd_cli.waiter import EXIT_OWNER_STALE, OWNER_STALE, SystemClock, Waiter, WaiterConfig
+from qd_cli.wire import MAX_ANSWERS, MAX_BODY_CHARS, WireConfigError
 
+EXIT_INCOMPLETE = 1
 EXIT_USAGE = 2
 DEFAULT_LEDGER = "00000000-0000-4000-8000-000000000000"
+TIER_ENV = "QD_PUSH_TIER"
+UPLINK_SERVER_ENV = "QD_UPLINK_SERVER"
+UPLINK_TOKEN_FILE_ENV = "QD_UPLINK_TOKEN_FILE"
+UPLINK_STATE_DIR_ENV = "QD_UPLINK_STATE_DIR"
+MACHINE_UID_ENV = "QD_MACHINE_UID"
+SFLEET_HOME_ENV = "SFLEET_HOME"
+RICH_HOME_NEEDED = "set QD_HOME_SOCK for the local home store or QD_HOME_URL for the hosted one"
+REFUSALS = (SeatError, ReplyError, ReceiptError, CardError, WireConfigError)
 
 
 def emit(value: object) -> None:
@@ -47,12 +62,38 @@ def open_ready_seat(args: argparse.Namespace) -> tuple[SeatDir, Journal]:
     return seat, journal
 
 
+def home_of(args: argparse.Namespace, seat: SeatDir) -> HomeStore:
+    if args.home_dir or os.environ.get(HOME_DIR_ENV, ""):
+        return home_from(os.environ, args.home_dir)
+    if any(os.environ.get(name, "") for name in RICH_HOME_ENVS):
+        from qd_cli.hosted_home import rich_home_from
+
+        return rich_home_from(os.environ, seat.seat_id) or home_from(os.environ, None)
+    return home_from(os.environ, None)
+
+
+def rich_home_of(args: argparse.Namespace, seat: SeatDir, command: str) -> RichHome:
+    home = home_of(args, seat)
+    if not isinstance(home, RichHome):
+        raise SeatError(f"{command} needs a home store that takes it; {RICH_HOME_NEEDED}")
+    return home
+
+
 def tokens(raw: str) -> list[str]:
     listed = [part for part in raw.split(",") if part]
     for part in listed:
         if not ID_PATTERN.fullmatch(part):
             raise SeatError(f"not a safe message id: {part!r}")
     return listed
+
+
+def flush_json(flushed: FlushResult) -> dict[str, object]:
+    return {
+        "pending": flushed.pending,
+        "reachable": flushed.reachable,
+        "refused": list(flushed.refused),
+        "sent": list(flushed.sent),
+    }
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -93,7 +134,7 @@ def cmd_arm(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, stop_waiting)
     signal.signal(signal.SIGINT, stop_waiting)
     config = WaiterConfig(poll_s=args.poll_s, coalesce_s=args.coalesce_s)
-    home = home_from(os.environ, args.home_dir)
+    home = home_of(args, seat)
     code = Waiter(seat, journal, home, system_table(), SystemClock(), config, sys.stdout, os.environ).run()
     if code == EXIT_OWNER_STALE:
         sys.stderr.write(f"{OWNER_STALE}\n")
@@ -128,21 +169,48 @@ def cmd_grace(args: argparse.Namespace) -> int:
     return 0
 
 
+def body_of(args: argparse.Namespace) -> str:
+    if args.body_file:
+        return pathlib.Path(args.body_file).read_text(encoding="utf-8")
+    if args.body == ["-"]:
+        return sys.stdin.read()
+    return " ".join(args.body)
+
+
 def cmd_reply(args: argparse.Namespace) -> int:
     seat, journal = open_ready_seat(args)
-    body = sys.stdin.read() if args.body == ["-"] else " ".join(args.body)
-    to = None if args.to is None else tokens(args.to)
-    client_id = args.client_id or f"c-{secrets.token_hex(8)}"
-    if not ID_PATTERN.fullmatch(client_id):
-        return fail("the client id is not a safe token")
-    home = home_from(os.environ, args.home_dir)
-    result = reply(seat, journal, home, body, to, client_id, int(time.time()))
-    if to is None and len(result.candidates) > 1:
+    body = body_of(args)
+    to = None if args.to is None else [msg_id for raw in args.to for msg_id in tokens(raw)]
+    if args.mermaid and (problems := mermaid_problems(body)):
+        return fail("; ".join(problems))
+    home = home_of(args, seat)
+    rich_only = args.attach or args.quote is not None or args.require_target
+    if isinstance(home, RichHome):
+        request = ReplyRequest(
+            body=body,
+            to=None if to is None else tuple(to),
+            client_id=args.client_id,
+            quote_id=args.quote,
+            quote_text=args.quote_text,
+            attachments=tuple(pathlib.Path(path) for path in args.attach),
+            require_target=args.require_target,
+        )
+        sent = rich_reply(seat, journal, home, request, int(time.time()))
+        client_id, answers, candidates, flushed = sent.client_id, sent.answers, sent.candidates, sent.flushed
+    elif rich_only:
+        return fail(f"--attach, --quote and --require-target need a home store that takes them; {RICH_HOME_NEEDED}")
+    else:
+        client_id = checked_client_id(args.client_id)
+        if len(body) > MAX_BODY_CHARS or len(to or ()) > MAX_ANSWERS:
+            return fail(f"a reply holds at most {MAX_BODY_CHARS} characters and answers at most {MAX_ANSWERS} messages")
+        result = reply(seat, journal, home, body, to, client_id, int(time.time()))
+        answers, candidates, flushed = result.answers, result.candidates, result.flushed
+    if to is None and len(candidates) > 1:
         sys.stderr.write(
-            f"qd: {len(result.candidates)} offered Captain messages are unanswered; "
+            f"qd: {len(candidates)} offered Captain messages are unanswered; "
             "name the ones this reply answers with --to\n"
         )
-    emit({"answers": list(result.answers), "client_id": result.client_id, "flushed": result.flushed})
+    emit({"answers": list(answers), "client_id": client_id, "flushed": flushed})
     return 0
 
 
@@ -150,9 +218,9 @@ def cmd_read(args: argparse.Namespace) -> int:
     seat, journal = open_ready_seat(args)
     wanted = [msg_id for raw in args.ids for msg_id in tokens(raw)]
     missing = mark_read(seat, journal, wanted, int(time.time()))
-    flushed = flush_reads(seat, journal, home_from(os.environ, args.home_dir), wanted)
+    flushed = flush_reads(seat, journal, home_of(args, seat), wanted)
     emit({"flushed": flushed, "missing": missing, "read": [msg_id for msg_id in wanted if msg_id not in missing]})
-    return 1 if missing else 0
+    return EXIT_INCOMPLETE if missing else 0
 
 
 def cmd_owed(args: argparse.Namespace) -> int:
@@ -160,6 +228,50 @@ def cmd_owed(args: argparse.Namespace) -> int:
     if not seat.exists():
         return fail("this seat directory does not exist; run qd seat init")
     emit({"owed": owed(seat, journal)})
+    return 0
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    seat, journal = open_ready_seat(args)
+    tier = args.tier or os.environ.get(TIER_ENV, "") or TIERS[0]
+    if tier not in TIERS:
+        return fail(f"the wake tier must be one of {', '.join(TIERS)}")
+    result = inbox(seat, journal, home_of(args, seat), tier, int(time.time()))
+    emit(
+        {
+            "delivered": list(result.delivered),
+            "items": [entry.as_json() for entry in result.entries],
+            "outbox": flush_json(result.flush),
+            "pull": tier in PULL_TIERS,
+        }
+    )
+    return 0
+
+
+def cmd_ack(args: argparse.Namespace) -> int:
+    seat, journal = open_ready_seat(args)
+    emit({"ack_id": ack(seat, journal, rich_home_of(args, seat, "qd ack"), args.mail_id, int(time.time()))})
+    return 0
+
+
+def cmd_card(args: argparse.Namespace) -> int:
+    seat, journal = open_ready_seat(args)
+    request = CardRequest(
+        title=args.title,
+        options=tuple(args.option),
+        pick=args.pick,
+        pick_why=args.pick_why,
+        project=args.project,
+        about=args.about,
+        context=args.context,
+        categories=tuple(args.category),
+        door=args.door,
+        note=body_of(args),
+        client_id=args.client_id,
+        number=args.number,
+    )
+    made = create_card(seat, journal, rich_home_of(args, seat, "qd card"), request, int(time.time()))
+    emit({"card_id": made.card_id, "flushed": made.flushed})
     return 0
 
 
@@ -172,6 +284,55 @@ def cmd_contracts(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+def user_home() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("HOME", "") or pathlib.Path.home())
+
+
+def uplink_state_dir(args: argparse.Namespace) -> pathlib.Path:
+    configured = args.state_dir or os.environ.get(UPLINK_STATE_DIR_ENV, "")
+    return pathlib.Path(configured) if configured else user_home() / ".quarterdeck" / "uplink"
+
+
+def cmd_uplink_run(args: argparse.Namespace) -> int:
+    from qd_cli import uplink
+    from qd_cli.httpwire import read_secret
+
+    server_url = args.server or os.environ.get(UPLINK_SERVER_ENV, "")
+    machine_uid = args.machine_uid or os.environ.get(MACHINE_UID_ENV, "")
+    token_file = args.token_file or os.environ.get(UPLINK_TOKEN_FILE_ENV, "")
+    if not server_url or not token_file or not ID_PATTERN.fullmatch(machine_uid):
+        return fail("qd uplink run needs --server, --token-file and a safe --machine-uid")
+    if any(not uplink.FLEET_NAME.fullmatch(name) for name in args.fleet):
+        return fail("a fleet name must be a lowercase letter, then letters, digits, - or _")
+    state_dir = uplink_state_dir(args)
+    sfleet_home = pathlib.Path(os.environ.get(SFLEET_HOME_ENV, "") or user_home() / ".sfleet")
+    config = uplink.UplinkConfig(
+        machine_uid=machine_uid,
+        fleets_root=sfleet_home / "fleets",
+        fleets=tuple(args.fleet),
+        state_dir=state_dir,
+    )
+    server = uplink.HttpUplinkServer(server_url, read_secret(pathlib.Path(token_file)))
+    keys = uplink.KeyRing(pathlib.Path(args.keys_dir) if args.keys_dir else state_dir / "keys")
+    stop = threading.Event()
+
+    def request_stop(_signum: int, _frame: FrameType | None) -> None:
+        stop.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    uplink.Uplink(config, server, keys).run(stop)
+    return 0
+
+
+def cmd_uplink_status(args: argparse.Namespace) -> int:
+    from qd_cli.uplink import read_status
+
+    status = read_status(uplink_state_dir(args), int(time.time()))
+    emit(status)
+    return 0 if status["running"] is True else EXIT_INCOMPLETE
+
+
 def seat_options() -> argparse.ArgumentParser:
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--seat", help="seat id; default QD_SEAT")
@@ -182,6 +343,14 @@ def seat_options() -> argparse.ArgumentParser:
 def home_options() -> argparse.ArgumentParser:
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--home-dir", help="directory home store bridge; default QD_HOME_DIR")
+    return shared
+
+
+def words_options() -> argparse.ArgumentParser:
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("body", nargs="*", help="Markdown words, or - to read them from standard input")
+    shared.add_argument("--body-file", help="read the Markdown words from this file")
+    shared.add_argument("--client-id", help="idempotency key of 1 to 80 letters, digits or -")
     return shared
 
 
@@ -216,21 +385,69 @@ def add_seat_commands(commands: "argparse._SubParsersAction[argparse.ArgumentPar
     grace.set_defaults(handler=cmd_grace)
 
 
+def add_reply_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    answer = commands.add_parser("reply", parents=[seat_options(), home_options(), words_options()])
+    answer.add_argument("--to", action="append", help="Captain message ids this reply answers; repeat or use commas")
+    answer.add_argument("--attach", action="append", default=[], metavar="PATH", help="image, video, HTML or file")
+    answer.add_argument("--quote", metavar="MSG_ID", help="quote this Captain message")
+    answer.add_argument("--quote-text", help="the exact quoted words; the whole message when omitted")
+    answer.add_argument("--mermaid", action="store_true", help="require valid mermaid blocks in the words")
+    answer.add_argument("--require-target", action="store_true", help="fail unless the answered ids are certain")
+    answer.set_defaults(handler=cmd_reply)
+
+
+def add_card_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    card = commands.add_parser(
+        "card", parents=[seat_options(), home_options(), words_options()], help="ask the Captain a lettered question"
+    )
+    card.add_argument("--title", required=True, help="the ask in one line")
+    card.add_argument("--project", required=True, help="the plain project name")
+    card.add_argument("--about", required=True, help="one line saying what the project is")
+    card.add_argument("--context", required=True, help="where it stands, in 1 to 3 lines")
+    card.add_argument("--option", action="append", default=[], metavar="TEXT", help="two to four, lettered A to D")
+    card.add_argument("--pick", required=True, choices=tuple(LETTERS), help="the letter of the suggested option")
+    card.add_argument("--pick-why", required=True, help="the reason behind the pick")
+    card.add_argument("--category", action="append", required=True, choices=CATEGORIES, help="one or two")
+    card.add_argument("--door", choices=DOORS, default=DOOR_TWO_WAY)
+    card.add_argument("--number", type=int, help=f"the n of the card id <seat>-<n>, 1 to {MAX_NUMBER}")
+    card.set_defaults(handler=cmd_card)
+
+
+def add_uplink_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    uplink = commands.add_parser("uplink", help="machine uplink to the hosted home store")
+    actions = uplink.add_subparsers(dest="uplink_command", required=True)
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--state-dir", help="uplink state directory; default ~/.quarterdeck/uplink")
+    run = actions.add_parser("run", parents=[shared], help="sync fleet projections and run signed commands")
+    run.add_argument("--server", help=f"hosted origin; default {UPLINK_SERVER_ENV}")
+    run.add_argument("--machine-uid", help=f"this machine's id; default {MACHINE_UID_ENV}")
+    run.add_argument("--token-file", help=f"private file with the machine token; default {UPLINK_TOKEN_FILE_ENV}")
+    run.add_argument("--keys-dir", help="directory of pinned 0444 <key_id>.pub files; default <state-dir>/keys")
+    run.add_argument("--fleet", action="append", default=[], help="registered fleet; default every fleet found")
+    run.set_defaults(handler=cmd_uplink_run)
+    status = actions.add_parser("status", parents=[shared], help="print the running uplink's last status")
+    status.set_defaults(handler=cmd_uplink_status)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qd", description="Quarterdeck seat tools")
     parser.add_argument("--version", action="version", version=f"qd {VERSION}")
     commands = parser.add_subparsers(dest="command", required=True)
     add_seat_commands(commands)
     shared = [seat_options()]
-    answer = commands.add_parser("reply", parents=[*shared, home_options()])
-    answer.add_argument("--to", help="comma separated Captain message ids this reply answers")
-    answer.add_argument("--client-id")
-    answer.add_argument("body", nargs="+", help="the reply text, or - to read it from standard input")
-    answer.set_defaults(handler=cmd_reply)
+    add_reply_command(commands)
     read = commands.add_parser("read", parents=[*shared, home_options()])
     read.add_argument("ids", nargs="+")
     read.set_defaults(handler=cmd_read)
     commands.add_parser("owed", parents=shared).set_defaults(handler=cmd_owed)
+    listing = commands.add_parser("inbox", parents=[*shared, home_options()], help="list what still waits")
+    listing.add_argument("--tier", help=f"wake tier A, B or C; default {TIER_ENV}, else A")
+    listing.set_defaults(handler=cmd_inbox)
+    acking = commands.add_parser("ack", parents=[*shared, home_options()], help="acknowledge bot-to-bot mail")
+    acking.add_argument("mail_id")
+    acking.set_defaults(handler=cmd_ack)
+    add_card_command(commands)
+    add_uplink_commands(commands)
     contracts = commands.add_parser("contracts").add_subparsers(dest="contracts_command", required=True)
     verify = contracts.add_parser("verify")
     verify.add_argument("--dir")
@@ -242,5 +459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.handler(args))
-    except SeatError as error:
-        return fail(str(error))
+    except REFUSALS as refusal:
+        return fail(str(refusal))
+    except (UnicodeDecodeError, UnicodeEncodeError) as error:
+        return fail(f"the words, names and files must be valid UTF-8 text ({error.reason})")

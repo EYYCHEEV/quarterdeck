@@ -1,0 +1,889 @@
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import queue
+import re
+import socket
+import stat
+import threading
+import time
+import urllib.parse
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from qd_cli import ed25519, sockline
+from qd_cli.contracts import canonical_json
+from qd_cli.envelope import is_int, is_token
+from qd_cli.fsutil import open_regular, process_alive, sha256_hex, temporary_name
+from qd_cli.httpwire import (
+    LINK_ERRORS,
+    HttpBody,
+    HttpCall,
+    Secret,
+    check_origin,
+    http_call,
+    open_connection,
+    selector_of,
+)
+from qd_cli.media import CHUNK_BYTES, MAX_BYTES, is_sha256
+from qd_cli.seat_dir import FILE_MODE, TMP_PREFIX, fsync_dir, write_all
+
+FLEET_FORMAT = "fleet/1"
+STATUS_FORMAT = "uplink-status/1"
+PROJECTION_DIR = "projection"
+FLEET_FILE = "fleet-1.json"
+HOLD_TOKENS_FILE = "hold-tokens.json"
+SOCKET_NAME = "s.sock"
+STATUS_FILE = "status.json"
+HOLD_TOKEN_MARK = "hold_token"
+CAMEL_SEAM = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+HOLD_TOKEN_NAME = re.compile(r"(?<![a-z])hold[^a-z0-9]*token")
+MAX_SNAPSHOT_DEPTH = 64
+FLEET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,23}")
+KEY_MODE = 0o444
+KEY_SUFFIX = ".pub"
+KEY_FILE_BYTES = 256
+OTHERS_MAY_WRITE = 0o022
+SIGNATURE_HEX = re.compile(r"[0-9a-f]{128}")
+FLEET_FAULTS = (
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    MemoryError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
+CARD_RESOLVE = "card_resolve"
+RANK_EDIT = "rank_edit"
+FETCH_PROOF = "fetch_proof"
+FENCE = "card_resolve_fence"
+HEADER_KEYS = frozenset(
+    {
+        "command_kind",
+        "epoch",
+        "expires_at_unix",
+        "key_id",
+        "ledger_id",
+        "machine_uid",
+        "payload_sha256",
+        "request_key",
+    }
+)
+PAYLOAD_KEYS = {
+    CARD_RESOLVE: frozenset({"ask_id", "note_sha256", "offer_hash", "option_key", "raw_card_id", "rev"}),
+    RANK_EDIT: frozenset({"ask_id", "captain_rank"}),
+    FETCH_PROOF: frozenset({"ask_id", "proof_sha256"}),
+    FENCE: frozenset({"target_request_key", "void_if_absent"}),
+}
+RESULT_STATES = {
+    "applied": "applied",
+    "hold_superseded": "superseded",
+    "already_resolved": "already_resolved",
+    "expired": "expired",
+    "voided": "voided",
+    "key_conflict": "rejected",
+    "rejected": "rejected",
+}
+DETAIL_KEYS = {"superseded": ("current_rev",), "already_resolved": ("at", "by", "option")}
+REASON = re.compile(r"[a-z][a-z0-9_]{0,39}")
+REFUSED_OUTCOMES = frozenset({"claimed_twice", "mismatch"})
+HOLD_MATCH_KEYS = ("raw_card_id", "rev", "offer_hash")
+TICK_SECONDS = 1.0
+BACKOFF_MIN_SECONDS = 1.0
+BACKOFF_MAX_SECONDS = 60.0
+STREAM_TIMEOUT_SECONDS = 60.0
+STATUS_EVERY_SECONDS = 5
+STATUS_STALE_SECONDS = 15
+MAX_EVENT_LINE = 1024 * 1024
+MAX_EVENT_BYTES = 2 * 1024 * 1024
+OUTCOME_UPLOADED = "proof_uploaded"
+OUTCOME_SOCKET_DOWN = "socket_down"
+OUTCOME_SERVER_REFUSED = "server_refused"
+OUTCOME_UNRECOGNIZED = "unrecognized_reply"
+OUTCOME_FLEET_FAULT = "fleet_fault"
+OUTCOME_PROOF_REFUSED = "proof_refused"
+LINK_CONNECTED = "connected"
+LINK_DOWN = "down"
+
+SocketCall = Callable[[pathlib.Path, Mapping[str, object]], dict[str, object]]
+
+
+class LinkDownError(Exception):
+    pass
+
+
+class ServerRefusedError(Exception):
+    pass
+
+
+class SocketDownError(Exception):
+    pass
+
+
+class SnapshotInvalidError(Exception):
+    pass
+
+
+class CommandRejectedError(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Command:
+    kind: str
+    header: dict[str, object]
+    payload: dict[str, object]
+    envelope: dict[str, object]
+    request_key: str
+    ledger_id: str
+    epoch: int
+    expires_at_unix: int | None
+
+
+@dataclass
+class Fleet:
+    name: str
+    root: pathlib.Path
+    stamp: tuple[int, int, int] | None = None
+    document: dict[str, Any] | None = None
+    position: tuple[int, int] | None = None
+    pushed: tuple[int, int, str] | None = None
+    fences: list[Command] = field(default_factory=list)
+    refused: str = ""
+    error: str = ""
+    delay: float = 0.0
+    retry_at: float = 0.0
+
+    def defer(self, now: float) -> None:
+        self.delay = min(BACKOFF_MAX_SECONDS, max(BACKOFF_MIN_SECONDS, self.delay * 2))
+        self.retry_at = now + self.delay
+
+    def recover(self) -> None:
+        self.delay, self.retry_at = 0.0, 0.0
+
+
+@dataclass(frozen=True)
+class UplinkConfig:
+    machine_uid: str
+    fleets_root: pathlib.Path
+    fleets: tuple[str, ...] = ()
+    state_dir: pathlib.Path | None = None
+    tick_seconds: float = TICK_SECONDS
+
+
+class CommandStream(Protocol):
+    def __iter__(self) -> Iterator[object]: ...
+
+    def close(self) -> None: ...
+
+
+class UplinkServer(Protocol):
+    def open_commands(self) -> CommandStream: ...
+
+    def post_snapshot(self, session_nonce: str, snapshot: Mapping[str, object]) -> dict[str, object]: ...
+
+    def post_answer_receipt(self, receipt: Mapping[str, object]) -> None: ...
+
+    def post_media(self, request_key: str, size: int, chunks: Iterable[bytes]) -> None: ...
+
+
+def new_nonce() -> str:
+    return uuid.uuid4().hex
+
+
+def canonical_bytes(value: object) -> bytes | None:
+    try:
+        return canonical_json(value).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def read_json(path: pathlib.Path) -> object:
+    with os.fdopen(open_regular(path), "rb") as stream:
+        return json.loads(stream.read().decode("utf-8"), parse_constant=sockline.reject_constant)
+
+
+def snapshot_strings(document: object) -> Iterator[tuple[str, bool]]:
+    stack: list[tuple[object, int]] = [(document, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > MAX_SNAPSHOT_DEPTH:
+            raise SnapshotInvalidError(f"{FLEET_FILE} is nested deeper than {MAX_SNAPSHOT_DEPTH} levels")
+        if isinstance(value, str):
+            yield value, False
+        elif isinstance(value, dict):
+            for name, item in value.items():
+                yield str(name), True
+                stack.append((item, depth + 1))
+        elif isinstance(value, list):
+            stack.extend((item, depth + 1) for item in value)
+
+
+def names_hold_token(name: str) -> bool:
+    return HOLD_TOKEN_NAME.search(CAMEL_SEAM.sub("_", name).lower()) is not None
+
+
+def carries_hold_token(document: object, hold_tokens: frozenset[str]) -> bool:
+    return any(
+        (is_name and names_hold_token(text))
+        or HOLD_TOKEN_MARK in text.lower()
+        or any(token in text for token in hold_tokens)
+        for text, is_name in snapshot_strings(document)
+    )
+
+
+def snapshot_digest(document: Mapping[str, object]) -> str | None:
+    data = canonical_bytes({name: item for name, item in document.items() if name != "digest"})
+    return None if data is None else sha256_hex(data)
+
+
+def load_snapshot(path: pathlib.Path, hold_tokens: frozenset[str]) -> dict[str, Any]:
+    try:
+        document = read_json(path)
+    except OSError as error:
+        raise SnapshotInvalidError(f"{FLEET_FILE} cannot be read ({type(error).__name__})") from error
+    except RecursionError as error:
+        raise SnapshotInvalidError(f"{FLEET_FILE} is nested too deeply to read") from error
+    except ValueError as error:
+        raise SnapshotInvalidError(f"{FLEET_FILE} is not JSON") from error
+    if not isinstance(document, dict) or document.get("format") != FLEET_FORMAT:
+        raise SnapshotInvalidError(f"{FLEET_FILE} is not a fleet/1 snapshot; the source needs an update")
+    if carries_hold_token(document, hold_tokens):
+        raise SnapshotInvalidError(f"{FLEET_FILE} carries a hold token and is never uploaded")
+    if not is_int(document.get("epoch")) or not is_int(document.get("seq")) or not document.get("ledger_id"):
+        raise SnapshotInvalidError(f"{FLEET_FILE} lacks ledger_id, epoch or seq")
+    digest = document.get("digest")
+    if not isinstance(document.get("ledger_id"), str) or not isinstance(digest, str):
+        raise SnapshotInvalidError(f"{FLEET_FILE} lacks a ledger id or a digest")
+    if digest != snapshot_digest(document):
+        raise SnapshotInvalidError(f"{FLEET_FILE} does not match its digest")
+    return document
+
+
+def descriptor_chunks(descriptor: int) -> Iterator[bytes]:
+    while chunk := os.read(descriptor, CHUNK_BYTES):
+        yield chunk
+
+
+def open_proof(path: pathlib.Path, proof_sha256: str, size: int) -> int:
+    try:
+        descriptor = open_regular(path)
+    except OSError as error:
+        raise CommandRejectedError("proof_bytes_missing") from error
+    try:
+        digest = hashlib.sha256()
+        whole = os.fstat(descriptor).st_size == size <= MAX_BYTES
+        while whole and (chunk := os.read(descriptor, CHUNK_BYTES)):
+            digest.update(chunk)
+        if not whole or digest.hexdigest() != proof_sha256:
+            raise CommandRejectedError("proof_bytes_mismatch")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def hold_entries(root: pathlib.Path) -> list[dict[str, object]]:
+    try:
+        document = read_json(root / PROJECTION_DIR / HOLD_TOKENS_FILE)
+    except (OSError, ValueError, RecursionError):
+        return []
+    tokens = document.get("tokens") if isinstance(document, dict) else None
+    return [entry for entry in tokens if isinstance(entry, dict)] if isinstance(tokens, list) else []
+
+
+def hold_token_of(entry: Mapping[str, object]) -> str | None:
+    token = entry.get(HOLD_TOKEN_MARK)
+    return token if isinstance(token, str) and token else None
+
+
+def read_hold_token(root: pathlib.Path, payload: Mapping[str, object]) -> str | None:
+    for entry in hold_entries(root):
+        if all(entry.get(key) == payload.get(key) for key in HOLD_MATCH_KEYS):
+            return hold_token_of(entry)
+    return None
+
+
+def hold_token_values(root: pathlib.Path) -> frozenset[str]:
+    return frozenset(token for token in map(hold_token_of, hold_entries(root)) if token is not None)
+
+
+class KeyRing:
+    def __init__(self, directory: pathlib.Path) -> None:
+        self.directory = directory
+
+    def _pinned(self, name: str) -> bytes:
+        directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            holder = os.fstat(directory)
+            if holder.st_uid != os.geteuid() or stat.S_IMODE(holder.st_mode) & OTHERS_MAY_WRITE:
+                return b""
+            descriptor = open_regular(name, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            pinned = stat.S_IMODE(os.fstat(descriptor).st_mode) == KEY_MODE
+            return os.read(descriptor, KEY_FILE_BYTES) if pinned else b""
+        finally:
+            os.close(descriptor)
+
+    def public_key(self, key_id: object) -> bytes | None:
+        if not is_token(key_id):
+            return None
+        try:
+            key = bytes.fromhex(self._pinned(f"{key_id}{KEY_SUFFIX}").decode("ascii").strip())
+        except (OSError, ValueError):
+            return None
+        return key if len(key) == 32 else None
+
+
+def verify_command(raw: object, keys: KeyRing, machine_uid: str) -> Command:
+    if not isinstance(raw, dict):
+        raise CommandRejectedError("malformed")
+    header, payload, signature = raw.get("header"), raw.get("payload"), raw.get("signature_hex")
+    if not isinstance(header, dict) or not isinstance(payload, dict) or not isinstance(signature, str):
+        raise CommandRejectedError("malformed")
+    signed, hashed = canonical_bytes(header), canonical_bytes(payload)
+    if set(header) != HEADER_KEYS or signed is None or hashed is None:
+        raise CommandRejectedError("malformed")
+    kind = header["command_kind"]
+    wanted = PAYLOAD_KEYS.get(kind) if isinstance(kind, str) else None
+    if not isinstance(kind, str) or wanted is None:
+        raise CommandRejectedError("unknown_command_kind")
+    public_key = keys.public_key(header["key_id"])
+    if public_key is None:
+        raise CommandRejectedError("unpinned_key")
+    if SIGNATURE_HEX.fullmatch(signature) is None:
+        raise CommandRejectedError("bad_signature")
+    if not ed25519.verify(public_key, signed, bytes.fromhex(signature)):
+        raise CommandRejectedError("bad_signature")
+    if header["payload_sha256"] != sha256_hex(hashed) or set(payload) != wanted:
+        raise CommandRejectedError("payload_mismatch")
+    if header["machine_uid"] != machine_uid:
+        raise CommandRejectedError("wrong_machine")
+    request_key, ledger_id, epoch, expires = (
+        header[name] for name in ("request_key", "ledger_id", "epoch", "expires_at_unix")
+    )
+    if not isinstance(request_key, str) or not request_key or not isinstance(ledger_id, str) or not is_int(epoch):
+        raise CommandRejectedError("malformed")
+    expires_at_unix = expires if is_int(expires) else None
+    if expires is not None and expires_at_unix is None:
+        raise CommandRejectedError("malformed")
+    if kind == FENCE and (payload["void_if_absent"] is not True or not isinstance(payload["target_request_key"], str)):
+        raise CommandRejectedError("fence_not_void_only")
+    return Command(
+        kind=kind,
+        header=header,
+        payload=payload,
+        envelope={"header": header, "payload": payload, "signature_hex": signature},
+        request_key=request_key,
+        ledger_id=ledger_id,
+        epoch=epoch,
+        expires_at_unix=expires_at_unix,
+    )
+
+
+def socket_request(command: Command, hold_token: str | None, note: str) -> dict[str, object]:
+    payload = command.payload
+    if command.kind == FENCE:
+        return {
+            "command": command.envelope,
+            "op": FENCE,
+            "target_request_key": payload["target_request_key"],
+            "void_if_absent": True,
+        }
+    request: dict[str, object] = {
+        "ask_id": payload["ask_id"],
+        "command": command.envelope,
+        "epoch": command.epoch,
+        "ledger_id": command.ledger_id,
+        "op": command.kind,
+        "request_key": command.request_key,
+    }
+    if command.kind == RANK_EDIT:
+        return {**request, "captain_rank": payload["captain_rank"]}
+    if command.kind == FETCH_PROOF:
+        return {**request, "proof_sha256": payload["proof_sha256"]}
+    return {
+        **request,
+        "expected_offer_hash": payload["offer_hash"],
+        "expected_rev": payload["rev"],
+        "local_hold_token": hold_token,
+        "note": note,
+        "note_sha256": payload["note_sha256"],
+        "option_key": payload["option_key"],
+        "raw_card_id": payload["raw_card_id"],
+    }
+
+
+def reason_of(reply: Mapping[str, object], fallback: str) -> str:
+    detail = reply.get("detail")
+    reason = detail.get("reason") if isinstance(detail, dict) else None
+    return reason if isinstance(reason, str) and REASON.fullmatch(reason) else fallback
+
+
+def proof_refusal(reply: Mapping[str, object]) -> str:
+    result = reply.get("result")
+    named = result if isinstance(result, str) and REASON.fullmatch(result) and result != "rejected" else None
+    return named or reason_of(reply, OUTCOME_PROOF_REFUSED)
+
+
+def unwrap(raw: object) -> tuple[object, str]:
+    if not isinstance(raw, dict) or "header" in raw or not isinstance(raw.get("command"), dict):
+        return raw, ""
+    note = raw.get("note")
+    return raw["command"], note if isinstance(note, str) else ""
+
+
+def answer_receipt(command: Command, reply: Mapping[str, object], recorded_at_unix: int) -> dict[str, object] | None:
+    result = reply.get("result")
+    state = RESULT_STATES.get(result) if isinstance(result, str) else None
+    if state is None:
+        return None
+    detail: dict[str, object] = {key: reply.get(key) for key in DETAIL_KEYS.get(state, ())}
+    if state == "rejected":
+        detail = {"reason": reason_of(reply, str(result))}
+    target = command.payload.get("target_request_key") if command.kind == FENCE else command.request_key
+    return {
+        "answer_state": state,
+        "ask_id": str(command.payload.get("ask_id", "")),
+        "command_kind": command.kind,
+        "detail": detail,
+        "epoch": command.epoch,
+        "ledger_id": command.ledger_id,
+        "raw_card_id": str(command.payload.get("raw_card_id", "")),
+        "recorded_at_unix": recorded_at_unix,
+        "request_key": target,
+    }
+
+
+class Uplink:
+    def __init__(
+        self,
+        config: UplinkConfig,
+        server: UplinkServer,
+        keys: KeyRing,
+        sockets: SocketCall = sockline.call,
+        clock: Callable[[], float] = time.time,
+        nonce: Callable[[], str] = new_nonce,
+    ) -> None:
+        self.config = config
+        self.server = server
+        self.keys = keys
+        self.sockets = sockets
+        self.clock = clock
+        self.nonce = nonce
+        self.session_nonce = ""
+        self.fleets: dict[str, Fleet] = {}
+        self.outcomes: dict[str, int] = {}
+        self.link = LINK_DOWN
+        self.link_error = ""
+        self.rewound = False
+        self.serial = 0
+        self.backoff = BACKOFF_MIN_SECONDS
+        self.status_written: tuple[str, int] = ("", 0)
+
+    def rotate(self) -> None:
+        self.session_nonce = self.nonce()
+        self.rewound = False
+        for fleet in self.fleets.values():
+            fleet.pushed = None
+
+    def registered(self) -> list[str]:
+        if self.config.fleets:
+            return list(self.config.fleets)
+        try:
+            names = os.listdir(self.config.fleets_root)
+        except OSError:
+            return []
+        return sorted(name for name in names if FLEET_NAME.fullmatch(name))
+
+    def refresh(self, fleet: Fleet) -> None:
+        path = fleet.root / PROJECTION_DIR / FLEET_FILE
+        try:
+            info = os.stat(path)
+        except OSError:
+            fleet.stamp, fleet.document, fleet.error = None, None, f"{FLEET_FILE} is missing"
+            return
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        if stamp == fleet.stamp:
+            return
+        fleet.stamp = stamp
+        try:
+            document = load_snapshot(path, hold_token_values(fleet.root))
+        except SnapshotInvalidError as invalid:
+            fleet.error = str(invalid)
+            return
+        except FLEET_FAULTS as fault:
+            fleet.error = f"{FLEET_FILE} could not be loaded ({type(fault).__name__})"
+            return
+        position = (int(document["epoch"]), int(document["seq"]))
+        if fleet.position is not None and position < fleet.position:
+            self.rewound = True
+        fleet.document, fleet.position, fleet.error = document, position, ""
+
+    def scan(self) -> bool:
+        for name in self.registered():
+            if name not in self.fleets:
+                self.fleets[name] = Fleet(name=name, root=self.config.fleets_root / name)
+        for fleet in self.fleets.values():
+            self.refresh(fleet)
+        if not self.rewound:
+            return False
+        self.rotate()
+        return True
+
+    def adopt_fences(self, fleet: Fleet, ack: Mapping[str, object]) -> None:
+        listed = ack.get("fences")
+        for raw in listed if isinstance(listed, list) else []:
+            try:
+                command = verify_command(raw, self.keys, self.config.machine_uid)
+                if command.kind != FENCE or fleet.document is None or command.ledger_id != fleet.document["ledger_id"]:
+                    raise CommandRejectedError("not_a_fence_for_this_ledger")
+            except CommandRejectedError as rejected:
+                self.count(rejected.reason)
+                continue
+            if all(command.request_key != queued.request_key for queued in fleet.fences):
+                fleet.fences.append(command)
+
+    def settle_fences(self, fleet: Fleet) -> bool:
+        for command in list(fleet.fences):
+            try:
+                self.count(self.settle(fleet, command, None, ""))
+            except SocketDownError:
+                return False
+            except ServerRefusedError:
+                self.count(OUTCOME_SERVER_REFUSED)
+            fleet.fences.remove(command)
+        return True
+
+    def push_snapshot(self, fleet: Fleet) -> None:
+        document = fleet.document
+        if document is None or self.clock() < fleet.retry_at:
+            return
+        current = (int(document["epoch"]), int(document["seq"]), str(document["digest"]))
+        if fleet.pushed == current:
+            return
+        try:
+            ack = self.server.post_snapshot(self.session_nonce, document)
+        except ServerRefusedError as refused:
+            fleet.refused = f"the snapshot was refused: {refused}"
+            fleet.defer(self.clock())
+            return
+        fleet.pushed, fleet.refused = current, ""
+        fleet.recover()
+        self.adopt_fences(fleet, ack)
+
+    def push_fences(self, fleet: Fleet) -> None:
+        if not fleet.fences or self.clock() < fleet.retry_at:
+            return
+        if self.settle_fences(fleet):
+            fleet.recover()
+        else:
+            fleet.defer(self.clock())
+
+    def push(self) -> None:
+        for step in (self.push_snapshot, self.push_fences):
+            for fleet in self.fleets.values():
+                try:
+                    step(fleet)
+                except FLEET_FAULTS as fault:
+                    fleet.pushed, fleet.refused = None, f"the fleet could not be synced ({type(fault).__name__})"
+                    fleet.defer(self.clock())
+
+    def fleet_of(self, ledger_id: str) -> Fleet:
+        for fleet in self.fleets.values():
+            if fleet.document is not None and fleet.document["ledger_id"] == ledger_id:
+                return fleet
+        raise CommandRejectedError("unknown_ledger")
+
+    def ask(self, fleet: Fleet, request: Mapping[str, object]) -> dict[str, object]:
+        try:
+            return self.sockets(fleet.root / SOCKET_NAME, request)
+        except sockline.FAILURES as error:
+            raise SocketDownError(type(error).__name__) from error
+
+    def settle(self, fleet: Fleet, command: Command, hold_token: str | None, note: str) -> str:
+        reply = self.ask(fleet, socket_request(command, hold_token, note))
+        receipt = answer_receipt(command, reply, int(self.clock()))
+        if receipt is None:
+            return OUTCOME_UNRECOGNIZED
+        self.server.post_answer_receipt(receipt)
+        return str(receipt["answer_state"])
+
+    def card_resolve(self, fleet: Fleet, command: Command, note: str) -> str:
+        if note and sha256_hex(note.encode("utf-8")) != command.payload["note_sha256"]:
+            raise CommandRejectedError("note_hash_mismatch")
+        return self.settle(fleet, command, read_hold_token(fleet.root, command.payload), note)
+
+    def forward(self, fleet: Fleet, command: Command, _note: str) -> str:
+        return self.settle(fleet, command, None, "")
+
+    def fetch_proof(self, fleet: Fleet, command: Command, _note: str) -> str:
+        if command.expires_at_unix is None or command.expires_at_unix <= self.clock():
+            raise CommandRejectedError("expired")
+        proof_sha256 = command.payload["proof_sha256"]
+        if not isinstance(proof_sha256, str) or not is_sha256(proof_sha256):
+            raise CommandRejectedError("malformed")
+        reply = self.ask(fleet, socket_request(command, None, ""))
+        if reply.get("result") != "applied":
+            raise CommandRejectedError(proof_refusal(reply))
+        path, size = reply.get("proof_path"), reply.get("bytes")
+        if not isinstance(path, str) or not is_int(size) or reply.get("sha256") != proof_sha256:
+            raise CommandRejectedError(OUTCOME_UNRECOGNIZED)
+        descriptor = open_proof(pathlib.Path(path), proof_sha256, size)
+        try:
+            self.server.post_media(command.request_key, size, descriptor_chunks(descriptor))
+        finally:
+            os.close(descriptor)
+        return OUTCOME_UPLOADED
+
+    def count(self, outcome: str) -> None:
+        self.outcomes[outcome] = self.outcomes.get(outcome, 0) + 1
+
+    def handle(self, raw: object) -> str:
+        envelope, note = unwrap(raw)
+        try:
+            command = verify_command(envelope, self.keys, self.config.machine_uid)
+            fleet = self.fleet_of(command.ledger_id)
+        except CommandRejectedError as rejected:
+            self.count(rejected.reason)
+            return rejected.reason
+        try:
+            outcome = HANDLERS[command.kind](self, fleet, command, note)
+        except CommandRejectedError as rejected:
+            outcome = rejected.reason
+        except ServerRefusedError:
+            outcome = OUTCOME_SERVER_REFUSED
+        except SocketDownError:
+            outcome = OUTCOME_SOCKET_DOWN
+            if command.kind == FENCE and all(command.request_key != queued.request_key for queued in fleet.fences):
+                fleet.fences.append(command)
+        except FLEET_FAULTS:
+            outcome = OUTCOME_FLEET_FAULT
+        self.count(outcome)
+        return outcome
+
+    def status(self) -> dict[str, object]:
+        fleets = []
+        for fleet in self.fleets.values():
+            document = fleet.document or {}
+            current = (document.get("epoch"), document.get("seq"), document.get("digest"))
+            fleets.append(
+                {
+                    "digest": document.get("digest"),
+                    "epoch": document.get("epoch"),
+                    "error": fleet.error or fleet.refused,
+                    "fleet": fleet.name,
+                    "ledger_id": document.get("ledger_id"),
+                    "pending_fences": len(fleet.fences),
+                    "seq": document.get("seq"),
+                    "synced": fleet.pushed == current and not fleet.error and not fleet.refused and not fleet.fences,
+                }
+            )
+        return {
+            "fleets": fleets,
+            "format": STATUS_FORMAT,
+            "link": self.link,
+            "link_error": self.link_error,
+            "machine_uid": self.config.machine_uid,
+            "outcomes": dict(sorted(self.outcomes.items())),
+            "pid": os.getpid(),
+        }
+
+    def publish_status(self) -> None:
+        directory = self.config.state_dir
+        if directory is None:
+            return
+        status, now = self.status(), int(self.clock())
+        body = canonical_json(status)
+        if (body, now // STATUS_EVERY_SECONDS) == self.status_written:
+            return
+        payload = canonical_json({**status, "updated_at_unix": now}) + "\n"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = directory / f"{TMP_PREFIX}{temporary_name()}"
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, FILE_MODE)
+        try:
+            write_all(descriptor, payload.encode("utf-8"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.rename(temporary, directory / STATUS_FILE)
+        fsync_dir(directory)
+        self.status_written = (body, now // STATUS_EVERY_SECONDS)
+
+    def attach(self, events: "queue.Queue[tuple[int, object]]") -> CommandStream:
+        self.serial += 1
+        stream = self.server.open_commands()
+        threading.Thread(target=pump, args=(stream, self.serial, events), daemon=True).start()
+        self.link, self.link_error, self.backoff = LINK_CONNECTED, "", BACKOFF_MIN_SECONDS
+        return stream
+
+    def drain(self, events: "queue.Queue[tuple[int, object]]", stop: threading.Event) -> None:
+        deadline = time.monotonic() + self.config.tick_seconds
+        while not stop.is_set():
+            try:
+                serial, raw = events.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                return
+            if serial != self.serial:
+                continue
+            if raw is STREAM_CLOSED:
+                raise LinkDownError("the command stream closed")
+            self.handle(raw)
+
+    def session(self, stop: threading.Event) -> None:
+        self.rotate()
+        events: queue.Queue[tuple[int, object]] = queue.Queue()
+        stream = self.attach(events)
+        try:
+            while not stop.is_set():
+                if self.scan():
+                    stream.close()
+                    stream = self.attach(events)
+                self.push()
+                self.publish_status()
+                self.drain(events, stop)
+        finally:
+            stream.close()
+
+    def run(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            try:
+                self.session(stop)
+            except LinkDownError as down:
+                self.link, self.link_error = LINK_DOWN, str(down)
+                self.publish_status()
+                stop.wait(self.backoff)
+                self.backoff = min(self.backoff * 2, BACKOFF_MAX_SECONDS)
+        self.link = LINK_DOWN
+        self.publish_status()
+
+
+STREAM_CLOSED = object()
+HANDLERS: Mapping[str, Callable[[Uplink, Fleet, Command, str], str]] = {
+    CARD_RESOLVE: Uplink.card_resolve,
+    RANK_EDIT: Uplink.forward,
+    FETCH_PROOF: Uplink.fetch_proof,
+    FENCE: Uplink.forward,
+}
+
+
+def pump(stream: CommandStream, serial: int, events: "queue.Queue[tuple[int, object]]") -> None:
+    try:
+        for raw in stream:
+            events.put((serial, raw))
+    finally:
+        events.put((serial, STREAM_CLOSED))
+
+
+def read_status(state_dir: pathlib.Path, now_unix: int) -> dict[str, object]:
+    try:
+        status = json.loads((state_dir / STATUS_FILE).read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        status = None
+    if not isinstance(status, dict) or status.get("format") != STATUS_FORMAT:
+        return {"format": STATUS_FORMAT, "running": False}
+    updated = status.get("updated_at_unix")
+    fresh = is_int(updated) and now_unix - updated <= STATUS_STALE_SECONDS
+    return {**status, "running": fresh and process_alive(status.get("pid"))}
+
+
+class SseStream:
+    def __init__(self, link: socket.socket, answer: http.client.HTTPResponse) -> None:
+        self.link = link
+        self.answer = answer
+
+    def __iter__(self) -> Iterator[object]:
+        data: list[str] = []
+        held = 0
+        try:
+            while line := self.answer.readline(MAX_EVENT_LINE):
+                held += len(line)
+                if held > MAX_EVENT_BYTES or (len(line) >= MAX_EVENT_LINE and not line.endswith(b"\n")):
+                    return
+                text = line.decode("utf-8", "replace").rstrip("\r\n")
+                if text.startswith("data:"):
+                    data.append(text[5:].removeprefix(" "))
+                elif not text:
+                    if data:
+                        with contextlib.suppress(ValueError, RecursionError):
+                            yield json.loads("\n".join(data), parse_constant=sockline.reject_constant)
+                    data, held = [], 0
+        except LINK_ERRORS:
+            return
+        finally:
+            self.answer.close()
+            self.link.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.link.shutdown(socket.SHUT_RDWR)
+
+
+class HttpUplinkServer:
+    def __init__(self, base_url: str, token: Secret, call: HttpCall = http_call) -> None:
+        check_origin(base_url)
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.call = call
+
+    def open_commands(self) -> SseStream:
+        parts = urllib.parse.urlsplit(f"{self.base_url}/bot/fleet/commands")
+        connection = open_connection(parts, STREAM_TIMEOUT_SECONDS)
+        headers = {"Accept": "text/event-stream", "Authorization": self.token.bearer()}
+        try:
+            connection.request("GET", selector_of(parts), headers=headers)
+            link = connection.sock
+            answer = connection.getresponse()
+        except LINK_ERRORS as error:
+            connection.close()
+            raise LinkDownError(f"the command stream is not reachable ({type(error).__name__})") from error
+        if answer.status != 200:
+            answer.close()
+            connection.close()
+            raise LinkDownError(f"the command stream answered HTTP {answer.status}")
+        return SseStream(link, answer)
+
+    def _post(self, route: str, headers: Mapping[str, str], body: HttpBody) -> bytes:
+        sent = {"Authorization": self.token.bearer(), **headers}
+        try:
+            status, data = self.call("POST", self.base_url + route, sent, body)
+        except LINK_ERRORS as error:
+            raise LinkDownError(f"the server is not reachable ({type(error).__name__})") from error
+        if not 200 <= status < 300:
+            raise ServerRefusedError(f"HTTP {status}")
+        return data
+
+    def _post_json(self, route: str, value: Mapping[str, object]) -> bytes:
+        return self._post(route, {"Content-Type": "application/json"}, canonical_json(dict(value)).encode("utf-8"))
+
+    def post_snapshot(self, session_nonce: str, snapshot: Mapping[str, object]) -> dict[str, object]:
+        body = {"session_nonce": session_nonce, "snapshot": dict(snapshot)}
+        try:
+            ack = json.loads(self._post_json("/bot/fleet/snapshot", body), parse_constant=sockline.reject_constant)
+        except (ValueError, RecursionError) as error:
+            raise ServerRefusedError("the snapshot answer was not JSON") from error
+        if not isinstance(ack, dict):
+            raise ServerRefusedError("the snapshot answer was not a JSON object")
+        if ack.get("outcome") in REFUSED_OUTCOMES:
+            raise ServerRefusedError(f"{ack.get('outcome')}: {reason_of({'detail': ack}, 'unknown')}")
+        return ack
+
+    def post_answer_receipt(self, receipt: Mapping[str, object]) -> None:
+        self._post_json("/bot/fleet/answer-receipt", receipt)
+
+    def post_media(self, request_key: str, size: int, chunks: Iterable[bytes]) -> None:
+        query = urllib.parse.urlencode({"request_key": request_key})
+        headers = {"Content-Length": str(size), "Content-Type": "application/octet-stream"}
+        self._post(f"/bot/media?{query}", headers, chunks)
