@@ -4408,7 +4408,7 @@ describe("Plane A parity", () => {
     expect(await seatFiles(join(harness.seat, "outbox"))).toEqual([]);
   }, 15_000);
 
-  test("a turn that does not complete records inv_failed and asserts nothing, then the next turn redelivers in a new gen", async () => {
+  test("a turn that does not complete records inv_failed and asserts nothing, then the bridge wakes again by itself after the backoff and redelivers in a new gen", async () => {
     const { harness, clock } = await startSeatBridge();
     const spool = join(harness.seat, "spool");
     const outbox = join(harness.seat, "outbox");
@@ -4430,9 +4430,16 @@ describe("Plane A parity", () => {
     expect(await seatJournal(harness.seat)).toEqual(failedTurn);
     expect(await seatFiles(outbox)).toEqual([]);
     expect(await seatFiles(spool)).toHaveLength(2);
-    await clock.advance(30_000);
+    harness.pi.endRun();
+    await clock.advance(999);
     expect(seatWakes(harness.pi)).toHaveLength(1);
     expect(await readFile(join(harness.seat, "gen"), "utf8")).toBe("1\n");
+    await clock.advance(1);
+    expect(seatSent(harness.pi, seatWakeType).map((entry) => [entry.message.content, entry.at - seatEpochMs])).toEqual([
+      ["qd: 2 new (1 urgent)", 1_000],
+      ["qd: 2 new (1 urgent)", 2_000],
+    ]);
+    expect(harness.pi.startedTurns).toBe(2);
 
     await startInvocation(harness.pi);
 
@@ -4461,7 +4468,48 @@ describe("Plane A parity", () => {
     ]);
     expect((await seatEnvelopes(outbox)).map((envelope) => [envelope.id, envelope.gen])).toEqual([["receipt-read-chat-1", 2]]);
     expect(await seatFiles(spool)).toHaveLength(1);
-    expect(seatWakes(harness.pi)).toHaveLength(1);
+    await clock.advance(120_000);
+    expect(seatWakes(harness.pi)).toHaveLength(2);
+  }, 20_000);
+
+  async function failEveryWokenTurn(id: string) {
+    const { harness, clock } = await startSeatBridge();
+    await publishSeat(join(harness.seat, "spool"), fleetNotice(id, true));
+    for (let offer = 1; offer <= 4; offer += 1) {
+      await clock.advance(1_000);
+      expect(seatWakes(harness.pi)).toHaveLength(offer);
+      expect(harness.pi.startedTurns).toBe(offer);
+      await startInvocation(harness.pi);
+      await harness.pi.emit("agent_activity_state", runEnded("error"));
+      harness.pi.endRun();
+    }
+    await clock.advance(300_000);
+    return harness;
+  }
+
+  test("an offer that fails every time wakes itself after each backoff up to the fence cap, then goes silent", async () => {
+    const harness = await failEveryWokenTurn("n-1");
+
+    expect(seatWakes(harness.pi)).toEqual(Array(4).fill("qd: 1 new (1 urgent)"));
+    expect(harness.pi.startedTurns).toBe(4);
+    expect(await journaled(harness.seat, "offer", "n-1")).toEqual(cappedOffers);
+    expect(await journaled(harness.seat, "fence", "n-1")).toEqual(cappedFences);
+    expect((await seatJournal(harness.seat)).filter((line) => line.startsWith("inv_failed "))).toEqual([
+      "inv_failed 1 t1-1-i1 error",
+      "inv_failed 2 t2-1-i1 error",
+      "inv_failed 3 t3-1-i1 error",
+      "inv_failed 4 t4-1-i1 error",
+    ]);
+    expect(await readFile(join(harness.seat, "gen"), "utf8")).toBe("4\n");
+    expect(await seatFiles(join(harness.seat, "spool"))).toHaveLength(1);
+  }, 20_000);
+
+  test.skipIf(!pythonRunsQdCli)("qd seat status reports the capped offer as wake_unconfirmed once the bridge has gone silent", async () => {
+    const harness = await failEveryWokenTurn("n-1");
+
+    const reported = await qdReports(["seat", "status", "--seat-dir", harness.seat]);
+    expect(reported.wake_unconfirmed).toEqual(["n-1"]);
+    expect(reported.spool).toEqual({ invalid: 0, pending: 0, total: 1, urgent: 0 });
   }, 20_000);
 
   async function offerUntilCapped(id: string) {
@@ -4592,6 +4640,230 @@ describe("Plane A parity", () => {
     ]);
     expect(await seatFiles(join(harness.seat, "outbox"))).toEqual([]);
     expect(harness.pi.attempts).toEqual(["aside", "aside", "aside"]);
+
+    harness.pi.endRun();
+    await clock.advance(1_000);
+    expect(seatSent(harness.pi, seatWakeType).map((entry) => [entry.message.content, entry.at - seatEpochMs])).toEqual([
+      ["qd: 1 new (1 urgent)", 2_000],
+      ["qd: 1 new (1 urgent)", 3_000],
+    ]);
+    expect(harness.pi.startedTurns).toBe(2);
+    await startInvocation(harness.pi);
+    await harness.pi.emit("agent_activity_state", runEnded());
+
+    expect(seatInbox(harness.pi)).toHaveLength(1);
+    expect((await seatJournal(harness.seat)).slice(4)).toEqual([
+      "fence 1 chat-1",
+      "turn_open 2 t2-1",
+      "offer 2 t2-1 t2-1-i1 chat-1",
+      "read 2 chat-1",
+      "turn_close 2 t2-1",
+    ]);
+  }, 15_000);
+
+  test("a wake whose host call throws is not counted as sent and is retried after the backoff", async () => {
+    const { harness, clock } = await startSeatBridge();
+    const withReceipt = harness.pi.sendMessageWithReceipt;
+    let outages = 1;
+    harness.pi.sendMessageWithReceipt = async (message, options) => {
+      if (outages > 0) {
+        outages -= 1;
+        throw new Error("the host is restarting");
+      }
+      if (!withReceipt) throw new Error("the fake host lost its receipt call");
+      return await withReceipt(message, options);
+    };
+    await publishSeat(join(harness.seat, "spool"), captainChat("chat-1"));
+
+    await clock.advance(1_000);
+    expect(seatWakes(harness.pi)).toEqual([]);
+    expect(harness.pi.startedTurns).toBe(0);
+    await clock.advance(999);
+    expect(seatWakes(harness.pi)).toEqual([]);
+    await clock.advance(1);
+
+    expect(seatSent(harness.pi, seatWakeType).map((entry) => [entry.message.content, entry.at - seatEpochMs])).toEqual([
+      ["qd: 1 new (1 urgent)", 2_000],
+    ]);
+    expect(harness.pi.startedTurns).toBe(1);
+    await clock.advance(30_000);
+    expect(seatWakes(harness.pi)).toHaveLength(1);
+  }, 15_000);
+
+  test("a host with no delivery receipt never earns a Read or a done: the inbox aside is journaled unconfirmed", async () => {
+    const { harness, clock } = await startSeatBridge();
+    harness.pi.sendMessageWithReceipt = undefined;
+    const spool = join(harness.seat, "spool");
+    await publishSeat(spool, captainChat("chat-1"));
+    await publishSeat(spool, fleetNotice("notice-1", true));
+    await clock.advance(1_000);
+    expect(seatWakes(harness.pi)).toEqual(["qd: 2 new (2 urgent)"]);
+
+    await startInvocation(harness.pi);
+    await harness.pi.emit("agent_activity_state", runEnded());
+
+    expect(seatInbox(harness.pi)).toHaveLength(1);
+    expect(await seatJournal(harness.seat)).toEqual([
+      "turn_open 1 t1-1",
+      "offer 1 t1-1 t1-1-i1 chat-1",
+      "offer 1 t1-1 t1-1-i1 notice-1",
+      "inv_failed 1 t1-1-i1 unconfirmed",
+      "turn_close 1 t1-1",
+    ]);
+    expect(await seatFiles(join(harness.seat, "outbox"))).toEqual([]);
+    expect(await seatFiles(spool)).toHaveLength(2);
+  }, 15_000);
+
+  for (const [torn, envelope] of [
+    ["done 2 n-1", fleetNotice("n-1", true)],
+    ["read 2 m-1", captainChat("m-1")],
+  ] as const) {
+    test(`a journal torn down to the valid shorter record \`${torn}\` is sealed, never committed, and the message is still delivered`, async () => {
+      const harness = await seatHarness();
+      const clock = useClock(harness);
+      clock.now = seatEpochMs;
+      const spool = join(harness.seat, "spool");
+      await mkdir(harness.seat, { recursive: true, mode: 0o700 });
+      await writeFile(join(harness.seat, "gen"), "1\n", { mode: 0o600 });
+      await writeFile(join(harness.seat, "journal"), torn, { mode: 0o600 });
+      await publishSeat(spool, envelope);
+      installSeat(harness);
+      await harness.pi.emit("session_start");
+      await clock.advance(0);
+      expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
+
+      await startInvocation(harness.pi);
+
+      expect(await readFile(join(harness.seat, "journal"), "utf8")).toBe(
+        `${torn} ~\nturn_open 2 t2-1\noffer 2 t2-1 t2-1-i1 ${envelope.id}\n`,
+      );
+      expect(await seatFiles(spool)).toHaveLength(1);
+      expect(seatInbox(harness.pi)).toHaveLength(1);
+      await clock.advance(5_000);
+      expect(await seatFiles(spool)).toHaveLength(1);
+    }, 15_000);
+  }
+
+  const seatMutexContentionMs = 200;
+  const holdSeatMutex = [
+    "import fcntl, os, sys",
+    "held = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)",
+    "fcntl.flock(held, fcntl.LOCK_EX)",
+    "os.write(1, b'locked\\n')",
+    "sys.stdin.read()",
+  ].join("\n");
+
+  test("a journal write waits for the seat mutex that qd takes as a lock on the seat directory", async () => {
+    const { harness, clock } = await startSeatBridge();
+    await publishSeat(join(harness.seat, "spool"), captainChat("chat-1"));
+    await clock.advance(1_000);
+    const holder = Bun.spawn(["python3", "-I", "-B", "-c", holdSeatMutex, harness.seat], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const reader = holder.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("locked\n");
+    reader.releaseLock();
+
+    const started = startInvocation(harness.pi);
+    await Bun.sleep(seatMutexContentionMs);
+    expect(await seatJournal(harness.seat)).toEqual([]);
+    expect(seatInbox(harness.pi)).toEqual([]);
+
+    holder.stdin.end();
+    expect(await holder.exited).toBe(0);
+    await started;
+    expect(await seatJournal(harness.seat)).toEqual(["turn_open 1 t1-1", "offer 1 t1-1 t1-1-i1 chat-1"]);
+  }, 15_000);
+
+  const anotherOwner = '{"pid":1,"runtime":"agy","start_time":"1"}\n';
+
+  test("a session whose owner record was replaced opens no turn and offers nothing", async () => {
+    const { harness, clock } = await startSeatBridge();
+    const spool = join(harness.seat, "spool");
+    await publishSeat(spool, captainChat("chat-1"));
+    await clock.advance(1_000);
+    await writeFile(join(harness.seat, "owner"), anotherOwner, { mode: 0o600 });
+
+    await startInvocation(harness.pi);
+
+    expect(await seatJournal(harness.seat)).toEqual([]);
+    expect(seatInbox(harness.pi)).toEqual([]);
+    expect(await seatFiles(spool)).toHaveLength(1);
+    expect(await readFile(join(harness.seat, "gen"), "utf8")).toBe("1\n");
+    expect(await lockProbeExit(join(harness.seat, "waiter.lock"))).toBe(0);
+  }, 15_000);
+
+  test("a session superseded in the middle of its turn settles nothing: no read, no done, no receipt and no turn_close", async () => {
+    const { harness, clock } = await startSeatBridge();
+    const spool = join(harness.seat, "spool");
+    await publishSeat(spool, captainChat("chat-1"));
+    await publishSeat(spool, fleetNotice("notice-1", true));
+    await clock.advance(1_000);
+    await startInvocation(harness.pi);
+    const offered = ["turn_open 1 t1-1", "offer 1 t1-1 t1-1-i1 chat-1", "offer 1 t1-1 t1-1-i1 notice-1"];
+    expect(await seatJournal(harness.seat)).toEqual(offered);
+    await writeFile(join(harness.seat, "owner"), anotherOwner, { mode: 0o600 });
+
+    await harness.pi.emit("agent_activity_state", runEnded());
+
+    expect(await seatJournal(harness.seat)).toEqual(offered);
+    expect(await seatFiles(join(harness.seat, "outbox"))).toEqual([]);
+    expect(await seatFiles(spool)).toHaveLength(2);
+    expect(await lockProbeExit(join(harness.seat, "waiter.lock"))).toBe(0);
+    await startInvocation(harness.pi);
+    await clock.advance(30_000);
+    expect(await seatJournal(harness.seat)).toEqual(offered);
+    expect(seatWakes(harness.pi)).toHaveLength(1);
+  }, 15_000);
+
+  test("a gen bumped from outside during a turn drops that turn: its completed run settles nothing in either gen", async () => {
+    const { harness, clock } = await startSeatBridge();
+    await publishSeat(join(harness.seat, "spool"), fleetNotice("notice-1", true));
+    await clock.advance(1_000);
+    await startInvocation(harness.pi);
+    await writeFile(join(harness.seat, "gen"), "5\n", { mode: 0o600 });
+
+    await harness.pi.emit("agent_activity_state", runEnded());
+
+    expect(await seatJournal(harness.seat)).toEqual(["turn_open 1 t1-1", "offer 1 t1-1 t1-1-i1 notice-1"]);
+    expect(await seatFiles(join(harness.seat, "spool"))).toHaveLength(1);
+    expect((await seatLock(harness.seat)).gen).toBe(5);
+  }, 15_000);
+
+  test("two sessions that start at once take two distinct generations under the seat mutex", async () => {
+    const first = await seatHarness();
+    const second = await makeHarness([], { shared: first });
+    await mkdir(first.seat, { recursive: true, mode: 0o700 });
+    await writeFile(join(first.seat, "gen"), "7\n", { mode: 0o600 });
+    installSeat(first);
+    installSeat(second);
+
+    await Promise.all([first.pi.emit("session_start"), second.pi.emit("session_start")]);
+
+    expect(await readFile(join(first.seat, "gen"), "utf8")).toBe("9\n");
+    await waitFor(async () => (await seatLock(first.seat)).gen === 9, 5_000);
+  }, 15_000);
+
+  test("seat mode needs no QUARTERDECK_CONFIG: only the seat handlers load and session start raises no mail error", async () => {
+    const harness = await seatHarness();
+    const loaded: QuarterdeckConfig[] = [];
+    withEnvironment(
+      { QUARTERDECK_CONFIG: undefined, QD_SEAT_DIR: harness.seat, QD_SEAT: undefined, QD_SEATS_DIR: undefined, QD_HOME_DIR: undefined },
+      () => void loaded.push(configFromEnvironment()),
+    );
+    expect("botConfigPath" in loaded[0]).toBe(false);
+    const written = spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      createQuarterdeckExtension({ config: loaded[0], retry: seatRetry })(harness.pi);
+      expect([...harness.pi.handlers.keys()].sort()).toEqual(["agent_activity_state", "session_shutdown", "session_start", "turn_start"]);
+      await harness.pi.emit("session_start");
+      await harness.pi.emit("session_ready");
+      expect(written).not.toHaveBeenCalled();
+    } finally {
+      written.mockRestore();
+    }
+    expect(harness.pi.sent).toEqual([]);
+    expect(await readFile(join(harness.seat, "gen"), "utf8")).toBe("1\n");
+    expect((await seatLock(harness.seat)).gen).toBe(1);
+    expect(() => createQuarterdeckExtension({ config: { ...loaded[0], seatDirectory: undefined } })(new FakePi())).toThrow("QUARTERDECK_CONFIG is required");
   }, 15_000);
 
   test("the outbox drains on the poll tick with 1 s to 60 s backoff and recovers a reply's answer lines before the reply file is deleted", async () => {
@@ -4762,6 +5034,133 @@ describe("Plane A parity", () => {
     expect(taken).toEqual(["reply-client-1"]);
     expect(await seatFiles(fromSeat)).toEqual([]);
     expect(await seatFiles(outbox)).toEqual([]);
+  }, 15_000);
+
+  async function qdReports(command: string[]): Promise<Record<string, unknown>> {
+    const qd = Bun.spawn(["python3", "-B", "-m", "qd_cli", ...command], {
+      env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONPATH: qdCliPath },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const printed = await new Response(qd.stdout).text();
+    expect(await qd.exited).toBe(0);
+    return JSON.parse(printed);
+  }
+
+  async function fetchFromHomeStore() {
+    const { harness, clock, home, outbox, fromSeat } = await homeStoreHarness();
+    const toSeat = join(home, "to-seat");
+    await mkdir(fromSeat, { recursive: true, mode: 0o700 });
+    await publishSeat(toSeat, { ...captainChat("chat-home-1"), quote: {} }, "1800000000000000002-1-0000aaaa.json");
+    await publishSeat(toSeat, { ...captainChat("chat-surprise"), surprise: true }, "1800000000000000001-1-0000aaaa.json");
+    await publishSeat(toSeat, fleetNotice("notice-not-chat", true), "1800000000000000003-1-0000aaaa.json");
+    await publishSeat(toSeat, captainChat("chat-hidden"), ".tmp-1800000000000000004-1-0000aaaa");
+    await startDrain(harness);
+    return { harness, clock, toSeat, outbox, fromSeat, spool: join(harness.seat, "spool") };
+  }
+
+  test("a chat waiting in the home store's to-seat folder is fetched under the lease, spooled, receipted Delivered and delivered with no Python waiter", async () => {
+    const { harness, clock, toSeat, outbox, fromSeat, spool } = await fetchFromHomeStore();
+    const delivered = homeStoreName("receipt-delivered-chat-home-1");
+    const chat = { ...captainChat("chat-home-1"), quote: {} };
+
+    expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
+    const spooled = await seatFiles(spool);
+    expect(spooled).toHaveLength(1);
+    expect(await readFile(join(spool, spooled[0]), "utf8")).toBe(`${JSON.stringify(Object.fromEntries(Object.entries(chat).sort()))}\n`);
+    expect((await lstat(join(spool, spooled[0]))).mode & 0o777).toBe(0o600);
+    expect(await seatEnvelopes(outbox)).toEqual([{
+      at_unix: 1_800_000_000,
+      format: "chat-receipt/1",
+      gen: 1,
+      id: "receipt-delivered-chat-home-1",
+      kind: "receipt",
+      msg_id: "chat-home-1",
+      seat_id: "bot-a",
+      state: "delivered",
+    }]);
+
+    await clock.advance(1_000);
+    expect(await seatFiles(outbox)).toEqual([]);
+    expect(await seatFiles(fromSeat)).toEqual([delivered]);
+    expect(JSON.parse(await readFile(join(fromSeat, delivered), "utf8")).state).toBe("delivered");
+
+    await startInvocation(harness.pi);
+    expect(seatInbox(harness.pi)).toEqual([[
+      "[qd offer gen=1 inv=t1-1-i1 count=1]",
+      seatInboxNote,
+      JSON.stringify({ id: "chat-home-1", kind: "captain_chat", sender: "captain@example.com", text: privateBody }),
+      seatReplyNote,
+    ]]);
+    await harness.pi.emit("agent_activity_state", runEnded());
+    await clock.advance(30_000);
+
+    expect(await seatFiles(fromSeat)).toEqual([delivered, homeStoreName("receipt-read-chat-home-1")].sort());
+    expect(await seatFiles(spool)).toEqual(spooled);
+    expect(await seatFiles(toSeat)).toHaveLength(4);
+    expect(await seatJournal(harness.seat)).toEqual(["turn_open 1 t1-1", "offer 1 t1-1 t1-1-i1 chat-home-1", "read 1 chat-home-1", "turn_close 1 t1-1"]);
+    expect(seatWakes(harness.pi)).toHaveLength(1);
+  }, 20_000);
+
+  test("a fetched chat that was already answered is not spooled again, and a to-seat folder that is missing is retried with backoff", async () => {
+    const { harness, clock, home, fromSeat } = await homeStoreHarness();
+    const toSeat = join(home, "to-seat");
+    const spool = join(harness.seat, "spool");
+    await mkdir(harness.seat, { recursive: true, mode: 0o700 });
+    await writeFile(join(harness.seat, "journal"), "answer 1 chat-old client-1\n", { mode: 0o600 });
+    await startDrain(harness);
+    await mkdir(fromSeat, { recursive: true, mode: 0o700 });
+    await publishSeat(toSeat, captainChat("chat-old"));
+    await publishSeat(toSeat, captainChat("chat-new"));
+
+    await clock.advance(999);
+    expect(await seatFiles(spool)).toEqual([]);
+    await clock.advance(1);
+
+    expect((await seatEnvelopes(spool)).map((envelope) => envelope.id)).toEqual(["chat-new"]);
+    expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
+    await clock.advance(1_000);
+    expect(await seatFiles(fromSeat)).toEqual([homeStoreName("receipt-delivered-chat-new")]);
+  }, 20_000);
+
+  test.skipIf(!pythonRunsQdCli)("qd owed reads the chat that the bridge fetched and spooled", async () => {
+    const { harness } = await fetchFromHomeStore();
+
+    expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: ["chat-home-1"] });
+  }, 20_000);
+
+  test("an incomplete, mislabeled or foreign reply envelope in the outbox recovers no answer and removes no chat", async () => {
+    const harness = await seatHarness();
+    const clock = useClock(harness);
+    clock.now = seatEpochMs;
+    const spool = join(harness.seat, "spool");
+    const outbox = join(harness.seat, "outbox");
+    const { body: _body, ...bodiless } = savedReply;
+    for (const malformed of [
+      bodiless,
+      { ...savedReply, body: "" },
+      { ...savedReply, seat_id: "bot-b" },
+      { ...savedReply, id: "reply-client-2" },
+      { ...savedReply, format: "chat-reply/2" },
+      { ...savedReply, gen: "1" },
+      { ...savedReply, at_unix: null },
+      { ...savedReply, answers: ["chat-1", 7] },
+      { ...savedReply, note: "one key too many" },
+      { answers: ["chat-1"], client_id: "client-1", kind: "reply" },
+    ]) {
+      await publishSeat(outbox, malformed);
+    }
+    await publishSeat(spool, captainChat("chat-1"));
+    installSeat(harness);
+    await harness.pi.emit("session_start");
+
+    await clock.advance(0);
+
+    expect(await seatJournal(harness.seat)).toEqual([]);
+    expect(await seatFiles(spool)).toHaveLength(1);
+    expect(await seatFiles(outbox)).toHaveLength(10);
+    expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
   }, 15_000);
 
   test.skipIf(!pythonRunsQdCli)("the default drain writes the file names and bytes that the Python DirHomeStore selected by QD_HOME_DIR writes", async () => {

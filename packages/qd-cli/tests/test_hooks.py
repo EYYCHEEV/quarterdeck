@@ -9,7 +9,7 @@ import unittest
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
 import support
-from qd_cli.envelope import reply_envelope
+from qd_cli.envelope import parse_envelope, reply_digest, reply_envelope
 from qd_cli.hooks import ARM_REASON, ARM_REMINDER, HOOKS, MAX_OFFERS, run_hook
 from qd_cli.journal import MAX_FENCES
 from qd_cli.procinfo import Owner
@@ -89,7 +89,7 @@ class PreInvocationTest(HookCase):
         self.assertEqual(owed(world.seat, world.journal), [])
         world.journal.path.unlink()
         reply_json = world.pre()
-        self.assertEqual(world.lines()[0], "answer 1 m-1 c-1")
+        self.assertEqual(world.lines()[:2], [f"reply 1 c-1 {reply_digest('done', 'bot-a')}", "answer 1 m-1 c-1"])
         self.assertEqual(offered_rows(reply_json), [])
         world.pre(inv=1)
         self.assertEqual(world.lines().count("answer 1 m-1 c-1"), 1)
@@ -214,11 +214,11 @@ class PreInvocationTest(HookCase):
         self.assertEqual(sum(1 for line in world.lines() if line.endswith(" m-1") and "offer" in line), 1 + MAX_FENCES)
         status = seat_status(world.seat, world.journal, world.table, 0.0)
         self.assertEqual(status["wake_unconfirmed"], ["m-1"])
-        self.assertEqual(status["spool"], {"invalid": 0, "pending": 0, "total": 2, "urgent": 0})
+        self.assertEqual(status["spool"], {"invalid": 0, "pending": 1, "total": 2, "urgent": 1})
         waiter = world.waiter()
         self.assertIs(waiter.acquire(), Arm.ARMED)
-        self.assertIs(waiter.step(), Step.WAIT)
-        self.assertEqual(support.printed(waiter), "")
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
 
     def test_a_restarted_runtime_gets_one_more_offer_of_a_capped_message(self) -> None:
         world = self.world
@@ -554,6 +554,97 @@ class StopTest(HookCase):
         world.pre()
         self.assertEqual(world.stop(), {"decision": "continue", "reason": ARM_REASON})
 
+    def test_a_normal_stop_marks_an_offer_the_transcript_never_showed_as_failed_and_the_waiter_wakes_for_it(
+        self,
+    ) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.notice("n-1")
+        world.pre(deliver=False)
+        world.post()
+        waiter = world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertEqual(world.stop(), {})
+        self.assertEqual(world.lines()[-2:], ["inv_failed 1 t1-1-i0 unconfirmed", "turn_close 1 t1-1"])
+        status = seat_status(world.seat, world.journal, world.table, 0.0)
+        self.assertEqual(status["spool"], {"invalid": 0, "pending": 2, "total": 2, "urgent": 1})
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(support.printed(waiter), "qd: 2 new (1 urgent)\n")
+        redelivered = world.pre()
+        self.assertEqual(world.seat.read_gen(), 2)
+        self.assertEqual(
+            [(row["id"], row["redelivery"]) for row in offered_rows(redelivered)], [("m-1", 1), ("n-1", 1)]
+        )
+        world.post()
+        self.assertEqual(world.lines()[-2:], ["read 2 m-1", "done 2 n-1"])
+        self.assertEqual(world.stop(), {"decision": "continue", "reason": ARM_REASON})
+        self.assertFalse([line for line in world.lines() if line.startswith("inv_failed 2 ")])
+
+    def test_a_missed_stop_never_lets_the_finished_turn_confirm_the_next_turns_undelivered_offers(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        world.post()
+        holder = os.open(world.seat.path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            with self.assertRaises(SeatBusyError):
+                world.stop()
+        finally:
+            os.close(holder)
+        world.chat("m-2")
+        world.notice("n-2")
+        offered = world.pre(inv=0, deliver=False)
+        self.assertEqual([row["id"] for row in offered_rows(offered)], ["m-2", "n-2"])
+        self.assertEqual(injected(offered)[0].split("\n")[0], "[qd offer gen=1 inv=t1-2-i0 count=2]")
+        self.assertEqual(injected(offered)[1:], [ARM_REMINDER])
+        world.post()
+        world.stop()
+        lines = world.lines()
+        self.assertEqual(
+            [line for line in lines if line.startswith("turn_")],
+            ["turn_open 1 t1-1", "turn_close 1 t1-1", "turn_open 1 t1-2", "turn_close 1 t1-2"],
+        )
+        self.assertEqual([line for line in lines if line.startswith(("read ", "done "))], ["read 1 m-1"])
+        self.assertEqual(world.spool_ids(), ["m-1", "m-2", "n-2"])
+        self.assertEqual([item["id"] for item in world.outbox()], ["receipt-read-m-1"])
+        self.assertIn("inv_failed 1 t1-2-i0 unconfirmed", lines)
+
+    def test_a_later_invocation_number_that_was_already_used_in_the_open_turn_starts_a_new_turn(self) -> None:
+        world = self.world
+        world.session_start()
+        world.pre(inv=0)
+        world.chat("m-1")
+        world.pre(inv=1)
+        world.post(inv=1)
+        self.assertIn("read 1 m-1", world.lines())
+        world.chat("m-2")
+        offered = world.pre(inv=1, deliver=False)
+        self.assertEqual(injected(offered)[0].split("\n")[0], "[qd offer gen=1 inv=t1-2-i1 count=1]")
+        world.post(inv=1)
+        world.stop()
+        self.assertNotIn("read 1 m-2", world.lines())
+        self.assertEqual(world.spool_ids(), ["m-1", "m-2"])
+
+    def test_a_transcript_row_confirms_only_the_ids_it_lists(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        world.post()
+        self.assertIn("read 1 m-1", world.lines())
+        world.chat("m-2")
+        world.notice("n-2")
+        world.journal.append("offer", 1, "t1-1", "t1-1-i0", "m-2")
+        world.journal.append("offer", 1, "t1-1", "t1-1-i0", "n-2")
+        world.post()
+        world.stop()
+        self.assertEqual([line for line in world.lines() if line.startswith(("read ", "done "))], ["read 1 m-1"])
+        self.assertEqual(world.spool_ids(), ["m-1", "m-2", "n-2"])
+
 
 class ReplyTest(HookCase):
     def start_turn(self, *msg_ids: str) -> None:
@@ -730,6 +821,141 @@ class ReplyTest(HookCase):
         self.assertEqual([item["kind"] for item in self.world.outbox()], ["receipt"])
         self.assertEqual(self.world.home.replies, {})
         self.assertEqual(owed(self.world.seat, self.world.journal), ["m-1"])
+
+    def test_a_reply_to_an_id_this_seat_never_held_is_refused_and_the_chat_that_arrives_later_is_delivered(
+        self,
+    ) -> None:
+        self.start_turn("m-1")
+        before = self.world.lines()
+        with self.assertRaisesRegex(SeatError, "unknown_chat_id: m-never-arrived is not a Captain message"):
+            self.send(to=["m-1", "m-never-arrived"])
+        self.assertEqual(self.world.lines(), before)
+        self.assertEqual(self.world.outbox(), [])
+        self.assertEqual(self.world.home.replies, {})
+        self.assertEqual(owed(self.world.seat, self.world.journal), ["m-1"])
+        self.world.post()
+        self.world.stop()
+        self.world.home.captain_sends("m-never-arrived")
+        waiter = self.world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
+        self.assertEqual(self.world.spool_ids(), ["m-1", "m-never-arrived"])
+        self.assertEqual([row["id"] for row in offered_rows(self.world.pre())], ["m-never-arrived"])
+        self.assertEqual(self.send(to=["m-never-arrived"]), ("m-never-arrived",))
+
+    def test_a_chat_this_seat_already_read_or_answered_can_still_be_named_after_it_left_the_spool(self) -> None:
+        self.start_turn("m-1")
+        self.world.post()
+        self.assertEqual(self.send(to=["m-1"]), ("m-1",))
+        self.assertEqual(self.world.spool_ids(), [])
+        self.assertEqual(self.send(to=["m-1"], client_id="c-2"), ("m-1",))
+
+    def test_a_reused_client_id_with_other_contents_is_refused_before_anything_is_written(self) -> None:
+        world = self.world
+        self.start_turn("m-1", "m-2")
+        world.home.down = True
+        self.assertEqual(self.send(to=["m-1"]), ("m-1",))
+        before = world.lines()
+        for body, to in (("another body", ["m-1"]), ("ok", ["m-2"]), ("ok", ["m-1", "m-2"]), ("another body", None)):
+            with self.subTest(body=body, to=to), self.assertRaisesRegex(SeatError, "client_id_conflict"):
+                reply(world.seat, world.journal, world.home, body, to, "c-1", 2)
+        self.assertEqual(world.lines(), before)
+        self.assertEqual([item["id"] for item in world.outbox()], ["reply-c-1"])
+        self.assertEqual(len(world.seat.list_outbox().shadowed), 0)
+        self.assertEqual(owed(world.seat, world.journal), ["m-2"])
+        self.assertEqual(world.spool_ids(), ["m-2", "n-1"])
+        world.home.down = False
+        self.assertIs(world.waiter().acquire(), Arm.ARMED)
+        world.waiters[-1].step()
+        self.assertEqual(world.home.replies["c-1"]["answers"], ["m-1"])
+        self.assertEqual(world.home.owed, set())
+
+    def test_the_same_reply_sent_again_under_its_client_id_is_replayed_and_stored_once(self) -> None:
+        world = self.world
+        self.start_turn("m-1")
+        world.home.down = True
+        first = reply(world.seat, world.journal, world.home, "ok", ["m-1"], "c-1", 1)
+        before = world.lines()
+        again = reply(world.seat, world.journal, world.home, "ok", ["m-1"], "c-1", 2)
+        self.assertEqual((again.answers, again.flushed), (first.answers, False))
+        self.assertEqual(world.lines(), before)
+        self.assertEqual([item["at_unix"] for item in world.outbox()], [1])
+        world.home.down = False
+        sent = reply(world.seat, world.journal, world.home, "ok", None, "c-1", 3)
+        self.assertEqual((sent.answers, sent.flushed), (("m-1",), True))
+        self.assertEqual(world.outbox(), [])
+        self.assertEqual((list(world.home.replies), world.home.sends), (["c-1"], 3))
+        late = reply(world.seat, world.journal, world.home, "ok", ["m-1"], "c-1", 4)
+        self.assertEqual((late.answers, late.flushed), (("m-1",), True))
+        self.assertEqual((world.outbox(), world.home.sends), ([], 3))
+        self.assertEqual(world.lines(), before)
+        with self.assertRaisesRegex(SeatError, "client_id_conflict"):
+            reply(world.seat, world.journal, world.home, "changed", ["m-1"], "c-1", 5)
+
+    def test_a_client_id_whose_reply_left_only_answer_lines_is_refused_because_its_contents_are_unknown(self) -> None:
+        world = self.world
+        self.start_turn("m-1")
+        world.journal.append("answer", 1, "m-1", "c-1")
+        before = world.lines()
+        with self.assertRaisesRegex(SeatError, "client_id_conflict"):
+            self.send(to=["m-1"])
+        self.assertEqual(world.lines(), before)
+        self.assertEqual(world.outbox(), [])
+
+
+class PoisonEnvelopeTest(HookCase):
+    POISON = (
+        b'{"format":"seat-chat/1","id":"m-poison","kind":"captain_chat",'
+        b'"sender":"captain","sent_at_unix":1,"text":"half \\ud83d pair"}'
+    )
+
+    def test_an_envelope_with_a_lone_surrogate_in_a_value_or_a_key_is_not_an_envelope(self) -> None:
+        self.assertIsNone(parse_envelope(self.POISON))
+        self.assertIsNone(parse_envelope(self.POISON.replace(b'"half \\ud83d pair"', b'"x","quote":{"\\udfff":1}')))
+        whole = self.POISON.replace(b"\\ud83d", b"\\ud83d\\udea2")
+        parsed = parse_envelope(whole)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.text, "half \U0001f6a2 pair")
+
+    def test_a_poison_spool_file_is_counted_invalid_and_its_siblings_are_still_offered_and_read(self) -> None:
+        world = self.world
+        world.session_start()
+        (world.seat.spool / "1-1-poison.json").write_bytes(self.POISON)
+        world.chat("m-1")
+        world.notice("n-1")
+        self.assertEqual([row["id"] for row in offered_rows(world.pre())], ["m-1", "n-1"])
+        world.post()
+        world.stop()
+        self.assertEqual(world.lines()[-3:], ["read 1 m-1", "done 1 n-1", "turn_close 1 t1-1"])
+        status = seat_status(world.seat, world.journal, world.table, 0.0)
+        self.assertEqual(status["spool"], {"invalid": 1, "pending": 0, "total": 1, "urgent": 0})
+
+    def test_a_poison_chat_from_the_home_store_is_skipped_and_the_chat_after_it_is_published(self) -> None:
+        world = self.world
+        world.session_start()
+        world.home.messages["m-poison"] = json.loads(self.POISON)
+        world.home.receipts["m-poison"] = "sent"
+        world.home.captain_sends("m-2")
+        waiter = world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        self.assertIs(waiter.step(), Step.WAKE)
+        self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
+        self.assertEqual(world.spool_ids(), ["m-2"])
+        self.assertEqual(world.seat.list_spool().invalid, 0)
+        self.assertEqual(world.outbox(), [])
+        self.assertEqual((world.home.receipts["m-2"], world.home.receipts["m-poison"]), ("delivered", "sent"))
+
+    def test_a_transcript_path_that_cannot_be_a_file_name_confirms_nothing_and_raises_nothing(self) -> None:
+        world = self.world
+        world.session_start()
+        world.chat("m-1")
+        world.pre()
+        for path in ("\ud800", "bad\x00name"):
+            with self.subTest(path=path):
+                self.assertEqual(run_hook("PostInvocation", world.context(), {"transcriptPath": path}), {})
+        self.assertNotIn("read 1 m-1", world.lines())
 
 
 class FailedOfferWakeTest(HookCase):

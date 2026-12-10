@@ -658,6 +658,20 @@ class TamperedCopies(unittest.TestCase):
                 (((("format",), "chat-seen/1"),), ["bad value for format"]),
             ),
         )
+        longest = "m" * 128
+        for state in ("delivered", "read"):
+            with self.subTest(longest_id_state=state):
+                self.rewrite(
+                    "chat-receipt-1.json",
+                    (((state, "msg_id"), longest), ((state, "id"), f"receipt-{state}-{longest}")),
+                )
+                self.assert_golden([])
+        too_long = "m" * 129
+        self.rewrite(
+            "chat-receipt-1.json",
+            ((("read", "msg_id"), too_long), (("read", "id"), f"receipt-read-{too_long}")),
+        )
+        self.assert_golden(["chat-receipt-1.json: bad value for read"])
         terminal = real("answer-receipt-1.json")["terminal_states"]
         self.assert_golden_cases(
             "answer-receipt-1.json",

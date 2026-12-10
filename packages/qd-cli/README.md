@@ -69,7 +69,7 @@ uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/tes
 python3 -B packages/qd-cli/tests/live_herdr_smoke.py --check
 ```
 
-The first runs the unit tests and the fault suite (300 seeded trials per attack). The second runs the property tests, 120 examples each unless `QD_HYPOTHESIS_MAX_EXAMPLES` gives another whole number of 1 or more; without `hypothesis` they are skipped, and `QD_REQUIRE_HYPOTHESIS=1` turns that skip into a failure. The third is the offline self-test of the live harness. Its live mode, `--runtime agy` or `--runtime stronk-omp`, starts real agents in a scratch Herdr session and costs model calls.
+The first runs the unit tests and the fault suite (300 seeded trials per attack). The second runs the property tests, 120 examples each unless `QD_HYPOTHESIS_MAX_EXAMPLES` gives another whole number of 1 or more; without `hypothesis` they are skipped, and `QD_REQUIRE_HYPOTHESIS=1` turns that skip into a failure. The third is the offline self-test of the live harness. Its live mode, `--runtime agy` or `--runtime stronk-omp`, starts real agents in a scratch Herdr session and costs model calls. `--trials N` (a whole number of 1 or more, default 1) repeats the live run `N` times per runtime, each in a scratch Herdr session of its own, and prints one `trial_result` line per trial and one `runtime_summary` line per runtime. The harness never types into a pane, so the composer draft it expects is the empty one; it compares the whole draft, every line, byte for byte, at each capture.
 
 `bin/qd` never writes bytecode, so running it leaves no `__pycache__` in the checkout.
 

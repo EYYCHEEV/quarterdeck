@@ -1,7 +1,9 @@
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 
-from qd_cli.contracts import ID_PATTERN, validate_seat_notice
+from qd_cli.contracts import ID_PATTERN, canonical_json, validate_seat_notice
 
 CHAT_FORMAT = "seat-chat/1"
 NOTICE_FORMAT = "seat-notice/1"
@@ -18,6 +20,7 @@ CHAT_REQUIRED = frozenset({"format", "id", "kind", "sender", "sent_at_unix", "te
 CHAT_OPTIONAL = frozenset({"attachments", "quote"})
 RECEIPT_KEYS = frozenset({"at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"})
 REPLY_KEYS = frozenset({"answers", "at_unix", "body", "client_id", "format", "gen", "id", "kind", "seat_id"})
+LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class Envelope:
     client_id: str = ""
     answers: tuple[str, ...] = ()
     gen: int = 0
+    seat_id: str = ""
 
 
 def is_token(value: object) -> bool:
@@ -41,6 +45,16 @@ def is_token(value: object) -> bool:
 
 def is_int(value: object) -> bool:
     return type(value) is int
+
+
+def encodable(value: object) -> bool:
+    if isinstance(value, str):
+        return value.isascii() or LONE_SURROGATE.search(value) is None
+    if isinstance(value, dict):
+        return all(encodable(key) and encodable(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(encodable(item) for item in value)
+    return True
 
 
 def validate_chat(value: object) -> list[str]:
@@ -92,10 +106,10 @@ def validate_reply(value: object) -> list[str]:
         problems.append("answers must be a list of safe tokens")
     if not is_token(value["client_id"]) or not is_token(value["seat_id"]):
         problems.append("client_id and seat_id must be safe tokens")
-    if value["id"] != f"reply-{value['client_id']}":
+    if value["id"] != reply_id(str(value["client_id"])):
         problems.append("id does not name the client id")
-    if not isinstance(value["body"], str):
-        problems.append("body must be a string")
+    if not isinstance(value["body"], str) or not value["body"]:
+        problems.append("body must be a non-empty string")
     if not is_int(value["gen"]) or not is_int(value["at_unix"]):
         problems.append("gen and at_unix must be integers")
     return problems
@@ -112,6 +126,8 @@ def int_of(raw: dict[str, object], key: str) -> int:
 
 
 def envelope_from(raw: dict[str, object]) -> Envelope | None:
+    if not encodable(raw):
+        return None
     kind = raw.get("kind")
     identity = text_of(raw, "id")
     if kind == KIND_NOTICE and not validate_seat_notice(raw):
@@ -141,6 +157,7 @@ def envelope_from(raw: dict[str, object]) -> Envelope | None:
             client_id=text_of(raw, "client_id"),
             answers=listed,
             gen=int_of(raw, "gen"),
+            seat_id=text_of(raw, "seat_id"),
         )
     return None
 
@@ -205,6 +222,14 @@ def receipt_envelope(state: str, msg_id: str, seat_id: str, gen: int, at_unix: i
     }
 
 
+def reply_id(client_id: str) -> str:
+    return f"reply-{client_id}"
+
+
+def reply_digest(body: str, seat_id: str) -> str:
+    return hashlib.sha256(canonical_json({"body": body, "seat_id": seat_id}).encode("utf-8")).hexdigest()
+
+
 def reply_envelope(
     body: str,
     client_id: str,
@@ -220,7 +245,7 @@ def reply_envelope(
         "client_id": client_id,
         "format": REPLY_FORMAT,
         "gen": gen,
-        "id": f"reply-{client_id}",
+        "id": reply_id(client_id),
         "kind": KIND_REPLY,
         "seat_id": seat_id,
     }

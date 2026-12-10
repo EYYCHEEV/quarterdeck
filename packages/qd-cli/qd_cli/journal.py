@@ -15,6 +15,7 @@ FENCE = "fence"
 READ = "read"
 DONE = "done"
 ANSWER = "answer"
+REPLY = "reply"
 ARITY = {
     TURN_OPEN: 2,
     TURN_CLOSE: 2,
@@ -25,6 +26,7 @@ ARITY = {
     READ: 2,
     DONE: 2,
     ANSWER: 3,
+    REPLY: 3,
 }
 MAX_FENCES = 3
 TORN_SEAL = " ~\n"
@@ -54,6 +56,7 @@ class JournalState:
     read: set[tuple[int, str]] = field(default_factory=set)
     done: set[str] = field(default_factory=set)
     answered: dict[str, set[str]] = field(default_factory=dict)
+    replies: dict[str, str] = field(default_factory=dict)
 
     def apply(self, verb: str, gen: int, args: list[str]) -> None:
         if verb == TURN_OPEN:
@@ -76,12 +79,25 @@ class JournalState:
             self.done.add(args[0])
         elif verb == ANSWER:
             self.answered.setdefault(args[0], set()).add(args[1])
+        elif verb == REPLY:
+            self.replies.setdefault(args[0], args[1])
 
     def offered_in(self, gen: int) -> set[str]:
         return {offer.msg_id for offer in self.offers if offer.gen == gen}
 
     def read_in(self, gen: int) -> set[str]:
         return {msg_id for read_gen, msg_id in self.read if read_gen == gen}
+
+    def used_invocations(self, gen: int) -> set[str]:
+        offered = {offer.inv_id for offer in self.offers if offer.gen == gen}
+        ended = {inv_id for ended_gen, inv_id in self.completed | self.failed if ended_gen == gen}
+        return offered | ended
+
+    def known_chats(self) -> set[str]:
+        return set(self.answered) | {msg_id for _, msg_id in self.read}
+
+    def answers_of(self, client_id: str) -> set[str]:
+        return {msg_id for msg_id, clients in self.answered.items() if client_id in clients}
 
     def finished(self, offer: Offer) -> bool:
         return (offer.gen, offer.msg_id) in self.read or offer.msg_id in self.done or offer.msg_id in self.answered

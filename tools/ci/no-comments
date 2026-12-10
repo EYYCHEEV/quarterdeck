@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tokenize
 
+Finding = tuple[str, int, str]
+
 HASH = chr(35)
 SCRIPT_SHEBANGS = (HASH + "!/usr/bin/env python3", HASH + "!/usr/bin/python3")
 TS_FAMILY = {".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".mts", ".cts"}
@@ -21,7 +23,9 @@ JSX_FAMILY = {".tsx", ".jsx"}
 CODE, TEMPLATE, TAG, ANGLES, CLOSING_TAG, CHILDREN = "code", "template", "tag", "angles", "closing tag", "children"
 COMMENT_OPENERS = ("//", "/*")
 COMMENT = r"//[^\n]*|/\*.*?(?:\*/|\Z)"
-CODE_TOKEN = re.compile(r"\s+|" + COMMENT + r"|\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?|\+\+|--|\.?[\w$]+|.", re.DOTALL)
+CODE_TOKEN = re.compile(
+    r"\s+|" + COMMENT + r"|\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?|\+\+|--|\.?[\w$]+|.", re.DOTALL
+)
 REGEX_LITERAL = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\\n\[])+/[\w$]*")
 TEMPLATE_TEXT = re.compile(r"(?:\\.|[^`\\$]|\$(?!\{))*", re.DOTALL)
 TAG_TOKEN = re.compile(r"\s+|" + COMMENT + r"|\"[^\"]*\"?|'[^']*'?|=>|[^\s/\"'{}<>=]+|.", re.DOTALL)
@@ -31,46 +35,77 @@ JSX_OPEN = re.compile(r"<(?:>|[A-Za-z_$][\w$.:-]*(?![\w$.:-])(?!" + GENERIC_SIGN
 JSX_CLOSE = re.compile(r"<(?:\s|" + COMMENT + r")*/", re.DOTALL)
 VALUE_ENDERS = frozenset(")]")
 STEPPERS = frozenset(("++", "--"))
-EXPRESSION_KEYWORDS = frozenset("return typeof instanceof in of new delete void throw case do else yield await default".split())
+LINE_BREAKS = frozenset("\n\r\u2028\u2029")
+EXPRESSION_KEYWORDS = frozenset(
+    (
+        "return",
+        "typeof",
+        "instanceof",
+        "in",
+        "of",
+        "new",
+        "delete",
+        "void",
+        "throw",
+        "case",
+        "do",
+        "else",
+        "yield",
+        "await",
+        "default",
+    )
+)
 
 
-def tracked_files(root):
+def tracked_files(root: pathlib.Path) -> list[str]:
     listed = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True)
     names = [name for name in listed.stdout.decode("utf-8").split("\0") if name]
     return [name for name in names if (root / name).is_file() and not (root / name).is_symlink()]
 
 
-def read_text(path):
+def read_text(path: pathlib.Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return None
 
 
-def python_findings(name, source):
-    found = []
+def python_findings(name: str, source: str) -> list[Finding]:
+    found: list[Finding] = []
     try:
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.COMMENT and not (token.start[0] == 1 and token.string.startswith(HASH + "!")):
-                found.append((name, token.start[0], "comment"))
+        found.extend(
+            (name, token.start[0], "comment")
+            for token in tokenize.generate_tokens(io.StringIO(source).readline)
+            if token.type == tokenize.COMMENT and not (token.start[0] == 1 and token.string.startswith(HASH + "!"))
+        )
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 first = node.body[0] if node.body else None
-                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
                     found.append((name, first.lineno, "docstring"))
     except (SyntaxError, tokenize.TokenError):
         found.append((name, 1, "unparsable"))
     return found
 
 
-def line_of(source, index):
+def line_of(source: str, index: int) -> int:
     return source.count("\n", 0, index) + 1
 
 
-def ts_findings(name, source):
+def match_at(pattern: re.Pattern[str], source: str, index: int) -> re.Match[str]:
+    matched = pattern.match(source, index)
+    assert matched is not None
+    return matched
+
+
+def ts_findings(name: str, source: str) -> list[Finding]:
     path = pathlib.PurePosixPath(name)
     jsx = path.suffix.lower() in JSX_FAMILY
-    found = []
+    found: list[Finding] = []
     size = len(source)
     index = 0
     if source.startswith(HASH):
@@ -80,10 +115,11 @@ def ts_findings(name, source):
         index = size if first_line_end == -1 else first_line_end
     frames = [(CODE, index)]
     expression_next = True
+    value_end = -1
     while index < size:
         kind, opened = frames[-1]
         if kind == CODE:
-            text = CODE_TOKEN.match(source, index).group()
+            text = match_at(CODE_TOKEN, source, index).group()
             if text.startswith(COMMENT_OPENERS):
                 found.append((name, line_of(source, index), "comment"))
             elif text == "`":
@@ -101,15 +137,26 @@ def ts_findings(name, source):
                 expression_next = literal is None
             elif text == "<" and jsx and expression_next and JSX_OPEN.match(source, index):
                 frames.append((TAG, index))
+            elif text == "!":
+                if value_end == index:
+                    value_end = index + 1
+                else:
+                    expression_next = True
             elif text[0] in "\"'" or text in VALUE_ENDERS:
                 expression_next = False
+                value_end = index + len(text)
             elif text[-1].isalnum() or text[-1] in "_$":
                 expression_next = text in EXPRESSION_KEYWORDS
-            elif not text.isspace() and text not in STEPPERS:
+                if not expression_next:
+                    value_end = index + len(text)
+            elif text.isspace():
+                if value_end == index and LINE_BREAKS.isdisjoint(text):
+                    value_end = index + len(text)
+            elif text not in STEPPERS:
                 expression_next = True
             index += len(text)
         elif kind == TEMPLATE:
-            index = TEMPLATE_TEXT.match(source, index).end()
+            index = match_at(TEMPLATE_TEXT, source, index).end()
             if source.startswith("${", index):
                 frames.append((CODE, index))
                 expression_next = True
@@ -118,10 +165,11 @@ def ts_findings(name, source):
                 frames.pop()
                 expression_next = False
                 index += 1
+                value_end = index
             else:
                 index = size
         elif kind in (TAG, ANGLES, CLOSING_TAG):
-            text = TAG_TOKEN.match(source, index).group()
+            text = match_at(TAG_TOKEN, source, index).group()
             if text.startswith(COMMENT_OPENERS):
                 found.append((name, line_of(source, index), "comment"))
             elif text == "{":
@@ -140,7 +188,7 @@ def ts_findings(name, source):
                     frames.append((CHILDREN, opened))
             index += len(text)
         else:
-            index = CHILDREN_TEXT.match(source, index).end()
+            index = match_at(CHILDREN_TEXT, source, index).end()
             if source.startswith("{", index):
                 frames.append((CODE, index))
                 expression_next = True
@@ -155,8 +203,8 @@ def ts_findings(name, source):
     return found
 
 
-def style_findings(name, source):
-    found = []
+def style_findings(name: str, source: str) -> list[Finding]:
+    found: list[Finding] = []
     index = 0
     while index < len(source):
         char = source[index]
@@ -174,12 +222,12 @@ def style_findings(name, source):
     return found
 
 
-def html_findings(name, source):
+def html_findings(name: str, source: str) -> list[Finding]:
     return [(name, source.count("\n", 0, match.start()) + 1, "comment") for match in re.finditer(r"<!--", source)]
 
 
-def hash_line_findings(name, source, allow_shebang):
-    found = []
+def hash_line_findings(name: str, source: str, allow_shebang: bool) -> list[Finding]:
+    found: list[Finding] = []
     for number, line in enumerate(source.splitlines(), 1):
         if allow_shebang and number == 1 and line.startswith(HASH + "!"):
             continue
@@ -188,7 +236,7 @@ def hash_line_findings(name, source, allow_shebang):
     return found
 
 
-def findings_for(name, source):
+def findings_for(name: str, source: str) -> list[Finding]:
     suffix = pathlib.PurePosixPath(name).suffix.lower()
     first = source.splitlines()[0] if source else ""
     if suffix == ".py" or first.startswith(SCRIPT_SHEBANGS):
@@ -206,9 +254,9 @@ def findings_for(name, source):
     return []
 
 
-def main():
+def main() -> int:
     root = pathlib.Path(os.environ.get("NO_COMMENTS_ROOT") or ".").resolve()
-    found = []
+    found: list[Finding] = []
     scanned = 0
     for name in tracked_files(root):
         source = read_text(root / name)

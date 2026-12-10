@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from types import FrameType
 
 from qd_cli import VERSION
-from qd_cli.contracts import CONTRACT_FILES, ID_PATTERN, canonical_json, default_contracts_dir, verify_contracts
+from qd_cli.contracts import CONTRACT_FILES, ID_PATTERN, default_contracts_dir, verify_contracts
 from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, chat_envelope, envelope_from, notice_envelope
 from qd_cli.home import home_from
 from qd_cli.hooks import HOOKS, HookContext, run_hook
@@ -26,7 +26,7 @@ DEFAULT_LEDGER = "00000000-0000-4000-8000-000000000000"
 
 
 def emit(value: object) -> None:
-    sys.stdout.write(canonical_json(value) + "\n")
+    sys.stdout.write(json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 

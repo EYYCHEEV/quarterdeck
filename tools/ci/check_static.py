@@ -11,8 +11,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUFF = ("uvx", "ruff==0.17.6")
 MYPY = ("uvx", "mypy==2.4.1")
 VULTURE = ("uvx", "vulture==2.16")
-LINT_TARGETS = ("packages/qd-cli", "tools/ci/check_static.py")
-TYPE_TARGETS = ("packages/qd-cli/qd_cli", "tools/ci/check_static.py")
+SCRIPTS = ("tools/ci/check_static.py", "tools/ci/no-comments", "omp-quarterdeck/lock-holder.py")
+LINT_TARGETS = ("packages/qd-cli", *SCRIPTS)
+TYPE_TARGETS = ("packages/qd-cli/qd_cli", *SCRIPTS)
 CONTRACTS_DIR = "apps/server/api/contracts-v1"
 TLC_RUNNER_ENV = "QD_TLC_RUNNER"
 TLC_RUNNER = "/data/poweruser/tools/tla/run-tlc"
@@ -132,11 +133,19 @@ CHECKS = (
 )
 
 
-def selected(args: argparse.Namespace) -> list[Check]:
+def selected(args: argparse.Namespace) -> tuple[list[Check], dict[str, str]]:
     named = [check for check in CHECKS if getattr(args, check.flag.replace("-", "_"))]
     if named and not args.all:
-        return named
-    return [check for check in CHECKS if check.flag != "tlc" or args.tlc or pathlib.Path(tlc_runner()).exists()]
+        return named, {}
+    runner = tlc_runner()
+    if args.tlc or pathlib.Path(runner).exists():
+        return list(CHECKS), {}
+    reason = f"the TLC runner {runner} does not exist; set {TLC_RUNNER_ENV} to one, or name --tlc to fail without it"
+    return [check for check in CHECKS if check.flag != "tlc"], {"tlc": reason}
+
+
+def listed(flags: Sequence[str]) -> str:
+    return " ".join(flags) or "none"
 
 
 def parse(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -151,16 +160,23 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse(argv)
     root = args.root.resolve()
+    checks, skipped = selected(args)
+    for flag, reason in skipped.items():
+        print(f"check_static: {flag}: SKIP ({reason})", flush=True)
+    passed = []
     failed = []
-    checks = selected(args)
     for check in checks:
         outcome = check.run(root)
         verdict = "ok" if outcome.code == 0 else f"FAIL (exit {outcome.code})"
         print(f"check_static: {check.flag}: {verdict}", flush=True)
-        if outcome.code != 0:
+        if outcome.code == 0:
+            passed.append(check.flag)
+        else:
             failed.append(check.flag)
             print(outcome.output.rstrip(), flush=True)
-    print(f"check_static: {len(checks) - len(failed)} passed, {len(failed)} failed", flush=True)
+    counts = f"{len(passed)} passed, {len(failed)} failed, {len(skipped)} skipped"
+    groups = f"passed: {listed(passed)}; failed: {listed(failed)}; skipped: {listed(list(skipped))}"
+    print(f"check_static: {counts}; {groups}", flush=True)
     return 1 if failed else 0
 
 

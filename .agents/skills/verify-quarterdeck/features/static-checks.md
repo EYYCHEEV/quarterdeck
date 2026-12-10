@@ -20,7 +20,7 @@ qd contracts verify
 sha256sum apps/server/api/contracts-v1/seat-dir-1.json apps/server/api/contracts-v1/seat-notice-1.json
 ```
 
-Proof of a clean tree: `check_static: 7 passed, 0 failed` and `contracts: 0 problem(s) in 8 contract files`. Proof that a check bites: copy `pyproject.toml`, `tools/ci`, `packages/qd-cli` and `apps/server/api/contracts-v1` to a temp folder, run `git init` and `git add --all` there, plant one bad example, and run that copy's `tools/ci/check_static.py` with the matching flag. It must print `check_static: <flag>: FAIL` and exit `1`. `packages/qd-cli/tests/test_static_guards.py` holds a working example of each plant.
+Proof of a clean tree: a last line that starts `check_static: 7 passed, 0 failed, 0 skipped` and then names each check, and `contracts: 0 problem(s) in 8 contract files`. With `--all` on a machine with no TLC runner the same line says `1 skipped` and names `tlc`, after a `check_static: tlc: SKIP (<reason>)` line; `--tlc` named on its own fails there. Proof that a check bites: copy `pyproject.toml`, `tools/ci`, `packages/qd-cli`, `omp-quarterdeck/lock-holder.py` and `apps/server/api/contracts-v1` to a temp folder, run `git init` and `git add --all` there, plant one bad example, and run that copy's `tools/ci/check_static.py` with the matching flag. It must print `check_static: <flag>: FAIL` and exit `1`. `packages/qd-cli/tests/test_static_guards.py` holds a working example of each plant.
 
 ## Gotchas
 

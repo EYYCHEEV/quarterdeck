@@ -104,6 +104,13 @@ class NoCommentsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("tool:2 comment", result.stdout)
 
+    def test_python_comments_before_a_tokenizer_error_are_still_reported(self):
+        with TempRepo() as repo:
+            repo.add("a.py", "x = 1  " + HASH + " note\ny = (\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.py:1 comment", "a.py:1 unparsable"])
+
     def test_module_and_commonjs_typescript_comments_fail(self):
         with TempRepo() as repo:
             repo.add("a.mts", "const a = 1;\n// note\n")
@@ -144,6 +151,34 @@ class NoCommentsTest(unittest.TestCase):
             repo.add("a.ts", "\n".join(lines) + "\n")
             result = self.run_check(repo)
             self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:8 comment"])
+
+    def test_a_typescript_non_null_assertion_before_a_division_does_not_hide_a_comment(self):
+        with TempRepo() as repo:
+            repo.add("a.ts", "const half = width! / 2 // note\n")
+            repo.add("b.ts", "const half = width! / 2; const q = items[0]! / call()! / 3;\n")
+            repo.add("c.ts", "const ok = !/a\\/\\/b/.test(x);\n")
+            repo.add("d.ts", "const ok = !/a/.test(x) // note\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:1 comment", "d.ts:1 comment"])
+
+    def test_a_typescript_exclamation_mark_is_postfix_only_directly_after_a_value_on_the_same_line(self):
+        lines = [
+            "const a = names[\"n\"]! / 2 // note",
+            "const b = `x`! / 2 // note",
+            "const c = \"s\"! / 2 // note",
+            "const d = width!! / 2 // note",
+            "let ready!: boolean;",
+            "const e = width",
+            "!/x\\/\\/y/.test(e);",
+            "if (ready) { } !/q\\/\\/r/.test(e);",
+            "const f = width !== /z\\/\\/z/.test(e);",
+            "const g = ready && !/k\\/\\/k/.test(e) || typeof !/m\\/\\/m/.test(e);",
+        ]
+        with TempRepo() as repo:
+            repo.add("a.ts", "\n".join(lines) + "\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.stdout.splitlines()[:-1], [f"a.ts:{line} comment" for line in (1, 2, 3, 4)])
 
     def test_jsx_text_is_not_a_comment_and_a_comment_in_a_jsx_expression_or_tag_is(self):
         lines = [
@@ -352,6 +387,7 @@ HOOK_CHECKOUT = (
     "tools/ci/gitleaks.toml",
     "packages/qd-cli/qd_cli",
     "packages/qd-cli/bin",
+    "omp-quarterdeck/lock-holder.py",
     "apps/server/api/contracts-v1",
     ".githooks/pre-commit",
 )

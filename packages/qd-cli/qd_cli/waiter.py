@@ -189,7 +189,7 @@ class Waiter:
         if flush_outbox(self.seat, self.journal, self.home.send):
             self.send_backoff.succeed()
         else:
-            self.send_backoff.fail(now)
+            self.send_backoff.fail(self.clock.monotonic())
 
     def queue_delivered(self, msg_id: str, queued: set[str]) -> None:
         self.acked.add(msg_id)
@@ -203,7 +203,7 @@ class Waiter:
         try:
             fetched = self.home.fetch()
         except HomeStoreError:
-            self.fetch_backoff.fail(now)
+            self.fetch_backoff.fail(self.clock.monotonic())
             return False
         self.fetch_backoff.succeed()
         if not fetched:

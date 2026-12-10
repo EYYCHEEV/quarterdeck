@@ -97,7 +97,11 @@ class Sim:
 
     def seen_by_model(self) -> set[str]:
         present = transcript_invocations(str(self.world.transcript))
-        return {offer.msg_id for offer in self.world.journal.load().offers if (offer.gen, offer.inv_id) in present}
+        return {
+            offer.msg_id
+            for offer in self.world.journal.load().offers
+            if offer.msg_id in present.get((offer.gen, offer.inv_id), ())
+        }
 
     def answer_owed(self) -> None:
         seen = self.seen_by_model()
@@ -179,7 +183,9 @@ class Sim:
             for client_id in clients:
                 case.assertIn(msg_id, replies.get(client_id, ()), f"answer {msg_id} without a durable reply")
         home_answers = {msg_id for item in world.home.replies.values() for msg_id in self.answers_of(item)}
-        confirmed = {offer.msg_id for offer in state.offers if (offer.gen, offer.inv_id) in present}
+        confirmed = {
+            offer.msg_id for offer in state.offers if offer.msg_id in present.get((offer.gen, offer.inv_id), ())
+        }
         for msg_id, history in world.home.history.items():
             case.assertEqual(history, sorted(history, key=support.RANK.__getitem__), f"receipt regressed for {msg_id}")
             if world.home.receipts[msg_id] == "read":
@@ -199,7 +205,7 @@ class Sim:
                 found.setdefault(item.envelope.client_id, []).extend(item.envelope.answers)
         return found
 
-    def check_journal_order(self, present: set[tuple[int, str]]) -> None:
+    def check_journal_order(self, present: dict[tuple[int, str], set[str]]) -> None:
         offers: dict[tuple[int, str], str] = {}
         completed: set[tuple[int, str]] = set()
         failed: set[tuple[int, str]] = set()
@@ -219,7 +225,8 @@ class Sim:
             elif verb in {READ, DONE} and args[0] not in self.manual:
                 inv_id = offers.get((gen, args[0]))
                 self.case.assertIsNotNone(inv_id, f"{line} without an offer in that gen")
-                self.case.assertIn((gen, inv_id), present, f"{line} without the handoff in the transcript")
+                handed = present.get((gen, str(inv_id)), ())
+                self.case.assertIn(args[0], handed, f"{line} without the handoff in the transcript")
                 self.case.assertIn((gen, inv_id), completed, f"{line} before its invocation completed normally")
                 self.case.assertNotIn((gen, inv_id), failed, f"{line} after its invocation failed")
                 if verb == DONE:

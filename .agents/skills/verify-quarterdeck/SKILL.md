@@ -78,7 +78,7 @@ For real agent runtimes there is `packages/qd-cli/tests/live_herdr_smoke.py`. Ru
 A proof is the exact command, its exit code, and the files the helper wrote. Keep these:
 
 - The evidence folder from `seat-journey.sh`: every hook reply, every status snapshot, the waiter output, and `journal.txt`.
-- The last line of each check, for example `check_static: 9 passed, 0 failed`, `Ran N tests`, `OK`, the `bun test` pass count, and TLC's `Model checking completed. No error has been found.`
+- The last line of each check, for example `check_static: 9 passed, 0 failed, 0 skipped; passed: ...`, `Ran N tests`, `OK`, the `bun test` pass count, and TLC's `Model checking completed. No error has been found.` A `check_static: tlc: SKIP (...)` line means the model was not checked on that machine; say so.
 - `git rev-parse HEAD` and `sha256sum apps/server/api/contracts-v1/*.json`.
 
 Proof standards for this repository:

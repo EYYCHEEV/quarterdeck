@@ -1,8 +1,8 @@
 from collections.abc import Callable, Container, Mapping
 
-from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, STATE_READ, Envelope, receipt_envelope
+from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, KIND_REPLY, STATE_READ, Envelope, receipt_envelope, reply_digest
 from qd_cli.home import HomeStoreError
-from qd_cli.journal import ANSWER, DONE, READ, Journal, JournalState
+from qd_cli.journal import ANSWER, DONE, READ, REPLY, Journal, JournalState
 from qd_cli.seat_dir import DirView, Published, SeatDir
 
 Send = Callable[[Mapping[str, object]], None]
@@ -38,6 +38,10 @@ def owed_ids(view: DirView, state: JournalState) -> list[str]:
 
 
 def record_reply_answers(journal: Journal, state: JournalState, reply: Envelope) -> None:
+    if reply.kind != KIND_REPLY:
+        return
+    if reply.client_id not in state.replies:
+        record(journal, state, REPLY, reply.gen, reply.client_id, reply_digest(reply.text, reply.seat_id))
     for msg_id in reply.answers:
         if reply.client_id not in state.answered.get(msg_id, set()):
             record(journal, state, ANSWER, reply.gen, msg_id, reply.client_id)
@@ -45,8 +49,7 @@ def record_reply_answers(journal: Journal, state: JournalState, reply: Envelope)
 
 def recover_answers(seat: SeatDir, journal: Journal, state: JournalState) -> None:
     for item in seat.list_outbox().items:
-        if item.envelope.answers:
-            record_reply_answers(journal, state, item.envelope)
+        record_reply_answers(journal, state, item.envelope)
 
 
 def flush_outbox(seat: SeatDir, journal: Journal, send: Send, only: Container[str] | None = None) -> bool:

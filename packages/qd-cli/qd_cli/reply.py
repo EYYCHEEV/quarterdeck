@@ -1,10 +1,22 @@
 from dataclasses import dataclass
 
 from qd_cli.delivery import finish_offer, flush_outbox, gc_spool, owed_ids, record, recover_answers
-from qd_cli.envelope import KIND_CHAT, KIND_NOTICE, STATE_READ, receipt_id, reply_envelope
+from qd_cli.envelope import (
+    KIND_CHAT,
+    KIND_NOTICE,
+    STATE_READ,
+    encodable,
+    receipt_id,
+    reply_digest,
+    reply_envelope,
+    reply_id,
+)
 from qd_cli.home import INLINE_FLUSH_S, HomeStore, send_within
-from qd_cli.journal import ANSWER, Journal, JournalState
+from qd_cli.journal import ANSWER, REPLY, Journal, JournalState
 from qd_cli.seat_dir import DirView, SeatDir, SeatError
+
+CLIENT_ID_CONFLICT = "client_id_conflict"
+UNKNOWN_CHAT_ID = "unknown_chat_id"
 
 
 @dataclass(frozen=True)
@@ -29,7 +41,19 @@ def resolve_answers(candidates: list[str], to: list[str] | None, view: DirView, 
     named = sorted(notices.intersection(to))
     if named:
         raise SeatError(f"{', '.join(named)} is a fleet notice; a reply answers Captain messages only")
+    chats = {item.envelope.id for item in view.items if item.envelope.kind == KIND_CHAT} | state.known_chats()
+    unknown = [msg_id for msg_id in dict.fromkeys(to) if msg_id not in chats]
+    if unknown:
+        raise SeatError(f"{UNKNOWN_CHAT_ID}: {', '.join(unknown)} is not a Captain message this seat holds or has seen")
     return list(dict.fromkeys(to))
+
+
+def replayed_answers(state: JournalState, client_id: str, body: str, to: list[str] | None, seat_id: str) -> list[str]:
+    stored = state.answers_of(client_id)
+    same = state.replies.get(client_id) == reply_digest(body, seat_id) and (to is None or set(to) == stored)
+    if not same:
+        raise SeatError(f"{CLIENT_ID_CONFLICT}: client id {client_id} already names a reply with other contents")
+    return sorted(stored)
 
 
 def flush_inline(seat: SeatDir, journal: Journal, home: HomeStore, ids: set[str]) -> bool:
@@ -45,19 +69,24 @@ def reply(
     client_id: str,
     at_unix: int,
 ) -> ReplyResult:
+    if not body or not encodable(body):
+        raise SeatError("the reply needs a non-empty body of well-formed text")
     with seat.mutex():
         state = journal.load()
         recover_answers(seat, journal, state)
         gen = seat.read_gen()
         view = seat.list_spool()
         candidates = turn_candidates(state, gen, view)
-        answers = resolve_answers(candidates, to, view, state)
-        envelope = reply_envelope(body, client_id, answers, seat.seat_id, gen, at_unix)
-        seat.publish_outbox(envelope)
-        for msg_id in answers:
-            record(journal, state, ANSWER, gen, msg_id, client_id)
-        gc_spool(seat, state)
-    flushed = flush_inline(seat, journal, home, {str(envelope["id"])})
+        if client_id in state.replies or state.answers_of(client_id):
+            answers = replayed_answers(state, client_id, body, to, seat.seat_id)
+        else:
+            answers = resolve_answers(candidates, to, view, state)
+            seat.publish_outbox(reply_envelope(body, client_id, answers, seat.seat_id, gen, at_unix))
+            record(journal, state, REPLY, gen, client_id, reply_digest(body, seat.seat_id))
+            for msg_id in answers:
+                record(journal, state, ANSWER, gen, msg_id, client_id)
+            gc_spool(seat, state)
+    flushed = flush_inline(seat, journal, home, {reply_id(client_id)})
     return ReplyResult(client_id=client_id, answers=tuple(answers), candidates=tuple(candidates), flushed=flushed)
 
 

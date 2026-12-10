@@ -71,14 +71,14 @@ tools/ci/install-hooks.sh
 | Flag | What it runs |
 |---|---|
 | `--no-comments` | `python3 -B tools/ci/no-comments` |
-| `--lint` | `uvx ruff==0.17.6 check packages/qd-cli tools/ci/check_static.py` |
-| `--format` | `uvx ruff==0.17.6 format --check packages/qd-cli tools/ci/check_static.py` |
-| `--types` | `uvx mypy==2.4.1 --config-file pyproject.toml packages/qd-cli/qd_cli tools/ci/check_static.py` |
-| `--dead-code` | `uvx vulture==2.16 packages/qd-cli/qd_cli tools/ci/check_static.py --min-confidence 60` |
+| `--lint` | `uvx ruff==0.17.6 check packages/qd-cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
+| `--format` | `uvx ruff==0.17.6 format --check packages/qd-cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
+| `--types` | `uvx mypy==2.4.1 --config-file pyproject.toml packages/qd-cli/qd_cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py` |
+| `--dead-code` | `uvx vulture==2.16 packages/qd-cli/qd_cli tools/ci/check_static.py tools/ci/no-comments omp-quarterdeck/lock-holder.py --min-confidence 60` |
 | `--secrets` | `gitleaks detect --source . --no-git --config tools/ci/gitleaks.toml --ignore-gitleaks-allow --gitleaks-ignore-path <a path that does not exist> --redact --exit-code 1 --no-banner --verbose`. It fails before gitleaks runs if a `.gitleaksignore` file exists |
 | `--contracts` | The sha256 sums and golden vectors in `apps/server/api/contracts-v1` |
 | `--omp` | `bun test` in `omp-quarterdeck` |
-| `--tlc` | Both TLC runs below. `--all` includes it only where the runner exists |
+| `--tlc` | Both TLC runs below. Named, it fails where the runner does not exist. `--all` runs it only where the runner exists, and prints `check_static: tlc: SKIP (<reason>)` where it does not |
 
 `tools/ci/install-hooks.sh` turns on `.githooks/pre-commit`, which runs the first seven flags on every commit against an export of the staged index, so an unstaged fix or an untracked file does not change the result. Never silence a finding with `# noqa`, `# type: ignore` or a gitleaks allow marker; fix the code. The secrets check ignores allow markers anyway. After a contract file changes on purpose, regenerate `SHA256SUMS` with `(cd apps/server/api/contracts-v1 && LC_ALL=C sha256sum *.json > SHA256SUMS)` and say so in the pull request, because `seat-notice-1.json`, `seat-dir-1.json`, `fleet-1.json`, `card-resolve-1.json` and `queue-sort-vectors.json` are shared byte for byte with the `sfleet` repository.
 

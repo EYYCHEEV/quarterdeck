@@ -193,7 +193,7 @@ class HookCommandTest(CliCase):
         journal = (self.seat_dir / "journal").read_text(encoding="utf-8").splitlines()
         self.assertEqual(
             [line.split(" ")[0] for line in journal],
-            ["turn_open", "offer", "offer", "inv_ok", "read", "done", "answer", "turn_close"],
+            ["turn_open", "offer", "offer", "inv_ok", "read", "done", "reply", "answer", "turn_close"],
         )
         status = self.status()
         self.assertEqual(status["owed"], [])
@@ -414,6 +414,94 @@ class ArmCommandTest(CliCase):
         sent = [json.loads(path.read_text(encoding="utf-8")) for path in (self.home / "from-seat").glob("*.json")]
         self.assertEqual([(item["kind"], item["state"], item["msg_id"]) for item in sent], [("receipt", "read", "m-1")])
         self.assertEqual(self.status()["outbox"], {"receipts": 0, "replies": 0, "total": 0})
+
+    def test_reply_to_an_id_that_never_arrived_exits_two_and_the_chat_that_arrives_later_is_delivered(self) -> None:
+        for folder in ("to-seat", "from-seat"):
+            (self.home / folder).mkdir(parents=True)
+        refused = self.qd("reply", "--to", "m-never-arrived", "too early")
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+        self.assertIn("unknown_chat_id: m-never-arrived", refused.stderr)
+        self.assertEqual(self.status()["outbox"], {"receipts": 0, "replies": 0, "total": 0})
+        journal = self.seat_dir / "journal"
+        self.assertEqual(journal.read_text(encoding="utf-8") if journal.exists() else "", "")
+        message = {
+            "format": "seat-chat/1",
+            "id": "m-never-arrived",
+            "kind": "captain_chat",
+            "sender": "captain",
+            "sent_at_unix": 1,
+            "text": "here now",
+        }
+        (self.home / "to-seat" / "1-1-a.json").write_text(json.dumps(message), encoding="utf-8")
+        waiter = self.spawn_arm("--home-dir", str(self.home))
+        self.assertEqual(waiter.communicate(timeout=10), ("qd: 1 new (1 urgent)\n", ""))
+        self.assertEqual(self.ok("owed"), {"owed": ["m-never-arrived"]})
+        offered = json.dumps(self.hook("PreInvocation", invocationNum=0))
+        self.assertIn("m-never-arrived", offered)
+        self.assertIn("here now", offered)
+
+    def test_two_offline_replies_that_share_a_client_id_never_clear_the_second_debt(self) -> None:
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "x")
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-2", "--text", "y")
+        first = self.ok("reply", "--client-id", "c-shared", "--to", "m-1", "first answer")
+        self.assertEqual(first, {"answers": ["m-1"], "client_id": "c-shared", "flushed": False})
+        journal_after_first = (self.seat_dir / "journal").read_text(encoding="utf-8")
+        for other in (
+            ("--to", "m-2", "second answer"),
+            ("--to", "m-1", "second answer"),
+            ("--to", "m-2", "first answer"),
+        ):
+            with self.subTest(other=other):
+                second = self.qd("reply", "--client-id", "c-shared", *other)
+                self.assertEqual((second.returncode, second.stdout), (2, ""))
+                self.assertIn("client_id_conflict", second.stderr)
+        self.assertEqual((self.seat_dir / "journal").read_text(encoding="utf-8"), journal_after_first)
+        self.assertEqual(self.ok("owed"), {"owed": ["m-2"]})
+        self.assertEqual(self.status()["outbox"], {"receipts": 0, "replies": 1, "total": 1})
+        self.assertEqual(self.ok("reply", "--client-id", "c-shared", "--to", "m-1", "first answer"), first)
+        self.assertEqual(self.status()["outbox"], {"receipts": 0, "replies": 1, "total": 1})
+        (self.home / "from-seat").mkdir(parents=True)
+        replayed = self.ok("reply", "--client-id", "c-shared", "--home-dir", str(self.home), "first answer")
+        self.assertEqual(replayed, {"answers": ["m-1"], "client_id": "c-shared", "flushed": True})
+        sent = [json.loads(path.read_text(encoding="utf-8")) for path in (self.home / "from-seat").glob("*.json")]
+        self.assertEqual([(item["body"], item["answers"]) for item in sent], [("first answer", ["m-1"])])
+        self.assertEqual(self.ok("owed"), {"owed": ["m-2"]})
+        again = self.ok("reply", "--client-id", "c-shared", "--to", "m-1", "--home-dir", str(self.home), "first answer")
+        self.assertEqual(again, replayed)
+        self.assertEqual(len(list((self.home / "from-seat").glob("*.json"))), 1)
+
+    def test_a_reply_body_that_is_empty_or_not_well_formed_text_exits_two_and_writes_nothing(self) -> None:
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-1", "--text", "x")
+        for body in ("", b"\xff"):
+            with self.subTest(body=body):
+                command = [sys.executable, "-B", str(support.QD), "reply", "--to", "m-1", body]
+                done = subprocess.run(command, capture_output=True, env=self.env, check=False)
+                self.assertEqual((done.returncode, done.stdout), (2, b""))
+                self.assertIn(b"qd: the reply needs a non-empty body of well-formed text", done.stderr)
+        self.assertEqual(self.ok("owed"), {"owed": ["m-1"]})
+        self.assertEqual(self.status()["outbox"]["total"], 0)
+
+    def test_a_spool_envelope_with_a_lone_surrogate_is_counted_invalid_and_never_stops_a_hook(self) -> None:
+        self.ok("seat", "init")
+        poison = (
+            '{"format":"seat-chat/1","id":"m-poison","kind":"captain_chat",'
+            '"sender":"captain","sent_at_unix":1,"text":"cut \\ud83d here"}'
+        )
+        (self.seat_dir / "spool" / "1-1-poison.json").write_text(poison, encoding="ascii")
+        self.ok("seat", "enqueue", "--kind", "captain_chat", "--id", "m-good", "--text", "gr\u00fc\u00dfe \U0001f6a2")
+        done = self.qd(
+            "seat", "hook", "PreInvocation", stdin=json.dumps({"invocationNum": 0, "transcriptPath": "\udcff"})
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        unreadable = self.qd("seat", "hook", "PostInvocation", stdin='{"invocationNum":0,"transcriptPath":"\\ud800"}')
+        self.assertEqual((unreadable.returncode, unreadable.stdout, unreadable.stderr), (0, "{}\n", ""))
+        self.assertTrue(done.stdout.isascii(), done.stdout)
+        offered = json.loads(done.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("m-good", offered)
+        self.assertIn("gr\u00fc\u00dfe \U0001f6a2", offered)
+        self.assertNotIn("m-poison", offered)
+        self.assertEqual(self.status()["spool"], {"invalid": 1, "pending": 0, "total": 1, "urgent": 0})
+        self.assertEqual(self.ok("owed"), {"owed": ["m-good"]})
 
 
 if __name__ == "__main__":

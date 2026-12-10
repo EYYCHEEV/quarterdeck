@@ -8,7 +8,7 @@ import unittest
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
 import support
-from qd_cli.envelope import reply_envelope
+from qd_cli.envelope import reply_digest, reply_envelope
 from qd_cli.procinfo import Owner
 from qd_cli.seat_dir import LockMeta
 from qd_cli.waiter import ALREADY_ARMED, EXIT_BUSY, EXIT_OWNER_STALE, Arm, Step, Waiter, WaiterConfig
@@ -424,6 +424,26 @@ class HomeStoreTest(WaiterCase):
         self.assertIn(Step.WAKE, self.run_steps(waiter, 61.0))
         self.assertEqual(support.printed(waiter), "qd: 1 new (1 urgent)\n")
 
+    def test_a_slow_failing_fetch_backs_off_from_the_moment_it_failed(self) -> None:
+        self.world.home.down = True
+        waiter = self.armed()
+        clock = self.world.clock
+        attempts: list[float] = []
+        real = self.world.home.fetch
+
+        def slow_fetch() -> list[dict[str, object]]:
+            attempts.append(clock.now - 1000.0)
+            clock.now += 5.0
+            return real()
+
+        self.world.home.fetch = slow_fetch
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertEqual(attempts, [0.0])
+        clock.now += 1.0
+        self.assertIs(waiter.step(), Step.WAIT)
+        self.assertEqual(attempts, [0.0, 6.0])
+
     def test_local_notice_still_wakes_during_a_long_outage(self) -> None:
         self.world.home.down = True
         waiter = self.armed()
@@ -500,7 +520,8 @@ class OutboxDrainTest(WaiterCase):
         self.world.home.advance("m-2", "delivered")
         waiter = self.armed()
         self.assertIs(waiter.step(), Step.WAIT)
-        self.assertEqual(seen, [("remove:before", ["offer 1 t1-1 t1-1-i0 m-1", "answer 1 m-1 c-9"])])
+        bound = f"reply 1 c-9 {reply_digest('done', 'bot-a')}"
+        self.assertEqual(seen, [("remove:before", ["offer 1 t1-1 t1-1-i0 m-1", bound, "answer 1 m-1 c-9"])])
         self.assertEqual(self.world.home.owed, {"m-2"})
         self.assertEqual(self.world.home.receipts["m-1"], "read")
         self.assertEqual(self.world.outbox(), [])

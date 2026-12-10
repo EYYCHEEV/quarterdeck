@@ -1,4 +1,4 @@
-from qd_cli.delivery import owed_ids, pending_items
+from qd_cli.delivery import owed_ids, wake_items
 from qd_cli.envelope import KIND_REPLY
 from qd_cli.journal import Journal
 from qd_cli.procinfo import ProcessTable, is_alive
@@ -27,7 +27,7 @@ def seat_status(seat: SeatDir, journal: Journal, table: ProcessTable, now_unix: 
     state = journal.load()
     spool = seat.list_spool()
     outbox = seat.list_outbox()
-    pending = pending_items(spool, state, gen)
+    pending = wake_items(spool, state, gen)
     beat = seat.beat_mtime()
     beat_age = None if beat is None else max(0.0, now_unix - beat)
     owner_alive = owner is not None and is_alive(table, owner.pid, owner.start_time)

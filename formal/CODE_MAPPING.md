@@ -31,7 +31,7 @@ The only code that plays them is the test double `tests/support.py`: `HomeModel`
 | `spool` | Ids of published, not yet collected files in `spool/`. | `qd_cli/seat_dir.py`: `SeatDir.publish_spool`, `atomic_publish`. Collected by `qd_cli/delivery.py`: `gc_spool`. |
 | `published` | History variable: every id ever published into `spool/`. Used by `NoLostMessage` and the liveness properties. | None (proof device). |
 | `outbox` | Durable `outbox/` content: `delivered` receipts, `read` receipts, `reply` envelopes (each reply is its `answers[]` set). | `qd_cli/seat_dir.py`: `SeatDir.publish_outbox`, `atomic_publish`. Drained by `qd_cli/delivery.py`: `flush_outbox`. |
-| `journal` | Journal records as five sets: `offer <<gen, inv, msg>>`, `failed <<gen, inv, reason>>`, `read <<gen, msg>>`, `done <<gen, msg>>`, `answer <<gen, msg>>`. | `qd_cli/journal.py`: `Journal.append`, `Journal.append_many`, `Journal.load`, `JournalState`. The real journal also holds `turn_open`, `turn_close`, `inv_ok` (see `outcome`) and `fence` (see `fences`). |
+| `journal` | Journal records as five sets: `offer <<gen, inv, msg>>`, `failed <<gen, inv, reason>>`, `read <<gen, msg>>`, `done <<gen, msg>>`, `answer <<gen, msg>>`. | `qd_cli/journal.py`: `Journal.append`, `Journal.append_many`, `Journal.load`, `JournalState`. The real journal also holds `turn_open`, `turn_close`, `inv_ok` (see `outcome`), `fence` (see `fences`) and `reply` (the contents a client id is bound to, deviation 23). |
 | `gen` | Content of the `gen` file. | `qd_cli/seat_dir.py`: `SeatDir.bump_gen`. |
 | `genMax` | History variable: highest `gen` ever written. Used only by `MonotonicGen`. | None (proof device). |
 | `owner` | Runtime incarnation recorded in the `owner` file (stands for `pid` plus `start_time`). | `qd_cli/seat_dir.py`: `SeatDir.write_owner`. |
@@ -43,9 +43,9 @@ The only code that plays them is the test double `tests/support.py`: `HomeModel`
 | `wake` | A turn trigger is pending: the count-only line `qd: N new (U urgent)` was printed, or the runtime just started. | `qd_cli/waiter.py`: `Waiter.step` (prints and exits). Consumed by the runtime calling `qd_cli/hooks.py`: `pre_invocation`. |
 | `confirming` | Program counter of the confirmation code: the chat whose `read` receipt is already in `outbox/` while `read <gen> <msg_id>` is not yet journaled. | `qd_cli/delivery.py`: `confirm_read` (between `SeatDir.publish_outbox` and `Journal.append`), reached from `qd_cli/hooks.py`: `settle_offers` and from `qd_cli/reply.py`: `mark_read`. |
 | `replyPend` | Program counter of `qd reply`: the `answers[]` of a reply already in `outbox/` while its `answer` records are not yet journaled. | `qd_cli/reply.py`: `reply` (between `SeatDir.publish_outbox` and `Journal.append`). |
-| `transcript` | `(gen, inv)` pairs present in `transcriptPath`. | Runtime owned. Read by `qd_cli/hooks.py`: `transcript_invocations`, which matches the offer marker row `[qd offer gen=G inv=I count=N]` only in `SYSTEM_MESSAGE` rows whose `status` is `DONE` or `COMPLETED` (`FINISHED_STEPS`). A `RUNNING` row, or a row with no `status`, is not in the set. |
+| `transcript` | `(gen, inv)` pairs present in `transcriptPath`. | Runtime owned. Read by `qd_cli/hooks.py`: `transcript_invocations`, which matches the offer marker row `[qd offer gen=G inv=I count=N]` only in `SYSTEM_MESSAGE` rows whose `status` is `DONE` or `COMPLETED` (`FINISHED_STEPS`), and keeps for each pair the ids of the `N` offer rows that follow the marker. A `RUNNING` row, or a row with no `status`, is not in the set. `settle_offers` confirms an offer only when its own id is in that list, so a marker whose row was cut short confirms nothing it does not list. |
 | `outcome` | Terminal outcome per `(gen, inv)`: `running`, `ok`, `USER_CANCELED`, `ERROR`. | Runtime owned. `ok` is the journal record `inv_ok <gen> <inv_id>`, written by `qd_cli/hooks.py`: `complete_invocations` from `post_invocation` and from a `stop` whose `terminationReason` is `NO_TOOL_CALL`. Every other ending is `inv_failed`, written by `stop`. `running` is neither record. `qd_cli/journal.py`: `JournalState.handed_off` is true only with `inv_ok` and without `inv_failed`. |
-| `handedOff` | Ids whose body entered a normally completed invocation in any gen (what the conversation history durably contains). | Runtime transcript. Read by `qd_cli/hooks.py`: `settle_offers`. In the model it bounds `Replyable` through `Seen(m)`. No code enforces that bound: `qd_cli/reply.py`: `resolve_answers` accepts any id named with `--to` (deviation 21). |
+| `handedOff` | Ids whose body entered a normally completed invocation in any gen (what the conversation history durably contains). | Runtime transcript. Read by `qd_cli/hooks.py`: `settle_offers`. In the model it bounds `Replyable` through `Seen(m)`. The code enforces a weaker bound: `qd_cli/reply.py`: `resolve_answers` refuses an id named with `--to` that is neither a chat in `spool/` nor an id with a `read` or `answer` record (deviation 21). |
 | `used` | Fault budget spent so far: `crash`, `kill`, `fail`, `restart`. | None (adversary bound). Matches the fault injection points of the Layer D tests. |
 | `fences` | Number of fence bumps charged to each id. | Journal records `fence <gen> <msg_id>`, written by `qd_cli/hooks.py`: `reconcile_offers` before it bumps `gen`. Read as `qd_cli/journal.py`: `JournalState.fenced`. |
 | `unconfirmed` | Ids that got their final offer: offered once more after the fence cap was reached, and not offered again until a restart (`Wake path unconfirmed`). | `qd_cli/journal.py`: `JournalState.final_offer`, `last_offers`, `capped_ids`. The alarm subset is `wake_unconfirmed` (final offer made and still unfinished). |
@@ -59,7 +59,7 @@ Derived operators that correspond to code:
 | `Unfinished`, `Confirmable`, `HandoffOk` | `qd_cli/hooks.py`: `settle_offers`. `qd_cli/journal.py`: `JournalState.unsettled`, `handed_off`. |
 | `Fenceable` | `qd_cli/hooks.py`: `reconcile_offers`. `qd_cli/journal.py`: `JournalState.fenceable`, `MAX_FENCES`. |
 | `Recoverable` | `qd_cli/delivery.py`: `recover_answers`. |
-| `Replyable` | The code never checks `Seen(m)`. Without `--to`, `qd_cli/reply.py`: `turn_candidates` lists the unanswered chats in `spool/` that were offered in the open turn of the current gen, and `resolve_answers` uses that list only when it holds exactly one id. With `--to`, `resolve_answers` returns the named ids as given and refuses only notices (deviations 18 and 21). `qd_cli/delivery.py`: `owed_ids` is the seat's list of unanswered chats in `spool/`. |
+| `Replyable` | The code never checks `Seen(m)`. Without `--to`, `qd_cli/reply.py`: `turn_candidates` lists the unanswered chats in `spool/` that were offered in the open turn of the current gen, and `resolve_answers` uses that list only when it holds exactly one id. With `--to`, `resolve_answers` refuses notices (deviation 18) and refuses with `unknown_chat_id` an id that is neither a chat in `spool/` nor in `JournalState.known_chats` (deviation 21). `qd_cli/delivery.py`: `owed_ids` is the seat's list of unanswered chats in `spool/`. |
 | `Stale`, `Live` | `qd_cli/waiter.py`: `Waiter.owner_matches`, called first in `Waiter.step` (1 s owner and gen poll). |
 
 ## 2. Actions
@@ -83,7 +83,7 @@ Derived operators that correspond to code:
 | `PostInvocationOutboxRead` | Durably publish the idempotent `read` receipt. | `qd_cli/hooks.py`: `post_invocation`, `settle_offers`. `qd_cli/delivery.py`: `confirm_read`. `qd_cli/seat_dir.py`: `SeatDir.publish_outbox`. |
 | `PostInvocationJournalRead` | Append `read <gen> <msg_id>`. A crash between the two steps is a reachable state. | `qd_cli/delivery.py`: `confirm_read`, `record`. `qd_cli/journal.py`: `Journal.append`. |
 | `NoticeDone` | Append local-only `done <gen> <msg_id>` for a confirmed notice. | `qd_cli/hooks.py`: `settle_offers`. `qd_cli/delivery.py`: `finish_offer`. |
-| `StopHook` | After a failure: append `inv_failed <gen> <inv_id> <reason>`. After normal completion: runs once every confirmation is finished. Back to `idle`. | `qd_cli/hooks.py`: `stop`. It asks for the arm turn only when the payload does not say `fullyIdle: false`, and records `arm_failed` only when the payload says `continuationActive: true`. |
+| `StopHook` | After a failure: append `inv_failed <gen> <inv_id> <reason>`. After normal completion: runs once every confirmation is finished. Back to `idle`. | `qd_cli/hooks.py`: `stop`. After a normal completion it also appends `inv_failed <gen> <inv_id> unconfirmed` for every offer of the turn that `settle_offers` could not confirm, so the item is offered again and counts in the waiter backlog (deviation 5). It asks for the arm turn only when the payload does not say `fullyIdle: false`, and records `arm_failed` only when the payload says `continuationActive: true`. |
 | `ReplyOutboxCommit` | `qd reply` step 1: reply envelope with `answers[]` durably in `outbox/`. | `qd_cli/reply.py`: `reply`, `resolve_answers`. `qd_cli/seat_dir.py`: `SeatDir.publish_outbox`. |
 | `ReplyJournalAnswer` | `qd reply` step 2: append `answer <gen> <msg_id> <client_id>`. | `qd_cli/reply.py`: `reply`. `qd_cli/journal.py`: `Journal.append`. |
 | `RuntimeCrash` | Runtime process dies. In-flight invocation, hook and reply steps are lost. Every durable file stays. | None (fault). |
@@ -138,8 +138,9 @@ as `Quiet since`), `SpoolGC`, `WaiterKill`, `InvocationFail`, `RuntimeCrash`, `H
 ## 5. Running TLC
 
 TLC resolves `-config` relative to the directory of the `.tla` file, so pass the bare `.cfg` name.
-`-metadir /tmp/qd-tlc` puts TLC's scratch files in the container's own temp folder; without it the
-pinned wrapper fails under rootless Docker with `TLC could not make a directory /work/states/...`.
+`-metadir /tmp/qd-tlc` puts TLC's scratch files in the container's own temp folder. The pinned
+wrapper passes a scratch folder of its own when the flag is left out, and both runs below end the
+same way without it; the flag is kept so that another wrapper named by `QD_TLC_RUNNER` gets one.
 With the pinned container wrapper `run-tlc` (on the dev host: `/data/poweruser/tools/tla/run-tlc`),
 from the repo root:
 
@@ -277,10 +278,20 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
 5. The waiter backlog also counts an item whose current gen offer is marked `inv_failed`, until the
    item has had its final offer. This is what makes a failed offer heal without a manual turn and
    keeps the wake loop bounded. Spec 6.2 step 3 is ambiguous on this point. The code does the same in
-   `JournalState.retry_ids`.
+   `JournalState.retry_ids`. A normal `Stop` that leaves an offer unconfirmed marks its invocation
+   `inv_failed <gen> <inv_id> unconfirmed` (`qd_cli/hooks.py`: `stop`), so that offer heals the same
+   way instead of waiting for the next turn somebody else starts. The item may be handed over twice
+   when the first handoff did reach the model and only its evidence was missing; `MAX_FENCES` bounds
+   the repeats. `qd seat status` counts these items in `spool.pending` and `spool.urgent`
+   (`qd_cli/status.py`, from `wake_items`).
 6. `turn_open` and `turn_close` are not modeled. In the model `qd reply` always names explicit ids
    (`--to` semantics), so the auto population rule is out of scope. Replies with `answers: []` are not
-   modeled.
+   modeled. In the model `inv` only grows inside a gen. The runtime's `inv_id` can repeat: a new
+   run of the same gen starts again at `invocationNum` 0. `qd_cli/hooks.py`: `open_turn` closes the
+   open turn and opens a new one when the `inv_id` it would build already has an `offer`, `inv_ok`
+   or `inv_failed` record in this gen (`JournalState.used_invocations`), or when `invocationNum` is
+   0 and the open turn already has such a record. A stale `inv_ok` therefore never vouches for a
+   later offer.
 7. `phase = "idle"` means between invocations. `qd reply` runs there. The zero tool `Stop`
    confirmation and `PostInvocation` share the same three confirmation actions. `StopHook` after a
    normal completion only ends the invocation bracket.
@@ -336,25 +347,40 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
     wakes (`SeatJournal.capped`, `SeatBridge.pending`) under the rule of deviation 11. It fences
     only offers whose invocation it marked `inv_failed`. It writes no `inv_ok`: it confirms a
     handoff in process, from an admitted inbox aside and a completed run, and it skips journal
-    verbs it does not know.
+    verbs it does not know. What it shares with the Python runtime since this revision:
+    - The seat mutex. Every read of `gen` and `owner` that leads to a write, and every journal,
+      `outbox/` and `spool/` write, runs inside `withSeatMutex`, a `flock` on the seat directory,
+      the same lock `SeatDir.mutex` takes. `SeatBridge.fenced` runs its step only while
+      `SeatBridge.ownsSeat` finds its own pid and start time in `owner` and its own gen in `gen`.
+      A superseded bridge writes nothing and stops.
+    - The backlog of deviation 5. `SeatJournal.retryable` is the TypeScript `retry_ids`, and
+      `SeatBridge.wake` asks for a turn for such an item once its pause (`redeliverAt`) is over. A
+      host with no receipt API cannot prove a handoff, so `deliverAside` reports `indeterminate`
+      and `SeatBridge.closeTurn` marks the invocation `inv_failed <gen> <inv_id> unconfirmed`.
+    - The torn tail rule. `SeatJournal.append` seals a last line with no newline with ` ~` and a
+      newline before it appends, as `Journal.append_many` does.
+    - `WaiterFetchPublish`. `SeatBridge.fetchHome` reads `<QD_HOME_DIR>/to-seat`, publishes each
+      valid chat to `spool/` and queues its `delivered` receipt, as `Waiter.fetch_home` does. It
+      leaves the home store file in place.
+    It does not write the `reply` binding of deviation 23; a client id it used is refused by
+    `qd reply` with `client_id_conflict` rather than matched.
 21. The model lets a reply name only `Replyable` chats: in `spool/`, `Seen(m)` (handed off, or
     offered in an invocation that is in the transcript), not answered and not already queued. The
-    code enforces none of that for explicit ids. `qd reply --to <id>` (`qd_cli/reply.py`:
-    `resolve_answers`) takes the named ids as given and refuses only an id that is a `fleet_notice`
-    in `spool/` or has a `done` record (deviation 18). It does not check for an offer, an
-    invocation, a spool file or an earlier `answer`. For an id that was never offered, `reply`
-    still publishes the reply to `outbox/` and then appends `answer <gen> <msg_id> <client_id>`.
-    If a chat with that id is in `spool/` it is collected without ever being offered, and the
-    waiter does not publish a fetched chat whose id is already answered (`Waiter.fetch_home`). If
-    no such chat is in `spool/`, `qd owed` (`owed_ids`) shows no change. The step order is the one
-    of a modeled reply (durable `outbox/` commit before `answer`). With `Seen(m)` removed from
-    `Replyable` in a scratch copy of the model, bounds of `SpoolWaiterReceipts.cfg`, TLC finds no
-    error (546,237 states generated, 173,520 distinct, depth 37), so no checked invariant or
-    property depends on `Seen(m)`. That run still requires the chat to be in `spool/`; a reply
-    that names an id with no spool file is outside the model. What the model assumes and the code
-    does not enforce is that an answered chat was seen first. That holds only while the agent
-    names ids it was offered. Without `--to` the reply names the single `turn_candidates` id,
-    which has an `offer` record in the open turn; the transcript is not checked there either.
+    code enforces a weaker rule for explicit ids. `qd reply --to <id>` (`qd_cli/reply.py`:
+    `resolve_answers`) refuses an id that is a `fleet_notice` in `spool/` or has a `done` record
+    (deviation 18), and refuses with `unknown_chat_id` an id that is neither a chat in `spool/`
+    nor an id with a `read` or `answer` record (`JournalState.known_chats`). Nothing is written
+    on a refusal. So a reply can no longer record an `answer` for a chat the seat does not hold
+    and never held, which is what let `Waiter.fetch_home` drop that chat unseen when it arrived
+    later. It still does not check for an offer or an invocation: a chat that is in `spool/` and
+    was never offered can be named, and it is then collected without being offered. With `Seen(m)`
+    removed from `Replyable` in a scratch copy of the model, bounds of `SpoolWaiterReceipts.cfg`,
+    TLC finds no error (546,237 states generated, 173,520 distinct, depth 37), so no checked
+    invariant or property depends on `Seen(m)`; that run was not repeated for this revision.
+    What the model assumes and the code does not enforce is that an answered chat was seen
+    first. That holds only while the agent names ids it was offered. Without `--to` the reply
+    names the single `turn_candidates` id, which has an `offer` record in the open turn; the
+    transcript is not checked there either.
 22. `Inject` is the whole set of eligible items and `PreInvocationOffer` offers all of it in one
     step. `qd_cli/hooks.py`: `offer_pending` offers a bounded batch per invocation. It sorts the
     eligible items urgent first, keeps the first 32 (`MAX_OFFERS`), and adds rows until the next
@@ -364,3 +390,14 @@ bounds of `SpoolWaiterReceipts.cfg` unless the row says otherwise. TLC reports a
     no `offer` record in that invocation: it stays in `pending_items` for the next `PreInvocation`
     of the gen and in the waiter backlog (`wake_items`). The model does not check this batching,
     and the checked instance of one chat and one notice could not reach it.
+23. The model has no client id: a `ReplyOutboxCommit` cannot be repeated with other contents. In
+    the code the outbox file of a reply is named by its client id, and a publish to an existing
+    name is refused. `qd_cli/reply.py`: `reply` therefore binds a client id to its contents before
+    it journals the answers: `reply <gen> <client_id> <digest>`, where the digest is the sha256 of
+    the canonical `{body, seat_id}` (`qd_cli/envelope.py`: `reply_digest`). A second
+    `qd reply --client-id <id>` with the same body, and with either no `--to` or the same
+    `--to` set, is a replay: it writes nothing and returns the stored answers
+    (`replayed_answers`). Any other contents under a used client id are refused with
+    `client_id_conflict` before any write. `qd_cli/delivery.py`: `record_reply_answers` writes
+    the same binding when it recovers the answers of a reply found in `outbox/`. An empty body,
+    or one that is not well-formed text, is refused before the mutex is taken.

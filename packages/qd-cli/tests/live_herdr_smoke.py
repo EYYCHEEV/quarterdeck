@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import fcntl
+import io
 import itertools
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -61,7 +63,9 @@ LAUNCH_COMMAND = "pane run"
 ARITY = {"turn_open": 1, "turn_close": 1, "offer": 3, "inv_failed": 2, "read": 1, "done": 1, "answer": 2}
 MSG_FIELD = {"offer": 2, "read": 0, "done": 0, "answer": 0}
 OFFER_MARKER = re.compile(r"\[qd offer gen=(\d+) inv=(\S+) count=(\d+)\]")
-COMPOSER_ROW = {AGY: re.compile(r"^>[ \t]?(.*)$"), OMP: re.compile(r"^\s*\u2590(.*)\u258c\s*$")}
+RULE_ROW = re.compile("\u2500+")
+OMP_FRAME_ROW = re.compile("\u2590 (.*) \u258c")
+UNTYPED_DRAFT = ""
 ALREADY_ARMED = "ALREADY_ARMED"
 BOOT_DIRECTIVE = (
     "You are the agent on a Quarterdeck seat inside an automated smoke test. Follow these rules for the whole "
@@ -258,11 +262,45 @@ def flagged_redeliveries(transcript: str) -> set[str]:
     return {str(row["id"]) for row in offered if "redelivery" in row and "id" in row}
 
 
-def composer(runtime: str, capture: str) -> str | None:
-    found = [
-        matched.group(1).rstrip() for line in capture.splitlines() if (matched := COMPOSER_ROW[runtime].match(line))
-    ]
-    return found[-1] if found else None
+def unprefixed(row: str, prefix: str, bare: str) -> str | None:
+    if row.startswith(prefix):
+        return row[len(prefix) :]
+    return "" if row == bare else None
+
+
+def agy_draft(screen: Sequence[str]) -> str | None:
+    rules = [index for index, row in enumerate(screen) if RULE_ROW.fullmatch(row)]
+    blocks = [screen[top + 1 : bottom] for top, bottom in itertools.pairwise(rules)]
+    prompts = [block for block in blocks if block and block[0].startswith(">")]
+    if not prompts:
+        return None
+    first, *rest = prompts[-1]
+    lines = [unprefixed(first, "> ", ">"), *(unprefixed(row, "  ", "") for row in rest)]
+    return None if None in lines else "\n".join(line for line in lines if line is not None)
+
+
+def omp_field(row: str) -> str | None:
+    framed = OMP_FRAME_ROW.fullmatch(row)
+    return None if framed is None else framed.group(1).rstrip(" ")
+
+
+def omp_draft(screen: Sequence[str]) -> str | None:
+    fields = [omp_field(row) for row in screen]
+    runs = [list(run) for framed, run in itertools.groupby(fields, key=lambda field: field is not None) if framed]
+    return "\n".join(field for field in runs[-1] if field is not None) if runs else None
+
+
+def composer_draft(runtime: str, capture: str) -> str | None:
+    read = agy_draft if runtime == AGY else omp_draft
+    return read(capture.split("\n"))
+
+
+def same_draft(typed: str, seen: str | None) -> bool:
+    return seen is not None and seen.encode("utf-8", "surrogatepass") == typed.encode("utf-8", "surrogatepass")
+
+
+def draft_untouched(typed: str, captured: Mapping[str, str | None]) -> bool:
+    return bool(captured) and all(same_draft(typed, seen) for seen in captured.values())
 
 
 @dataclass
@@ -397,9 +435,12 @@ class Herdr:
         if command in TYPING_COMMANDS:
             self.typed_bytes += sum(len(arg.encode("utf-8")) for arg in args[2:])
             raise SmokeError(f"refused a PTY typing command: herdr {command}")
+        if self.server is None:
+            raise SmokeError(f"refused herdr {command}: this harness did not create session {self.session}")
         done = run_tool([self.binary, "--session", self.session, *args], self.env, timeout_s=timeout_s)
+        entry = {"at_unix": round(time.time(), 3), "session": self.session, "argv": args, "code": done.returncode}
         with self.log.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"at_unix": round(time.time(), 3), "argv": args, "code": done.returncode}) + "\n")
+            handle.write(json.dumps(entry) + "\n")
         return done
 
     def result(self, *args: str) -> Json:
@@ -553,7 +594,7 @@ class Trial:
     def snapshot(self, label: str) -> tuple[Json, list[Entry]]:
         status = self.status()
         capture = self.herdr.capture(self.pane)
-        self.composers[label] = composer(self.runtime.name, capture)
+        self.composers[label] = composer_draft(self.runtime.name, capture)
         self.recorder.save(f"{self.scope}/{label}-status.json", json.dumps(status, indent=2, sort_keys=True) + "\n")
         self.recorder.save(f"{self.scope}/{label}-journal.txt", self.seat.journal_text())
         self.recorder.save(f"{self.scope}/{label}-pane.txt", capture)
@@ -842,10 +883,10 @@ def audit(trial: Trial) -> None:
         launches=trial.launches,
         herdr_commands=sorted(set(calls)),
     )
-    drafts = set(trial.composers.values())
     trial.check(
         "composer_untouched_across_wakes",
-        trial.herdr.typed_bytes == 0 and len(drafts) == 1 and None not in drafts,
+        trial.herdr.typed_bytes == 0 and draft_untouched(UNTYPED_DRAFT, trial.composers),
+        typed_draft=UNTYPED_DRAFT,
         composer_by_capture=trial.composers,
         bytes_written_by_harness=trial.herdr.typed_bytes,
     )
@@ -882,24 +923,58 @@ def run_trial(trial: Trial, keep: bool) -> None:
         teardown(trial, keep)
 
 
-def run_live(
+def release(herdr: Herdr, recorder: Recorder, scope: str, keep: bool) -> None:
+    session = herdr.session
+    if herdr.server is None:
+        return
+    if keep:
+        print(f"kept scratch Herdr session {session}; attach with: herdr session attach {session}", flush=True)
+        return
+    herdr.stop()
+    recorder.check(scope, "scratch_herdr_session_removed", session not in herdr.sessions(), session=session)
+
+
+def trial_result(runtime: str, index: int, session: str, checks: Sequence[Json], commands: Sequence[str]) -> Json:
+    failed = [check["name"] for check in checks if not check["passed"]]
+    return {
+        "runtime": runtime,
+        "trial": index,
+        "session": session,
+        "result": "PASS" if checks and not failed else "FAIL",
+        "passed": len(checks) - len(failed),
+        "failed": len(failed),
+        "failed_checks": failed,
+        "herdr_commands": list(commands),
+    }
+
+
+def runtime_summaries(trials: Sequence[Json]) -> list[Json]:
+    verdicts: dict[str, list[bool]] = {}
+    for trial in trials:
+        verdicts.setdefault(trial["runtime"], []).append(trial["result"] == "PASS")
+    return [
+        {"runtime": runtime, "trials": len(passed), "passed": sum(passed), "failed": len(passed) - sum(passed)}
+        for runtime, passed in verdicts.items()
+    ]
+
+
+def run_live_trial(
     args: argparse.Namespace,
     recorder: Recorder,
-    runtimes: Sequence[Runtime],
+    runtime: Runtime,
+    index: int,
     qd: str,
     scratch: pathlib.Path,
+    rng: random.Random,
 ) -> Json:
-    label = scratch.name
-    seed = secrets.randbits(32) if args.seed is None else args.seed
-    rng = random.Random(seed)
-    herdr = Herdr(str(shutil.which("herdr")), label, recorder.evidence / "herdr-calls.jsonl")
-    proof: Json = {}
+    scope = f"{runtime.name}-t{index}"
+    session = f"{scratch.name}-{scope}"
+    root = scratch / scope
+    first_check = len(recorder.results)
+    herdr = Herdr(str(shutil.which("herdr")), session, recorder.evidence / "herdr-calls.jsonl")
     try:
-        proof = herdr.start(scratch)
-        recorder.check("isolation", "scratch_herdr_session", True, **proof)
-        for runtime, index in itertools.product(runtimes, range(1, args.trials + 1)):
-            scope = f"{runtime.name}-t{index}"
-            root = scratch / scope
+        try:
+            recorder.check(scope, "scratch_herdr_session", True, **herdr.start(scratch))
             (root / "ws").mkdir(parents=True)
             seat = new_seat(qd, root, runtime.seat_id)
             variables = {**seat.variables(), "PYTHONDONTWRITEBYTECODE": "1"}
@@ -912,7 +987,7 @@ def run_live(
                 root=root,
                 seat=seat,
                 herdr=herdr,
-                pane=herdr.create_workspace(root / "ws", f"{label}-{scope}", variables),
+                pane=herdr.create_workspace(root / "ws", session, variables),
                 recorder=recorder,
                 rng=rng,
                 timeout_s=args.step_timeout,
@@ -920,14 +995,30 @@ def run_live(
                 first_call=len(herdr.calls),
             )
             run_trial(trial, args.keep)
+        finally:
+            release(herdr, recorder, scope, args.keep)
     except (SmokeError, subprocess.TimeoutExpired, OSError) as error:
-        recorder.check("live", "harness_error", False, error=f"{type(error).__name__}: {error}")
-    finally:
-        if args.keep:
-            print(f"kept scratch Herdr session {label}; attach with: herdr session attach {label}", flush=True)
-        else:
-            herdr.stop()
-    return {"seed": seed, "herdr": proof, "herdr_commands": sorted(set(herdr.calls))}
+        recorder.check(scope, "harness_error", False, error=f"{type(error).__name__}: {error}")
+    return trial_result(runtime.name, index, session, recorder.results[first_check:], sorted(set(herdr.calls)))
+
+
+def run_live(
+    args: argparse.Namespace,
+    recorder: Recorder,
+    runtimes: Sequence[Runtime],
+    qd: str,
+    scratch: pathlib.Path,
+) -> Json:
+    seed = secrets.randbits(32) if args.seed is None else args.seed
+    rng = random.Random(seed)
+    trials = []
+    for runtime, index in itertools.product(runtimes, range(1, args.trials + 1)):
+        trials.append(run_live_trial(args, recorder, runtime, index, qd, scratch, rng))
+        print(f"trial_result {json.dumps(trials[-1], sort_keys=True)}", flush=True)
+    summaries = runtime_summaries(trials)
+    for summary in summaries:
+        print(f"runtime_summary {json.dumps(summary, sort_keys=True)}", flush=True)
+    return {"seed": seed, "trials": trials, "runtimes": summaries}
 
 
 def probe(argv: Sequence[str]) -> subprocess.CompletedProcess[str] | None:
@@ -1001,7 +1092,7 @@ def prerequisites(recorder: Recorder, runtimes: Sequence[Runtime], scratch: path
     recorder.check(
         scope,
         "herdr_named_session_free",
-        sessions is not None and label not in sessions,
+        sessions is not None and not any(name.startswith(label) for name in sessions),
         scratch_session=label,
         existing_session_count=None if sessions is None else len(sessions),
     )
@@ -1173,6 +1264,146 @@ def self_test_waiter(recorder: Recorder, seat: Seat, owner: subprocess.Popen[byt
     )
 
 
+DRAFT_LINES = ("erste Zeile", "zweite Zeile: äöü ß", "第三行 🚢")
+
+
+def agy_screen(lines: Sequence[str]) -> str:
+    rule = "\u2500" * 119
+    head, *tail = lines
+    draft = [f"> {head}" if head else ">", *(f"  {line}" if line else "" for line in tail)]
+    echo = ["> boot prompt echoed above the composer", "  wrapped onto a second row", "", "  READY", ""]
+    status = ["  \u25cf [05:14:30] qd seat arm running", rule, "? for shortcuts", ""]
+    return "\n".join(["\u2500" * 60, *echo, rule, *draft, rule, *status])
+
+
+def omp_screen(lines: Sequence[str]) -> str:
+    scrolled = [f"\u2590 {'frame row that scrolled away'.ljust(115)} \u258c", "", " STATUS", "", " Ready to close.", ""]
+    draft = [f"\u2590 {line.ljust(115)} \u258c" for line in lines]
+    return "\n".join([*scrolled, *draft, "", " GPT \u00b7 xhi \u00b7 3.7%/500K", ""])
+
+
+def self_test_draft_oracle(recorder: Recorder) -> None:
+    scope = "check"
+    first, second, third = DRAFT_LINES
+    typed = "\n".join(DRAFT_LINES)
+    cases: dict[str, tuple[str, Sequence[str], bool]] = {
+        "unchanged_multiline_passes": (typed, DRAFT_LINES, True),
+        "empty_composer_passes": (UNTYPED_DRAFT, ("",), True),
+        "non_final_line_change_fails": (typed, (f"{first}!", second, third), False),
+        "final_line_change_fails": (typed, (first, second, f"{third}!"), False),
+        "trailing_space_lost_fails": ("\n".join((first, f"{second} ", third)), DRAFT_LINES, False),
+        "dropped_middle_line_fails": (typed, (first, third), False),
+        "dropped_final_line_fails": (typed, (first, second), False),
+        "added_blank_line_fails": (typed, (*DRAFT_LINES, ""), False),
+        "swapped_lines_fail": (typed, (second, first, third), False),
+        "non_ascii_change_fails": (typed, (first, second.replace("ß", "ss"), third), False),
+        "unicode_form_change_fails": (typed, (first, unicodedata.normalize("NFD", second), third), False),
+        "text_in_untyped_composer_fails": (UNTYPED_DRAFT, (first,), False),
+    }
+    for name, (expected, shown, verdict) in cases.items():
+        seen = {AGY: composer_draft(AGY, agy_screen(shown)), OMP: composer_draft(OMP, omp_screen(shown))}
+        recorder.check(
+            scope,
+            f"draft_oracle_{name}",
+            all(draft is not None and same_draft(expected, draft) is verdict for draft in seen.values()),
+            typed=expected,
+            seen=seen,
+        )
+    gained = composer_draft(AGY, agy_screen((first, f"{second} ", third)))
+    recorder.check(
+        scope,
+        "draft_oracle_trailing_space_gained_fails",
+        gained is not None and not same_draft(typed, gained),
+        typed=typed,
+        seen=gained,
+    )
+    absent = {AGY: composer_draft(AGY, "$ \n"), OMP: composer_draft(OMP, "$ \n")}
+    recorder.check(
+        scope,
+        "draft_oracle_missing_composer_fails",
+        not any(same_draft(UNTYPED_DRAFT, draft) for draft in absent.values()),
+        seen=absent,
+    )
+    dropped = "\n".join((first, third))
+    disturbed = {"boot": typed, "deliver": dropped, "recover": typed}
+    recorder.check(
+        scope,
+        "draft_oracle_every_capture_compared",
+        draft_untouched(typed, {"boot": typed, "deliver": typed})
+        and not draft_untouched(typed, disturbed)
+        and not draft_untouched(typed, {"boot": dropped, "deliver": dropped})
+        and not draft_untouched(typed, {}),
+        disturbed=disturbed,
+    )
+
+
+def usage_error(argv: Sequence[str]) -> str | None:
+    stderr = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(stderr):
+            parse(argv)
+    except SystemExit as stop:
+        return stderr.getvalue() if stop.code == 2 else None
+    return None
+
+
+def refuses(action: Callable[[], object]) -> bool:
+    try:
+        action()
+    except SmokeError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def self_test_trials(recorder: Recorder, scratch: pathlib.Path) -> None:
+    scope = "check"
+    errors = {text: usage_error(["--trials", text]) for text in ("0", "-1", "-12", "x", "1.5", "", "1e2", "0x2")}
+    accepted = {text: parse(["--trials", text]).trials for text in ("1", "3", "25")}
+    recorder.check(
+        scope,
+        "trials_flag_parsing",
+        all(error is not None and "argument --trials" in error for error in errors.values())
+        and accepted == {"1": 1, "3": 3, "25": 25}
+        and parse([]).trials == 1,
+        rejected=errors,
+        accepted=accepted,
+        default=parse([]).trials,
+    )
+    checks: list[Json] = [{"name": "boot_waiter_up", "passed": True}, {"name": "restart_zero_lost", "passed": False}]
+    trials = [
+        trial_result(AGY, 1, "s-agy-t1", checks[:1], []),
+        trial_result(AGY, 2, "s-agy-t2", checks, []),
+        trial_result(OMP, 1, "s-stronk-omp-t1", checks[:1], []),
+        trial_result(OMP, 2, "s-stronk-omp-t2", [], []),
+    ]
+    summaries = runtime_summaries(trials)
+    recorder.check(
+        scope,
+        "trial_results_and_runtime_summary",
+        [trial["result"] for trial in trials] == ["PASS", "FAIL", "PASS", "FAIL"]
+        and trials[1]["failed_checks"] == ["restart_zero_lost"]
+        and summaries
+        == [
+            {"runtime": AGY, "trials": 2, "passed": 1, "failed": 1},
+            {"runtime": OMP, "trials": 2, "passed": 1, "failed": 1},
+        ],
+        trials=trials,
+        summaries=summaries,
+    )
+    log = scratch / "unowned-herdr-calls.jsonl"
+    unowned = Herdr(str(scratch / "absent-herdr"), "qd-smoke-unowned", log)
+    refused = refuses(lambda: unowned.run("workspace", "list"))
+    recorder.check(
+        scope,
+        "herdr_refuses_session_it_did_not_create",
+        refused and not log.exists(),
+        refused=refused,
+        log_written=log.exists(),
+    )
+
+
 def self_test(recorder: Recorder, qd: str, scratch: pathlib.Path) -> None:
     root = scratch / "check"
     root.mkdir()
@@ -1193,10 +1424,22 @@ def self_test(recorder: Recorder, qd: str, scratch: pathlib.Path) -> None:
         shutil.copy(HOOK_PACK, recorder.evidence / "check" / "hooks.json")
 
 
+def trial_count(text: str) -> int:
+    if not re.fullmatch("[0-9]+", text) or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive integer")
+    return int(text)
+
+
 def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Live Herdr smoke harness for the Quarterdeck Plane A seat runtime.")
     parser.add_argument("--runtime", choices=(AGY, OMP, "both"), default="both")
-    parser.add_argument("--trials", type=int, default=1)
+    parser.add_argument(
+        "--trials",
+        type=trial_count,
+        default=1,
+        metavar="N",
+        help="live trials per runtime, each in its own scratch Herdr session; default 1",
+    )
     parser.add_argument("--keep", action="store_true", help="leave the scratch Herdr session and directories running")
     parser.add_argument("--evidence-dir")
     parser.add_argument("--check", action="store_true", help="offline doctor and local self-test; starts no pane")
@@ -1224,6 +1467,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     header: Json = {"format": "qd-live-smoke/1", "mode": "check" if args.check else "live", "label": label}
     header["started_at_unix"] = int(time.time())
     try:
+        if args.check:
+            self_test_draft_oracle(recorder)
+            self_test_trials(recorder, scratch)
         qd = prerequisites(recorder, runtimes, scratch, label)
         if qd is not None and args.check:
             self_test(recorder, qd, scratch)

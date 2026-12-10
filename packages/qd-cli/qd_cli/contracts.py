@@ -24,6 +24,7 @@ CONTRACT_FILES = (
 SUMS_NAME = "SHA256SUMS"
 CONTRACTS_RELATIVE = pathlib.PurePosixPath("apps/server/api/contracts-v1")
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,127}")
+RECEIPT_ID_PATTERN = re.compile(r"receipt-(?:delivered|read)-[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,127}")
 SUMS_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*)")
 HEX_64 = re.compile(r"[0-9a-f]{64}")
 HEX_128 = re.compile(r"[0-9a-f]{128}")
@@ -176,7 +177,7 @@ def _is_chat_receipt(state: str) -> Check:
         "at_unix": _is_int,
         "format": _one_of("chat-receipt/1"),
         "gen": _is_int,
-        "id": _matches(ID_PATTERN),
+        "id": _matches(RECEIPT_ID_PATTERN),
         "kind": _one_of("receipt"),
         "msg_id": _matches(ID_PATTERN),
         "seat_id": _is_str,
