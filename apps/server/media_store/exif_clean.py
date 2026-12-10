@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import zlib
 from typing import Final, Literal
 
@@ -98,6 +99,9 @@ HTML_OPENERS: Final = (
 )
 XML_OPENERS: Final = (b"<?xml", b"<svg")
 TEXT_CONTROL: Final = frozenset(range(32)) - {9, 10, 12, 13, 27}
+HTML_VOID_OPENER: Final = re.compile(rb"<(link|base|meta)(?=[\t\n\f\r />])", re.IGNORECASE)
+HTML_HTTP_EQUIV: Final = re.compile(rb"http-equiv", re.IGNORECASE)
+HTML_INERT_OPENER: Final = b"<wbr"
 
 
 MAGIC_PREFIXES: Final = (
@@ -181,6 +185,17 @@ def resolve_mime(declared: str | None, head: bytes, name: str | None = None) -> 
     return sniffed
 
 
+def inert_html(data: bytes) -> bytes:
+    last_refresh = max((found.start() for found in HTML_HTTP_EQUIV.finditer(data)), default=-1)
+
+    def inert(opener: re.Match[bytes]) -> bytes:
+        if opener.group(1).lower() == b"meta" and opener.start() > last_refresh:
+            return opener.group(0)
+        return HTML_INERT_OPENER
+
+    return HTML_VOID_OPENER.sub(inert, data).ljust(len(data))
+
+
 def strip_png(data: bytes) -> bytes:
     if not data.startswith(PNG_SIGNATURE):
         raise MediaFormatError("PNG signature is missing")
@@ -227,11 +242,11 @@ def _orientation_segment(value: int) -> bytes:
     return b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
 
 
-def _keeps_jpeg_segment(marker: int, payload: bytes) -> bool:
+def _keeps_jpeg_segment(marker: int, payload: bytes, scanned: bool) -> bool:
     if marker == 0xFE:
         return False
     if 0xE0 <= marker <= 0xEF:
-        return (
+        return not scanned and (
             (marker == 0xE0 and payload.startswith(b"JFIF\x00"))
             or (marker == 0xE2 and payload.startswith(b"ICC_PROFILE\x00"))
             or (marker == 0xEE and payload.startswith(b"Adobe"))
@@ -259,6 +274,7 @@ def strip_jpeg(data: bytes) -> bytes:
         raise MediaFormatError("JPEG start marker is missing")
     kept: list[bytes] = []
     orientation: int | None = None
+    scanned = False
     offset = 2
     while True:
         if offset + 2 > len(data) or data[offset] != 0xFF:
@@ -277,15 +293,16 @@ def strip_jpeg(data: bytes) -> bytes:
         if offset + 4 > len(data) or end < offset + 4 or end > len(data):
             raise MediaFormatError("JPEG segment is truncated")
         payload = data[offset + 4 : end]
-        if _keeps_jpeg_segment(marker, payload):
+        if _keeps_jpeg_segment(marker, payload, scanned):
             kept.append(data[offset:end])
-        elif marker == 0xE1 and payload.startswith(EXIF_HEADER) and orientation is None:
+        elif marker == 0xE1 and payload.startswith(EXIF_HEADER) and orientation is None and not scanned:
             orientation = _orientation(payload[len(EXIF_HEADER) :])
         offset = end
         if marker == 0xDA:
             end = _scan_end(data, offset)
             kept.append(data[offset:end])
             offset = end
+            scanned = True
     if orientation is not None:
         kept.insert(1 if kept and kept[0].startswith(b"\xff\xe0") else 0, _orientation_segment(orientation))
     return b"".join((JPEG_SOI, *kept, JPEG_EOI))

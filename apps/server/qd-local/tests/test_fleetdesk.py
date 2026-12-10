@@ -633,7 +633,7 @@ class FetchProofTest(DeskCase):
         self.assertEqual(self.home.transport.calls, [])
         self.assertTrue(self.home.store.has_grant(self.sha256, f"fleet:{support.LEDGER_A}"))
         self.assertTrue(self._fleets()["cards"][0]["proof"][0]["available"])
-        served = self.home.call("GET", f"/captain/media/{self.sha256}")
+        served = self.home.call("GET", f"/captain/media/{self.sha256}?realm=fleet%3A{support.LEDGER_A}")
         self.assertEqual(served.content(), self.data)
         self.assertEqual(self._fetch(key="request-key-0002").json["answerState"], "applied")
 

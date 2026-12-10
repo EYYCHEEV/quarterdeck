@@ -1,14 +1,16 @@
 import hashlib
+import io
 import stat
 import sys
 import threading
 import unittest
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from localmedia import MediaRefusedError
-from media_rules import MAX_MEDIA_BYTES
+from media_rules import MAX_MEDIA_BYTES, inert_html
 from picture_clean import clean
 
 import support
@@ -22,9 +24,18 @@ class MediaCase(unittest.TestCase):
         self.home.login()
         self.media_csp = support.contract()["mediaCsp"]
 
-    def _get(self, sha256: str, span: str | None = None, query: str = "") -> support.Reply:
+    def _get(
+        self,
+        sha256: str,
+        span: str | None = None,
+        query: str = "",
+        realm: str | None = "seat:bot-a",
+        method: str = "GET",
+    ) -> support.Reply:
         headers: dict[str, str | None] = {} if span is None else {"Range": span}
-        return self.home.call("GET", f"/captain/media/{sha256}{query}", headers=headers)
+        named = ([] if realm is None else [f"realm={quote(realm, safe='')}"]) + ([query] if query else [])
+        path = f"/captain/media/{sha256}{'?' if named else ''}{'&'.join(named)}"
+        return self.home.call(method, path, headers=headers)
 
 
 class UploadTest(MediaCase):
@@ -61,6 +72,43 @@ class UploadTest(MediaCase):
         self.assertEqual(reply["size"], len(cleaned))
         self.assertEqual(self._get(reply["sha256"]).content(), cleaned)
         self.assertIsNone(self.home.store.blob(hashlib.sha256(raw).hexdigest()))
+
+    def test_a_jpeg_is_cut_at_its_end_marker_and_loses_metadata_placed_after_a_scan(self) -> None:
+        def segment(marker: int, payload: bytes) -> bytes:
+            return bytes((0xFF, marker)) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+        start = b"\xff\xd8" + segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+        table = segment(0xDB, b"\x00\x01\x02")
+        scan = segment(0xDA, b"\x00\x00") + b"\x11\xff\x00\xd9\x22\xff\xd0\x33"
+        hidden = segment(0xE1, b"Exif\x00\x00made on example.test")
+        second = b"\xff\xd8" + hidden + table + scan + b"\xff\xd9"
+        raw = start + hidden + table + scan + hidden + segment(0xFE, b"example.test") + scan + b"\xff\xd9" + second
+        wanted = start + table + scan + scan + b"\xff\xd9"
+        self.assertEqual(clean(raw), wanted)
+        self.assertEqual(clean(wanted + b"\x00\x00\x00\x18ftypmp42 example.test"), wanted)
+        reply = self.home.upload("bot-a", raw, "shot.jpg")
+        self.assertEqual((reply["mime"], reply["size"]), ("image/jpeg", len(wanted)))
+        self.assertEqual(self._get(reply["sha256"]).content(), wanted)
+
+    def test_inert_html_renames_every_opener_that_could_open_a_connection(self) -> None:
+        renamed = (
+            b"<LINK/REL=dns-prefetch/HREF=//example.test>",
+            b"<link\nrel=prefetch href=//example.test",
+            b"<li<link rel=preload href=//example.test>nk>",
+            b"<!--><link rel=preconnect href=//example.test>-->",
+            b"<svg><style></svg><link rel=preconnect href=//example.test>",
+            b'<base href="https://example.test/">',
+            b'<meta content="a>b" http-equiv=refresh>',
+            b"<meta content=x<link/http-equiv=refresh>",
+        )
+        for page in renamed:
+            with self.subTest(page=page):
+                shown = inert_html(page)
+                self.assertEqual(len(shown), len(page))
+                self.assertNotRegex(shown, rb"(?i)<(link|base|meta)[\t\n\f\r />]")
+        for page in (support.HTML_PAGE, b'<meta charset="utf-8"><linker><metadata><basefont>', b""):
+            with self.subTest(page=page):
+                self.assertEqual(inert_html(page), page)
 
     def test_a_broken_picture_is_refused(self) -> None:
         reply = self.home.upload("bot-a", support.png()[:-20], "shot.png")
@@ -136,12 +184,25 @@ class ServeTest(MediaCase):
             self.assertEqual((reply.status, reply.json), (416, {"error": "range"}))
             self.assertEqual(reply.header("Content-Range"), f"bytes */{total}")
 
-    def test_an_ungranted_blob_is_forbidden_whole_and_by_range(self) -> None:
+    def test_an_ungranted_blob_is_not_found_whole_and_by_range(self) -> None:
         self.home.store._db.execute("DELETE FROM blob_grants")
         for span in (None, "bytes=0-9", "bytes=999999999-"):
             reply = self._get(self.sha256, span)
-            self.assertEqual((reply.status, reply.json), (403, {"error": "forbidden"}))
+            self.assertEqual((reply.status, reply.json), (404, {"error": "not_found"}))
             self.assertIsNone(reply.response.stream)
+
+    def test_a_blob_is_served_only_from_the_realm_that_holds_it(self) -> None:
+        self.home.register("bot-b")
+        for realm in (None, "captain", "seat:bot-b", "fleet:x", ""):
+            for method in ("GET", "HEAD"):
+                with self.subTest(realm=realm, method=method):
+                    self.assertEqual(self._get(self.sha256, realm=realm, method=method).status, 404)
+        self.assertEqual(self._get(self.sha256, query="realm=seat%3Abot-b").status, 400)
+        note = b"notes from the captain\n"
+        mine = self.home.blobs.ingest(io.BytesIO(note).read, len(note), "captain", clean=False).sha256
+        self.assertEqual(self._get(mine, realm=None).content(), note)
+        self.assertEqual(self._get(mine, realm="captain").status, 200)
+        self.assertEqual(self._get(mine).status, 404)
 
     def test_an_unknown_blob_is_not_found(self) -> None:
         for span in (None, "bytes=0-9"):
@@ -160,11 +221,11 @@ class ServeTest(MediaCase):
     def test_download_marks_the_response_as_an_attachment(self) -> None:
         page = self.home.upload("bot-a", support.HTML_PAGE)["sha256"]
         inline = self._get(page).header("Content-Disposition") or ""
-        saved = self._get(page, query="?download=1").header("Content-Disposition") or ""
+        saved = self._get(page, query="download=1").header("Content-Disposition") or ""
         self.assertTrue(inline.startswith("inline"))
         self.assertTrue(saved.startswith("attachment"))
-        self.assertEqual(self._get(page, query="?download=yes").status, 400)
-        self.assertEqual(self._get(page, query="?path=/etc/hosts").status, 400)
+        self.assertEqual(self._get(page, query="download=yes").status, 400)
+        self.assertEqual(self._get(page, query="path=/etc/hosts").status, 400)
 
     def test_an_html_blob_is_inert(self) -> None:
         page = self.home.upload("bot-a", support.HTML_PAGE)["sha256"]
@@ -180,8 +241,27 @@ class ServeTest(MediaCase):
             )
             self.assertEqual(reply.header("Content-Security-Policy"), self.media_csp)
 
+    def test_an_html_blob_shown_inline_cannot_open_a_connection_and_a_download_is_byte_exact(self) -> None:
+        page = (
+            b'<!doctype html><html><head><meta charset="utf-8">'
+            b'<LINK rel="preconnect" href="https://example.test">'
+            b'<base href="https://example.test/"><meta http-equiv="refresh" content="0;url=https://example.test/">'
+            b'<meta name="viewport" content="width=device-width"></head><body>proof</body></html>'
+        )
+        sha256 = self.home.upload("bot-a", page)["sha256"]
+        reply = self._get(sha256)
+        shown = reply.content()
+        self.assertEqual((reply.header("Content-Length"), len(shown)), (str(len(page)), len(page)))
+        self.assertEqual(shown, inert_html(page))
+        self.assertNotRegex(shown, rb"(?i)<(link|base)[\s/>]")
+        self.assertNotIn(b"<meta http-equiv", shown)
+        self.assertIn(b'<meta name="viewport" content="width=device-width"></head><body>proof</body>', shown)
+        part = self._get(sha256, "bytes=50-80")
+        self.assertEqual((part.status, part.content()), (206, shown[50:81]))
+        self.assertEqual(self._get(sha256, query="download=1").content(), page)
+
     def test_head_answers_without_a_body(self) -> None:
-        reply = self.home.call("HEAD", f"/captain/media/{self.sha256}")
+        reply = self._get(self.sha256, method="HEAD")
         self.assertEqual((reply.status, reply.content()), (200, b""))
         self.assertEqual(reply.header("Content-Length"), str(len(self.data)))
 

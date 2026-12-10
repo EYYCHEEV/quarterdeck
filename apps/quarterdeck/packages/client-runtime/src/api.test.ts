@@ -8,9 +8,11 @@ import {
   createHttpClient,
   createSseParser,
   encodeColonPathId,
+  fleetRealm,
   type HttpDeps,
   quoteAsText,
   RETRY_FIRST_MS,
+  seatRealm,
   SessionNeeded,
   type SseFrame,
 } from "./api.ts";
@@ -368,6 +370,29 @@ describe("the HTTP client", () => {
     const quoted = { text: "see", clientId: "k1", attachments: files, quote: { id: "m1", text: "the suite" } };
     expect(calls[2]?.body).toEqual({ ...quoted, csrf: "word-2" });
     expect(calls[3]?.body).toEqual({ text: "> the suite\n\nsee", clientId: "k1", attachments: files, csrf: "word-3" });
+  });
+
+  it("asks for the captain's own upload with no realm in the address", () => {
+    const { client } = harness(() => json(200, {}));
+    const sha256 = "c".repeat(64);
+    expect(client.mediaUrl(sha256)).toBe(`/captain/media/${sha256}`);
+    expect(client.mediaUrl(sha256, undefined, true)).toBe(`/captain/media/${sha256}?download=1`);
+  });
+
+  it("names the seat or the fleet ledger whose realm holds a file, with the colon escaped", () => {
+    const { client } = harness(() => json(200, {}));
+    const sha256 = "c".repeat(64);
+    expect(client.mediaUrl(sha256, seatRealm("alba"))).toBe(`/captain/media/${sha256}?realm=seat%3Aalba`);
+    expect(client.mediaUrl(sha256, seatRealm("seat_bot-b"))).toBe(`/captain/media/${sha256}?realm=seat%3Aseat_bot-b`);
+    expect(client.mediaUrl(sha256, fleetRealm(LEDGER))).toBe(`/captain/media/${sha256}?realm=fleet%3A${LEDGER}`);
+    expect(client.mediaUrl(sha256, seatRealm("a b&c=d"))).toBe(`/captain/media/${sha256}?realm=seat%3Aa%20b%26c%3Dd`);
+  });
+
+  it("carries both the realm and the download key when a file from a realm is saved", () => {
+    const { client } = harness(() => json(200, {}));
+    const sha256 = "c".repeat(64);
+    expect(client.mediaUrl(sha256, seatRealm("alba"), true)).toBe(`/captain/media/${sha256}?realm=seat%3Aalba&download=1`);
+    expect(client.mediaUrl(sha256, fleetRealm(LEDGER), true)).toBe(`/captain/media/${sha256}?realm=fleet%3A${LEDGER}&download=1`);
   });
 
   it("renews a csrf word that a local home refuses with 403, and does not resend any other 403", async () => {

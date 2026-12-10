@@ -52,6 +52,7 @@ MAX_ANSWERS = 64
 MAX_ATTACHMENTS = 8
 ATTACHMENT_KEYS = frozenset({"sha256", "mime", "size", "name"})
 ORIGIN_KEYS = frozenset({"seatId", "messageId", "from", "at", "textSha256"})
+CAPTAIN_REALM = "captain"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 FLEET_CARD = re.compile(
     r"fleet:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,9}:[A-Za-z0-9._-]{1,80}"
@@ -1010,29 +1011,29 @@ class CardService:
             return None
         return self.chat_sent(bot, message_id)
 
-    def check_chat_attachments(self, value: Any) -> list[dict[str, Any]]:
-        receipts = self.receipts
+    def _held_attachment(self, item: Mapping[str, Any], origin: str | None) -> Any:
+        for realm in (CAPTAIN_REALM,) if origin is None else (CAPTAIN_REALM, f"seat:{origin}"):
+            blob = self.receipts.blob(item["sha256"], realm)
+            if blob is not None and (blob.mime, blob.size_bytes) == (item["mime"], item["size"]):
+                return blob
+        return None
+
+    def check_chat_attachments(self, value: Any, origin: str | None = None) -> list[dict[str, Any]]:
         shown = chat_attachments(value)
-        if receipts is None or shown is None:
+        if self.receipts is None or shown is None or any(self._held_attachment(item, origin) is None for item in shown):
             raise ChatAttachmentRefusedError("chat attachment is invalid")
-        for item in shown:
-            blob = receipts.blob(item["sha256"])
-            if (
-                blob is None
-                or blob.mime != item["mime"]
-                or blob.size_bytes != item["size"]
-                or not receipts.granted(item["sha256"])
-            ):
-                raise ChatAttachmentRefusedError("chat attachment is invalid")
         return shown
 
     def grant_chat_attachments(
         self,
         bot: str,
         attachments: Iterable[Mapping[str, Any]],
+        origin: str | None = None,
     ) -> None:
         for item in attachments:
-            self.receipts.grant(f"seat:{bot}", item["sha256"])
+            held = self._held_attachment(item, origin)
+            if held is not None:
+                self.receipts.grant(held.realm, f"seat:{bot}", item["sha256"])
 
     def _chat_event(
         self,

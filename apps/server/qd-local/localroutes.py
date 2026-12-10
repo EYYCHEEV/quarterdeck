@@ -72,7 +72,7 @@ BODIES = {
 }
 QUERIES = {
     THREAD: frozenset({"before", "after"}),
-    MEDIA: frozenset({"download"}),
+    MEDIA: frozenset({"download", "realm"}),
 }
 PARAMETERS = {
     "seat_id": (SEAT_ID,),
@@ -418,7 +418,8 @@ class LocalApp:
         if download not in (None, "1"):
             raise RefusedError(400, "bad_request")
         ranges = localguard.header_values(call.request.headers, "range")
-        served = self._blobs.serve(call.value, ranges, download=download == "1")
+        realm = call.query.get("realm", CAPTAIN_REALM)
+        served = self._blobs.serve(call.value, realm, ranges, download=download == "1")
         return Response(served.status, served.headers, stream=lambda _stop: served.chunks)
 
     def _events(self, call: Call) -> Response:

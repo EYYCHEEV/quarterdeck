@@ -257,7 +257,7 @@ export interface App {
   readonly drafts: DraftStore;
   readonly boot: () => Promise<void>;
   readonly dispose: () => void;
-  readonly mediaUrl: (sha256: string) => string;
+  readonly mediaUrl: (sha256: string, realm?: string, download?: boolean) => string;
   readonly message: (key: string) => Message | null;
   readonly keyOfId: (messageId: string) => string | null;
   readonly seatName: (seatId: string) => string;
@@ -793,7 +793,7 @@ export const createApp = (options: AppOptions): App => {
       drafts.flush();
       registry.dispose();
     },
-    mediaUrl: (sha256) => client.mediaUrl(sha256),
+    mediaUrl: (sha256, realm, download) => client.mediaUrl(sha256, realm, download),
     message,
     keyOfId: (messageId) => keysById.get(messageId) ?? null,
     seatName: (seatId) => get().seats.find((seat) => seat.seatId === seatId)?.name ?? seatId,

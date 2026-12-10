@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -40,6 +41,7 @@ GRANT: Final = (
     "INSERT INTO blob_grants VALUES (?, ?, ?, ?) ON CONFLICT(realm, sha256) DO UPDATE SET mime = excluded.mime"
 )
 CLEANED_TYPES: Final = frozenset({"image/png", "image/jpeg"})
+PICTURE_TYPES: Final = CLEANED_TYPES | {"image/webp"}
 PRESIGN_INLINE_TYPES: Final = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp", "video/webm", "video/mp4"}
 )
@@ -224,6 +226,7 @@ class UploadIntent:
     size_bytes: int
     declared_mime: str
     fleet: FleetUpload | None = None
+    clean: bool = False
 
 
 class Readable(Protocol):
@@ -428,6 +431,16 @@ class MediaCatalog:
             "SELECT r.mime, r.size_bytes, r.object_key FROM remote_objects r "
             "JOIN blob_grants g ON g.realm = r.realm AND g.sha256 = r.sha256 "
             "WHERE r.realm = ? AND r.sha256 = ? AND r.stored = 1",
+            realm,
+            sha256,
+        )
+        if row is None:
+            return None
+        return RemoteObject(BlobInfo(sha256, str(row[0]), int(row[1]), "s3"), str(row[2]))
+
+    def planned_remote(self, realm: str, sha256: str) -> RemoteObject | None:
+        row = self._one(
+            "SELECT mime, size_bytes, object_key FROM remote_objects WHERE realm = ? AND sha256 = ?",
             realm,
             sha256,
         )
@@ -723,8 +736,14 @@ class DiskStreamingMediaBackend:
         if span is not None:
             headers.append(("Content-Range", f"bytes {start}-{end}/{size}"))
         headers.append(("Content-Length", str(end - start + 1)))
-        body = self._stream(path, start, end - start + 1, lambda: self._catalog.granted(realm, sha256))
+        if info.mime == exif_clean.HTML and not download:
+            body = self._inert(path, start, end - start + 1)
+        else:
+            body = self._stream(path, start, end - start + 1, lambda: self._catalog.granted(realm, sha256))
         return MediaResponse(200 if span is None else 206, tuple(headers), body)
+
+    def _inert(self, path: str, start: int, length: int) -> Iterator[bytes]:
+        yield exif_clean.inert_html(pathlib.Path(path).read_bytes())[start : start + length]
 
     def _stream(self, path: str, start: int, length: int, still_granted: Callable[[], bool]) -> Iterator[bytes]:
         with pathlib.Path(path).open("rb") as handle:
@@ -767,17 +786,20 @@ class S3PresignedMediaBackend:
         *,
         clock: Callable[[], datetime.datetime] = utc_now,
         inline_max_bytes: int = INLINE_MAX_BYTES,
+        probe: Callable[[str], sigv4.HttpResult] | None = None,
     ) -> None:
         self._catalog = catalog
         self._presigner = presigner
         self._inline = inline
         self._clock = clock
         self._inline_max_bytes = inline_max_bytes
+        self._probe = probe
 
     def begin_upload(self, intent: UploadIntent) -> UploadPlan:
         mime = exif_clean.normalize_mime(intent.declared_mime)
-        presigned = mime in PRESIGN_TYPES
-        require_size(intent.size_bytes, MAX_OBJECT_BYTES if presigned else self._inline_max_bytes)
+        cleaned = intent.clean and mime in PICTURE_TYPES
+        presigned = mime in PRESIGN_TYPES and not cleaned
+        require_size(intent.size_bytes, MAX_OBJECT_BYTES if presigned or cleaned else self._inline_max_bytes)
         self._catalog.authorize_upload(intent.realm, intent.fleet, require_sha256(intent.sha256))
         if not presigned:
             return UploadPlan("direct")
@@ -809,7 +831,26 @@ class S3PresignedMediaBackend:
             max_bytes=self._inline_max_bytes,
         )
 
+    def _confirm_stored(self, realm: str, sha256: str, probe: Callable[[str], sigv4.HttpResult]) -> None:
+        planned = self._catalog.planned_remote(realm, sha256)
+        if planned is None:
+            raise MediaDeniedError
+        try:
+            found = probe(planned.object_key)
+        except (OSError, http.client.HTTPException) as error:
+            raise MediaUnavailableError from error
+        if found.status >= 500:
+            raise MediaUnavailableError
+        if (
+            found.status != 200
+            or found.headers.get("content-length") != str(planned.info.size_bytes)
+            or found.headers.get("x-amz-checksum-sha256") != base64.b64encode(bytes.fromhex(sha256)).decode()
+        ):
+            raise MediaRejectedError("the stored object does not match its plan", status=409, code="upload_not_stored")
+
     def complete_upload(self, realm: str, sha256: str) -> BlobInfo:
+        if self._probe is not None:
+            self._confirm_stored(realm, sha256, self._probe)
         return self._catalog.complete_remote(realm, sha256)
 
     def head(self, realm: str, sha256: str) -> BlobInfo | None:
@@ -820,6 +861,7 @@ class S3PresignedMediaBackend:
         return self._presigner.get(
             remote.object_key,
             now=self._clock(),
+            ttl_s=self._presigner.max_ttl_s,
             response_content_type=remote.info.mime if inline else exif_clean.OCTET_STREAM,
             response_content_disposition=disposition(remote.info.mime, remote.info.sha256, inline=inline),
         )
@@ -850,7 +892,7 @@ class S3PresignedMediaBackend:
         if remote is None:
             return self._inline.ticket(realm, sha256)
         url = self._get_url(remote, inline=False)
-        return MediaTicket(url, sha256, remote.info.size_bytes, remote.info.mime, self._presigner.default_ttl_s)
+        return MediaTicket(url, sha256, remote.info.size_bytes, remote.info.mime, self._presigner.max_ttl_s)
 
 
 def fetch_presigned(url: str, *, range_header: str | None = None, timeout_s: float = 10.0) -> sigv4.HttpResult:

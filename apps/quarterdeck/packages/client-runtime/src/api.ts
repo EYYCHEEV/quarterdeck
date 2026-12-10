@@ -24,6 +24,8 @@ import {
   uploadFromWire,
 } from "@quarterdeck/contracts";
 
+export type MediaUrl = (sha256: string, realm?: string, download?: boolean) => string;
+
 export interface QdClient {
   readonly meta: () => Promise<Meta | null>;
   readonly chats: () => Promise<ReadonlyArray<Seat>>;
@@ -37,7 +39,7 @@ export interface QdClient {
   readonly fetchProof: (card: Card, sha256: string, requestKey: string) => Promise<AnswerOutcome>;
   readonly fenceMachine: (machineUid: string) => Promise<AnswerOutcome>;
   readonly putTheme: (theme: Theme) => Promise<void>;
-  readonly mediaUrl: (sha256: string, download?: boolean) => string;
+  readonly mediaUrl: MediaUrl;
   readonly subscribe: (onEvent: (event: QdEvent) => void, onLink: (up: boolean) => void) => () => void;
 }
 
@@ -102,6 +104,17 @@ export const RETRY_MAX_MS = 15_000;
 const META_PATH = "/captain/api/meta";
 
 const seatPath = (seatId: string): string => `/captain/api/chat/${encodeURIComponent(seatId)}`;
+
+export const seatRealm = (seatId: string): string => `seat:${seatId}`;
+
+export const fleetRealm = (ledgerId: string): string => `fleet:${ledgerId}`;
+
+export const mediaPath: MediaUrl = (sha256, realm, download) => {
+  const named = realm === undefined ? "" : `realm=${encodeURIComponent(realm)}`;
+  const saved = download === true ? "download=1" : "";
+  const query = named === "" || saved === "" ? named + saved : `${named}&${saved}`;
+  return `/captain/media/${sha256}${query === "" ? "" : `?${query}`}`;
+};
 
 export const encodeColonPathId = (id: string, plain = false): string => {
   const parts = id.split(":");
@@ -374,7 +387,7 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
       const reply = await write("PUT", "/captain/api/preferences", { theme }, true);
       if (!reply.ok) throw new Error(`preferences answered ${reply.status}`);
     },
-    mediaUrl: (sha256, download) => `/captain/media/${sha256}${download === true ? "?download=1" : ""}`,
+    mediaUrl: mediaPath,
     subscribe,
   };
 };

@@ -1533,13 +1533,19 @@ textarea::placeholder {
   border: var(--line-w) solid var(--line-strong);
   border-radius: var(--radius-key);
   opacity: 0;
+  pointer-events: none;
   transition: opacity var(--dur-press) linear;
+}
+.qd-msg[data-sender="captain"] > .qd-tools {
+  right: auto;
+  left: var(--space-5);
 }
 .qd-msg:hover > .qd-tools,
 .qd-msg:focus-within > .qd-tools,
 .qd-msg[data-focused="true"] > .qd-tools,
 .qd-tools[data-open="true"] {
   opacity: 1;
+  pointer-events: auto;
 }
 .qd-tools .qd-icon {
   min-width: 30px;

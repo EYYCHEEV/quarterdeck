@@ -213,7 +213,7 @@ class ListenTest(ServerCase):
     def test_media_is_served_over_http_with_a_range(self) -> None:
         self._login()
         blob = self.runtime.blobs.ingest(lambda count: b"0123456789"[:count], 10, "seat:bot-a", clean=False)
-        target = f"/captain/media/{blob.sha256}"
+        target = f"/captain/media/{blob.sha256}?realm=seat%3Abot-a"
         status, headers, body = self._request("GET", target, extra="Range: bytes=2-5")
         self.assertEqual((status, body), (206, b"2345"))
         self.assertEqual(headers["content-range"], "bytes 2-5/10")

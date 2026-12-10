@@ -227,8 +227,12 @@ class WireParityTests(PairCase):
     def test_both_homes_serve_an_html_proof_inert(self) -> None:
         for mode, wire in self.wires().items():
             with self.subTest(mode=mode):
-                status, headers, body = wire.ask("GET", f"/captain/media/{support.PAGE}")
+                ledger = wire.read("GET", "/captain/fleets")[1]["cards"][0]["origin"]["ledgerId"]
+                shown = f"/captain/media/{support.PAGE}?realm=fleet%3A{ledger}"
+                status, headers, body = wire.ask("GET", shown)
                 self.assertEqual((status, body), (200, support.PAGE_BYTES))
+                self.assertEqual(wire.ask("GET", f"/captain/media/{support.PAGE}")[0], 404)
+                self.assertEqual(wire.ask("GET", f"/captain/media/{support.PAGE}?realm=seat%3Abot-b")[0], 404)
                 self.assertEqual(headers["content-security-policy"], self.contract["mediaCsp"])
                 self.assertEqual(headers["x-content-type-options"], "nosniff")
 

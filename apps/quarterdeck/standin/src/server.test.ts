@@ -9,7 +9,10 @@ import {
   EXAMPLE_BASE,
   EXAMPLE_MEDIA,
   EXAMPLE_VIDEO_SHA,
+  fleetRealm,
   LEDGER_MAIN,
+  mediaPath,
+  seatRealm,
 } from "@quarterdeck/client-runtime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vite-plus/test";
 
@@ -190,6 +193,11 @@ describe("the stand-in server", () => {
     expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(10, 20))).toBe(true);
     expect((await get(`/captain/media/${EXAMPLE_MEDIA.report.sha256}`, { Range: "bytes=999999-" })).status).toBe(416);
     expect((await get(`/captain/media/${"0".repeat(64)}`)).status).toBe(404);
+    const named = await get(mediaPath(EXAMPLE_MEDIA.report.sha256, fleetRealm(LEDGER_MAIN), true));
+    expect(named.status).toBe(200);
+    expect(named.headers.get("content-disposition")).toMatch(/^attachment/);
+    expect(createHash("sha256").update(Buffer.from(await named.arrayBuffer())).digest("hex")).toBe(EXAMPLE_MEDIA.report.sha256);
+    expect((await get(mediaPath(EXAMPLE_MEDIA.diagram.sha256, seatRealm("alba")), { Range: "bytes=0-3" })).status).toBe(206);
   });
 
   it("takes a picture from the real client, serves it back, and carries it on a quoted send", async () => {

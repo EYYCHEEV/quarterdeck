@@ -410,16 +410,16 @@ def held_url_windows(site: Site, checks: Checks) -> Report:
         new_grant = "issued"
     except OSError:
         new_grant = "connection refused"
-    refused = poll_until_refused(urls, 90.0)
+    refused = poll_until_refused(urls, sigv4.MAX_TTL_S + 30.0)
     site.start()
     after_restart = download(site, REALM, kept, PROBE_RANGE).status
     still_revoked = site.call(REALM, "GET", f"/captain/media/{revoked}").status
-    ttl_s = sigv4.DEFAULT_TTL_S
+    ttl_s = sigv4.MAX_TTL_S
     complete = len(refused) == 2
     revoked_window = round(refused["revoked"][0] - revoked_at, 2) if complete else -1.0
     checks.expect("s3: qd-web refuses a new request for a revoked grant at once", new_request == 403)
     checks.expect("s3: a URL issued before revocation keeps working inside its lifetime", held_status == 206)
-    checks.expect("s3: held URLs are refused once the 60 s lifetime ends", complete and revoked_window <= ttl_s)
+    checks.expect("s3: held URLs are refused once the 300 s lifetime ends", complete and revoked_window <= ttl_s)
     checks.expect("s3: no new URL is issued while qd-web is down", new_grant == "connection refused")
     checks.expect("s3: grants survive a qd-web restart", (after_restart, still_revoked) == (206, 403))
     if not complete:
@@ -694,7 +694,7 @@ def recommendation(cost: Report) -> Report:
             "the object store cannot attach the inert CSP to HTML, so HTML previews must stay same-origin on qd-web",
             (
                 "disk revokes on the next range request; a presigned URL already handed out lives until its "
-                f"lifetime ends, at most {sigv4.DEFAULT_TTL_S} s by default"
+                f"lifetime ends, at most {sigv4.MAX_TTL_S} s"
             ),
             f"R2 for {sizes} GB with up to 5M range reads a month costs {prices} USD a month at today's prices",
         ],

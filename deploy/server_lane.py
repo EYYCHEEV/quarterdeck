@@ -226,6 +226,7 @@ def run_suite(name, cwd, pythonpath, arguments, extra):
         env=environment(pythonpath, extra),
         capture_output=True,
         text=True,
+        umask=0o022,
     )
     combined = result.stdout + "\n" + result.stderr
     ran = re.findall(r"^Ran (\d+) tests? in", combined, re.M)

@@ -261,15 +261,23 @@ class HostedCase(unittest.TestCase):
     def enrol_seats(self, tier: str = "A") -> None:
         self.seats = {bot: support.seat(self.store, bot, tier) for bot in ("bot-b", "bot-c")}
 
-    def upload(self, bot: str, data: bytes) -> dict[str, Any]:
-        reply = self.hosted.bots.upload(support.bearer_headers(self.seats[bot]), "", io.BytesIO(data), len(data))
-        self.assertEqual(reply.status, 200)
+    @staticmethod
+    def attachment(reply: Any) -> dict[str, Any]:
         return {
             "sha256": reply.payload["sha256"],
             "mime": reply.payload["mime"],
             "size": reply.payload["size"],
             "name": "notes.txt",
         }
+
+    def upload(self, bot: str, data: bytes) -> dict[str, Any]:
+        reply = self.hosted.bots.upload(support.bearer_headers(self.seats[bot]), "", io.BytesIO(data), len(data))
+        self.assertEqual(reply.status, 200)
+        return self.attachment(reply)
+
+    def keep(self, data: bytes) -> dict[str, Any]:
+        target = support.v2_media.Target(v2_http.CAPTAIN_REALM, True, None, None)
+        return self.attachment(self.hosted.bots.keep(io.BytesIO(data), len(data), target))
 
 
 class WiringTests(HostedCase):
@@ -406,7 +414,13 @@ class BotHttpTests(HostedCase):
         self.assertEqual((status, headers_back["Content-Length"], body), (200, "1024", b""))
         other = support.bearer_headers(self.seats["bot-c"])
         self.assertEqual(self.call("HEAD", f"/bot/media/{sha256}", None, other)[0], 404)
-        path = f"/captain/media/{sha256}"
+        path = f"/captain/media/{sha256}?realm=seat%3Abot-b"
+        for elsewhere in ("", "?realm=captain", "?realm=seat%3Abot-c", f"?realm=fleet%3A{LEDGER}"):
+            for method in ("GET", "HEAD"):
+                with self.subTest(elsewhere=elsewhere, method=method):
+                    self.assertEqual(self.call(method, f"/captain/media/{sha256}{elsewhere}", None, COOKIE)[0], 404)
+        self.assertEqual(self.call("GET", path + "&realm=seat%3Abot-b", None, COOKIE)[0], 400)
+        self.assertEqual(self.call("GET", path + "&seat=bot-b", None, COOKIE)[0], 400)
         status, got, body = self.call("GET", path, None, COOKIE)
         self.assertEqual((status, body), (200, data))
         self.assertEqual(got["X-Content-Type-Options"], "nosniff")
@@ -434,16 +448,41 @@ class BotHttpTests(HostedCase):
         headers = support.bearer_headers(self.machine)
         status, _, raw = self.call("POST", f"/bot/media?ledger_id={LEDGER}", support.PAGE_BYTES, headers)
         self.assertEqual((status, json.loads(raw)["sha256"]), (200, support.PAGE))
-        status, got, body = self.call("GET", f"/captain/media/{support.PAGE}", None, COOKIE)
+        shown = f"/captain/media/{support.PAGE}?realm=fleet%3A{LEDGER}"
+        status, got, body = self.call("GET", shown, None, COOKIE)
         self.assertEqual((status, body), (200, support.PAGE_BYTES))
         self.assertEqual(got["Content-Security-Policy"], support.media_rules.MEDIA_CSP)
         self.assertIn("sandbox", got["Content-Security-Policy"])
         self.assertIn("script-src 'none'", got["Content-Security-Policy"])
         self.assertEqual(got["X-Content-Type-Options"], "nosniff")
         self.assertTrue(got["Content-Disposition"].startswith("inline"))
-        saved = self.call("GET", f"/captain/media/{support.PAGE}?download=1", None, COOKIE)
+        saved = self.call("GET", shown + "&download=1", None, COOKIE)
         self.assertTrue(saved[1]["Content-Disposition"].startswith("attachment"))
         self.assertEqual(got["Cross-Origin-Resource-Policy"], "same-origin")
+
+    def test_an_html_page_shown_inline_cannot_open_a_connection_and_a_download_is_byte_exact(self) -> None:
+        page = (
+            b'<!doctype html><html><head><meta charset="utf-8">'
+            b'<LINK rel="preconnect" href="https://example.test"><link/rel=dns-prefetch/href=//example.test>'
+            b'<base href="https://example.test/"><meta content="0;url=https://example.test/" http-equiv="refresh">'
+            b'<meta name="viewport" content="width=device-width"></head><body>proof</body></html>'
+        )
+        held = self.upload("bot-b", page)
+        self.assertEqual((held["mime"], held["size"]), (support.media_rules.HTML, len(page)))
+        path = f"/captain/media/{held['sha256']}?realm=seat%3Abot-b"
+        status, got, shown = self.call("GET", path, None, COOKIE)
+        self.assertEqual((status, got["Content-Length"], len(shown)), (200, str(len(page)), len(page)))
+        self.assertEqual(shown, support.media_rules.inert_html(page))
+        self.assertNotRegex(shown, rb"(?i)<(link|base)[\s/>]")
+        self.assertNotRegex(shown, rb"(?i)<meta[^>]*http-equiv")
+        self.assertIn(b'<meta name="viewport" content="width=device-width"></head><body>proof</body>', shown)
+        status, got, part = self.call("GET", path, None, dict(COOKIE, Range="bytes=50-80"))
+        self.assertEqual((status, part, got["Content-Range"]), (206, shown[50:81], f"bytes 50-80/{len(page)}"))
+        status, got, saved = self.call("GET", path + "&download=1", None, COOKIE)
+        self.assertEqual((status, saved), (200, page))
+        self.assertEqual(hashlib.sha256(saved).hexdigest(), held["sha256"])
+        status, got, body = self.call("HEAD", path, None, COOKIE)
+        self.assertEqual((status, got["Content-Length"], body), (200, str(len(page)), b""))
 
     def test_an_answer_travels_signed_to_the_machine_and_its_receipt_comes_back(
         self,
@@ -731,15 +770,16 @@ class SeatChatRouteTests(HostedCase):
         self.assertEqual(first["attachments"], [held])
         self.assertNotIn("attachments", second)
 
-    def test_the_captain_can_attach_a_blob_the_store_holds(self) -> None:
-        held = self.upload("bot-b", b"notes from bot-b\n")
+    def test_the_captain_can_attach_a_file_the_captain_holds(self) -> None:
+        held = self.keep(b"notes from the captain\n")
         status, sent = self.send("bot-c", attachments=[held])
         self.assertEqual((status, sent["attachments"]), (200, [held]))
         self.assertEqual(json.loads(self.mail.send_calls[0][2])["attachments"], [held])
         self.assertTrue(self.store.granted(held["sha256"], "seat:bot-c"))
         unknown = dict(held, sha256="c" * 64)
         wrong = dict(held, size=held["size"] + 1)
-        for attachment in (unknown, wrong, {"sha256": held["sha256"]}):
+        elsewhere = self.upload("bot-b", b"notes from bot-b\n")
+        for attachment in (unknown, wrong, {"sha256": held["sha256"]}, elsewhere):
             status, body = self.send("bot-c", clientId="client-2", attachments=[attachment])
             self.assertEqual((status, body), (422, {"error": "attachment"}))
         self.assertEqual(len(self.mail.send_calls), 1)
@@ -752,12 +792,12 @@ class SeatChatRouteTests(HostedCase):
             "size": len(data),
             "name": "notes.txt",
         }
-        self.assertEqual(self.upload("bot-b", data), contract)
+        self.assertEqual(self.keep(data), contract)
         status, sent = self.send("bot-c", attachments=[contract])
         self.assertEqual((status, sent["attachments"]), (200, [contract]))
 
     def test_a_file_is_sent_without_a_caption_and_its_seat_reads_it(self) -> None:
-        held = self.upload("bot-b", b"notes from bot-b\n")
+        held = self.keep(b"notes from the captain\n")
         status, sent = self.send("bot-c", text="", attachments=[held])
         self.assertEqual((status, sent["text"], sent["attachments"]), (200, "", [held]))
         recipient, subject, body, _ = self.mail.send_calls[0]
@@ -1066,10 +1106,27 @@ class CaptainMailboxRouteTests(HostedCase):
         self.assertEqual(self.reread(), [{"id": sent["id"], "from": "captain", "text": text, **extra}])
 
     def test_a_file_with_a_caption_is_mailed_and_read_back_from_the_mail(self) -> None:
+        self.assertEqual(self.send(text="See the notes", attachments=[self.held]), (422, {"error": "attachment"}))
+        self.assertEqual(self.keep(b"notes from bot-b\n"), self.held)
         self.settled(self.send(text="See the notes", attachments=[self.held]), "See the notes", attachments=[self.held])
 
     def test_a_file_without_a_caption_is_mailed_and_read_back_from_the_mail(self) -> None:
+        self.assertEqual(self.keep(b"notes from bot-b\n"), self.held)
         self.settled(self.send(text="", attachments=[self.held]), "", attachments=[self.held])
+
+    def test_a_forwarded_file_is_taken_from_the_seat_it_came_from_and_from_no_other(self) -> None:
+        theirs = dict(self.upload("bot-c", b"notes from bot-c\n"), name="theirs.txt")
+        origin = self.hear("b1", "", attachments=[self.held])
+        for attachment in (theirs, dict(self.held, size=self.held["size"] + 1)):
+            with self.subTest(attachment=attachment["name"]):
+                reply = self.send(text="", attachments=[attachment], forwardedFrom=origin)
+                self.assertEqual(reply[0], 422)
+        self.assertEqual(self.mailed(), [])
+        self.assertIsNone(self.store.blob(self.held["sha256"], "seat:bot-c"))
+        self.assertEqual(self.send(text="", attachments=[self.held], forwardedFrom=origin)[0], 200)
+        granted = self.store.blob(self.held["sha256"], "seat:bot-c")
+        self.assertEqual((granted.mime, granted.size_bytes), (self.held["mime"], self.held["size"]))
+        self.assertIsNone(self.store.blob(self.held["sha256"], "captain"))
 
     def test_forwarded_words_are_mailed_with_where_they_came_from(self) -> None:
         origin = self.hear("b1", "the original words")
@@ -1092,6 +1149,7 @@ class CaptainMailboxRouteTests(HostedCase):
         first = self.send(text="", **fields)
         again = self.send(text="", **fields)
         self.assertEqual((first[0], again[0], again[1]["id"]), (200, 200, first[1]["id"]))
+        self.assertEqual(self.keep(b"notes from bot-b\n"), self.held)
         changed: tuple[dict[str, Any], ...] = (
             {"attachments": [other], "forwardedFrom": origin},
             {"attachments": [self.held, other], "forwardedFrom": origin},
@@ -1224,7 +1282,7 @@ class CaptainUploadTests(HostedCase):
         self.assertEqual(self.post(None, large), (413, {"error": "too_large"}))
         status, headers, _ = self.call("GET", "/captain/media", None, COOKIE)
         self.assertEqual((status, headers["Allow"]), (405, "POST"))
-        self.assertIsNone(self.store.blob(hashlib.sha256(b"x").hexdigest()))
+        self.assertIsNone(self.store.blob(hashlib.sha256(b"x").hexdigest(), "captain"))
         self.gate.refuse = application.AuthenticationRequiredError("sign in")
         self.assertEqual(self.post(b"x"), (401, {"error": "session"}))
 
@@ -1237,29 +1295,99 @@ class RemoteMediaTests(HostedCase):
         self.enrol_seats()
         self.serve()
 
+    def planned(self, bot: str, data: bytes, mime: str) -> Any:
+        wanted = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "mime": mime}
+        return self.bot(self.seats[bot], "POST", "/bot/media/plan", wanted)
+
+    def completed(self, bot: str, data: bytes) -> Any:
+        return self.bot(self.seats[bot], "POST", f"/bot/media/{hashlib.sha256(data).hexdigest()}/complete", {})
+
     def test_a_planned_upload_is_completed_and_the_captain_is_sent_to_the_object_store(self) -> None:
-        data = b"\x89PNG\r\n\x1a\npicture"
+        data = b"\x1a\x45\xdf\xa3 clip from bot-b"
         sha256 = hashlib.sha256(data).hexdigest()
         seat = self.seats["bot-b"]
-        wanted = {"sha256": sha256, "size": len(data), "mime": "image/png"}
-        status, plan = self.bot(seat, "POST", "/bot/media/plan", wanted)
-        self.assertEqual((status, plan["mode"]), (200, "presigned"))
+        status, plan = self.planned("bot-b", data, "video/webm")
+        self.assertEqual((status, plan["mode"], plan["expiresIn"]), (200, "presigned", 60))
         self.assertTrue(plan["url"].startswith(OBJECT_STORE + "/qd-media/"))
         self.assertNotIn(STORAGE["QD_R2_SECRET_ACCESS_KEY"], json.dumps(plan))
-        path = f"/captain/media/{sha256}"
+        path = f"/captain/media/{sha256}?realm=seat%3Abot-b"
         self.assertEqual(self.call("GET", path, None, COOKIE)[0], 404)
-        self.assertEqual(self.bot(self.seats["bot-c"], "POST", f"/bot/media/{sha256}/complete", {})[0], 403)
-        status, done = self.bot(seat, "POST", f"/bot/media/{sha256}/complete", {})
+        self.assertEqual(self.completed("bot-c", data)[0], 403)
+        status, done = self.completed("bot-b", data)
         self.assertEqual((status, done["sha256"], done["realm"]), (200, sha256, "seat:bot-b"))
         status, headers, body = self.call("GET", path, None, COOKIE)
         self.assertEqual((status, body), (307, b""))
         self.assertTrue(headers["Location"].startswith(OBJECT_STORE + "/qd-media/"))
         self.assertIn("X-Amz-Signature=", headers["Location"])
+        self.assertIn("X-Amz-Expires=300&", headers["Location"])
         status, headers, body = self.call("HEAD", path, None, COOKIE)
         shown = (status, headers["Content-Length"], headers["Content-Type"], body)
-        self.assertEqual(shown, (200, str(len(data)), "image/png", b""))
+        self.assertEqual(shown, (200, str(len(data)), "video/webm", b""))
         self.assertNotIn("Location", headers)
         self.assertEqual(self.call("HEAD", f"/bot/media/{sha256}", None, support.bearer_headers(seat))[0], 200)
+        self.assertEqual(self.call("GET", f"/captain/media/{sha256}", None, COOKIE)[0], 404)
+
+    def test_a_seat_picture_never_gets_an_upload_url_so_it_is_always_cleaned_on_the_server(self) -> None:
+        for mime in ("image/jpeg", "image/png", "image/webp", "IMAGE/JPEG; q=1"):
+            with self.subTest(mime=mime):
+                status, plan = self.planned("bot-b", support.JPEG, mime)
+                self.assertEqual((status, plan), (200, {"mode": "direct", "url": None, "headers": {}, "expiresIn": 0}))
+        large = {"sha256": "c" * 64, "size": support.media_rules.MAX_MEDIA_BYTES, "mime": "image/jpeg"}
+        self.assertEqual(self.bot(self.seats["bot-b"], "POST", "/bot/media/plan", large)[1]["mode"], "direct")
+        self.assertEqual(self.planned("bot-b", b"GIF89a moving", "image/gif")[1]["mode"], "presigned")
+        held = self.upload("bot-b", support.JPEG)
+        self.assertEqual(held["mime"], "image/jpeg")
+        path = f"/captain/media/{held['sha256']}?realm=seat%3Abot-b"
+        status, _, stored = self.call("GET", path, None, COOKIE)
+        self.assertEqual((status, hashlib.sha256(stored).hexdigest()), (200, held["sha256"]))
+        self.assertNotIn(b"LOCATION", stored)
+
+    def test_a_seat_that_claims_another_seats_picture_changes_nothing_the_captain_gets(self) -> None:
+        picture = self.upload("bot-c", support.JPEG)
+        sha256 = picture["sha256"]
+        path = f"/captain/media/{sha256}?realm=seat%3Abot-c"
+        before = [self.call(method, path, None, COOKIE) for method in ("GET", "HEAD")]
+        self.assertEqual((before[0][0], hashlib.sha256(before[0][2]).hexdigest()), (200, sha256))
+        claim = {"sha256": sha256, "size": 1, "mime": "application/zip"}
+        status, plan = self.bot(self.seats["bot-b"], "POST", "/bot/media/plan", claim)
+        self.assertEqual((status, plan["mode"]), (200, "presigned"))
+        status, done = self.bot(self.seats["bot-b"], "POST", f"/bot/media/{sha256}/complete", {})
+        self.assertEqual((status, done["mime"], done["size"]), (200, "application/zip", 1))
+        after = [self.call(method, path, None, COOKIE) for method in ("GET", "HEAD")]
+        for earlier, later in zip(before, after, strict=True):
+            self.assertEqual((later[0], later[2]), (earlier[0], earlier[2]))
+            for name in ("Content-Type", "Content-Length", "Content-Disposition"):
+                self.assertEqual(later[1][name], earlier[1][name], name)
+        self.assertEqual(
+            (after[1][1]["Content-Type"], after[1][1]["Content-Length"]), ("image/jpeg", str(picture["size"]))
+        )
+        claimed = self.call("HEAD", f"/captain/media/{sha256}?realm=seat%3Abot-b", None, COOKIE)
+        self.assertEqual(
+            (claimed[0], claimed[1]["Content-Type"], claimed[1]["Content-Length"]), (200, "application/zip", "1")
+        )
+        self.say("bot-c", "bot-c", "see the picture", "c1@example.test", attachments=[picture])
+        self.assertEqual(self.thread("bot-c")["messages"][-1]["attachments"], [picture])
+
+    def test_a_claim_made_before_the_real_upload_does_not_shadow_it(self) -> None:
+        clip = b"\x1a\x45\xdf\xa3 clip from bot-c"
+        sha256 = hashlib.sha256(clip).hexdigest()
+        claim = {"sha256": sha256, "size": 1, "mime": "application/zip"}
+        self.assertEqual(self.bot(self.seats["bot-b"], "POST", "/bot/media/plan", claim)[0], 200)
+        self.assertEqual(self.completed("bot-b", clip)[0], 200)
+        status, plan = self.planned("bot-c", clip, "video/webm")
+        self.assertEqual((status, plan["mode"]), (200, "presigned"))
+        self.assertEqual(self.completed("bot-c", clip)[0], 200)
+        mine, theirs = (
+            self.call("GET", f"/captain/media/{sha256}?realm=seat%3A{bot}", None, COOKIE)[1]["Location"]
+            for bot in ("bot-c", "bot-b")
+        )
+        self.assertEqual(mine.partition("?")[0], plan["url"].partition("?")[0])
+        self.assertNotEqual(mine.partition("?")[0], theirs.partition("?")[0])
+        self.assertIn("response-content-type=video%2Fwebm", mine)
+        status, headers, _ = self.call("HEAD", f"/captain/media/{sha256}?realm=seat%3Abot-c", None, COOKIE)
+        self.assertEqual(
+            (status, headers["Content-Type"], headers["Content-Length"]), (200, "video/webm", str(len(clip)))
+        )
 
     def test_a_small_text_file_still_goes_through_the_server(self) -> None:
         seat = self.seats["bot-b"]
@@ -1267,7 +1395,7 @@ class RemoteMediaTests(HostedCase):
         status, plan = self.bot(seat, "POST", "/bot/media/plan", wanted)
         self.assertEqual((status, plan), (200, {"mode": "direct", "url": None, "headers": {}, "expiresIn": 0}))
         held = self.upload("bot-b", b"notes from bot-b\n")
-        status, _, body = self.call("GET", f"/captain/media/{held['sha256']}", None, COOKIE)
+        status, _, body = self.call("GET", f"/captain/media/{held['sha256']}?realm=seat%3Abot-b", None, COOKIE)
         self.assertEqual((status, body), (200, b"notes from bot-b\n"))
 
 

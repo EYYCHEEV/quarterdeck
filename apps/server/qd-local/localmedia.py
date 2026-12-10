@@ -125,12 +125,10 @@ class BlobStore:
         finally:
             os.close(descriptor)
 
-    def serve(self, sha256: str, ranges: list[str], *, download: bool) -> Served:
+    def serve(self, sha256: str, realm: str, ranges: list[str], *, download: bool) -> Served:
         blob = self._store.blob(sha256)
-        if blob is None:
+        if blob is None or not self._store.has_grant(sha256, realm):
             raise RefusedError(404, "not_found")
-        if not self._store.has_grant(sha256):
-            raise RefusedError(403, "forbidden")
         size = blob.size_bytes
         try:
             if len(ranges) > 1:
@@ -140,7 +138,10 @@ class BlobStore:
             unmet = [("Content-Range", f"bytes */{size}")]
             raise RefusedError(416, "range", headers=unmet) from None
         headers = media_rules.response_headers(blob.mime, size, span, download=download, sha256=sha256)
-        if span is None:
-            return Served(200, headers, _span_chunks(self.path_of(sha256), 0, size))
-        chunks = _span_chunks(self.path_of(sha256), span.start, span.length)
-        return Served(206, headers, chunks)
+        start, length = (0, size) if span is None else (span.start, span.length)
+        if media_rules.shown_inert(blob.mime, download):
+            shown = media_rules.inert_html(b"".join(_span_chunks(self.path_of(sha256), 0, size)))
+            chunks = iter((shown[start : start + length],))
+        else:
+            chunks = _span_chunks(self.path_of(sha256), start, length)
+        return Served(200 if span is None else 206, headers, chunks)

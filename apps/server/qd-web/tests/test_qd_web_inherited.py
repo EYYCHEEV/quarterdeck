@@ -1224,6 +1224,22 @@ class PackagePlanTests(unittest.TestCase):
         )
         self.assertEqual(definition["environment"]["QD_SIGNING_KEY_ID"], "qd-web-1")
 
+    def test_the_state_folder_that_holds_every_upload_is_inside_the_one_writable_mount(self) -> None:
+        (writable,) = (entry for entry in self.fragment()["service"]["definition"]["volumes"] if entry.endswith(":rw"))
+        template = json.loads((PKG / "runtime-config.template.json").read_text(encoding="utf-8"))
+        self.assertIn(Path(writable.split(":")[1]), Path(template["stateDir"]).parents)
+
+    def test_the_store_keys_are_mounted_read_only_as_files_and_never_passed_in_the_environment(self) -> None:
+        definition = self.fragment()["service"]["definition"]
+        environment = definition["environment"]
+        self.assertIn("${QD_ROOT}/secrets/qd-web-r2:/run/quarterdeck-qd-web-r2:ro", definition["volumes"])
+        self.assertEqual(
+            (environment[v2_media.ACCESS_KEY_ID_FILE], environment[v2_media.SECRET_ACCESS_KEY_FILE]),
+            ("/run/quarterdeck-qd-web-r2/access-key-id", "/run/quarterdeck-qd-web-r2/secret-access-key"),
+        )
+        self.assertNotIn(v2_media.ACCESS_KEY_ID, environment)
+        self.assertNotIn(v2_media.SECRET_ACCESS_KEY, environment)
+
     def test_the_fragment_passes_every_media_setting_the_server_reads_as_a_deploy_time_reference(self) -> None:
         environment = self.fragment()["service"]["definition"]["environment"]
         names = (
@@ -1232,11 +1248,15 @@ class PackagePlanTests(unittest.TestCase):
             v2_media.PUBLIC_ENDPOINT,
             v2_media.BUCKET,
             v2_media.REGION,
-            v2_media.ACCESS_KEY_ID,
-            v2_media.SECRET_ACCESS_KEY,
+            v2_media.VERIFY_HEAD,
         )
+        files = (v2_media.ACCESS_KEY_ID_FILE, v2_media.SECRET_ACCESS_KEY_FILE)
         self.assertEqual(
-            {name: value for name, value in environment.items() if name.startswith(("QD_MEDIA_", "QD_R2_"))},
+            {
+                name: value
+                for name, value in environment.items()
+                if name.startswith(("QD_MEDIA_", "QD_R2_")) and name not in files
+            },
             {name: "${" + name + "}" for name in names},
         )
         self.assertEqual(
@@ -1278,6 +1298,20 @@ class PackagePlanTests(unittest.TestCase):
             "a store key in the file": lambda definition: definition["environment"].update(
                 QD_R2_SECRET_ACCESS_KEY="key-a"
             ),
+            "a store key passed by reference": lambda definition: definition["environment"].update(
+                QD_R2_SECRET_ACCESS_KEY="${QD_R2_SECRET_ACCESS_KEY}"
+            ),
+            "a store key file by reference": lambda definition: definition["environment"].update(
+                QD_R2_SECRET_ACCESS_KEY_FILE="${QD_R2_SECRET_ACCESS_KEY_FILE}"
+            ),
+            "a writable key mount": lambda definition: definition["volumes"].__setitem__(
+                definition["volumes"].index("${QD_ROOT}/secrets/qd-web-r2:/run/quarterdeck-qd-web-r2:ro"),
+                "${QD_ROOT}/secrets/qd-web-r2:/run/quarterdeck-qd-web-r2:rw",
+            ),
+            "no key mount": lambda definition: definition["volumes"].remove(
+                "${QD_ROOT}/secrets/qd-web-r2:/run/quarterdeck-qd-web-r2:ro"
+            ),
+            "no stored check setting": lambda definition: definition["environment"].pop("QD_R2_VERIFY_HEAD"),
             "a defaulted reference": lambda definition: definition["environment"].update(
                 QD_MEDIA_BACKEND="${QD_MEDIA_BACKEND:-s3}"
             ),

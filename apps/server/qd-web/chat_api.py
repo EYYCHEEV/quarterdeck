@@ -340,7 +340,10 @@ class ChatApi:
         self._take(request, self._sends, SEND_LIMIT, SEND_WINDOW)
         with MailBoundary("chat mail was not sent"):
             if extra is not None and "attachments" in extra:
-                self.service.grant_chat_attachments(bot, extra["attachments"])
+                origin = extra.get("forwardedFrom")
+                self.service.grant_chat_attachments(
+                    bot, extra["attachments"], None if origin is None else origin["seatId"]
+                )
             identifier, fresh = self.service.send_chat(bot, text, client_id, quote=quote, extra=extra)
         at, text = self._settled(bot, client_id, identifier, text, fresh, quote, extra)
         return self._response(
@@ -379,7 +382,10 @@ class ChatApi:
         owner = self.sessions.authorize_post(request, csrf)
         extra: dict[str, Any] = {}
         if "attachments" in payload:
-            extra["attachments"] = self.service.check_chat_attachments(payload["attachments"])
+            claimed = cards.chat_origin(payload.get("forwardedFrom"))
+            extra["attachments"] = self.service.check_chat_attachments(
+                payload["attachments"], None if claimed is None else claimed["seatId"]
+            )
         bot, client_id = self.service.check_chat_send(
             payload["bot"] if seat is None else seat,
             payload["text"],

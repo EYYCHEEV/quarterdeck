@@ -1,4 +1,4 @@
-import { askRefusal, cardHeader, cardTime, cardTimeWords, isArmed, sizeOf, stamp } from "@quarterdeck/client-runtime";
+import { askRefusal, cardHeader, cardTime, cardTimeWords, fleetRealm, isArmed, sizeOf, stamp } from "@quarterdeck/client-runtime";
 import { type Ask, type Card, type ProofItem, RISK_AXES, type RiskRow } from "@quarterdeck/contracts";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -196,6 +196,7 @@ function DocketList(props: { readonly activeId: string | null }) {
 function Proof(props: { readonly card: Card; readonly proof: ProofItem; readonly writable: boolean }) {
   const app = useApp();
   const { proof } = props;
+  const realm = fleetRealm(props.card.origin.ledgerId);
   const [fetching, setFetching] = useState<"idle" | "busy" | "pending">("idle");
   const fetchHere = (): void => {
     setFetching("busy");
@@ -216,12 +217,12 @@ function Proof(props: { readonly card: Card; readonly proof: ProofItem; readonly
             <button
               type="button"
               data-testid="proof-view"
-              onClick={() => app.setOverlay({ t: "lightbox", src: app.mediaUrl(proof.sha256), alt: proof.label })}
+              onClick={() => app.setOverlay({ t: "lightbox", src: app.mediaUrl(proof.sha256, realm), alt: proof.label })}
             >
               View
             </button>
           ) : null}
-          <VerifiedDownload testId="proof-download" url={app.mediaUrl(proof.sha256)} sha256={proof.sha256} name={proof.label} />
+          <VerifiedDownload testId="proof-download" url={app.mediaUrl(proof.sha256, realm, true)} sha256={proof.sha256} name={proof.label} />
         </span>
       ) : (
         <button
@@ -524,7 +525,7 @@ function DocketDetail(props: { readonly card: Card; readonly nextId: string | nu
                 data-testid="proof-frame"
                 sandbox=""
                 referrerPolicy="no-referrer"
-                src={app.mediaUrl(html.sha256)}
+                src={app.mediaUrl(html.sha256, fleetRealm(card.origin.ledgerId))}
                 title={`${html.label}: inert preview`}
               />
             </section>

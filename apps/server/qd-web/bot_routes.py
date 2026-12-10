@@ -231,7 +231,7 @@ class BotRoutes:
                 self._pinned(target, sha256)
                 self.store.catalog.request_fetch(ledger_id, sha256, target.request_key)
                 fleet = backends.FleetUpload(ledger_id, target.request_key)
-            intent = backends.UploadIntent(target.realm, sha256, v2_store.as_int(size), mime, fleet)
+            intent = backends.UploadIntent(target.realm, sha256, v2_store.as_int(size), mime, fleet, target.clean)
             plan = self.backend.begin_upload(intent)
         except backends.MediaError as refused:
             raise v2_live.RouteRefusedError(refused.status, refused.code) from None

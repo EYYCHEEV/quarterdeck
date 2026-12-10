@@ -29,6 +29,9 @@ INLINE = frozenset(EXTENSIONS) - {"application/pdf"}
 SINGLE_RANGE = re.compile(r"bytes=([0-9]{0,18})-([0-9]{0,18})")
 HTML_START = re.compile(r"\s*(?:<!doctype\s+html|<html[\s>])", re.IGNORECASE)
 TEXT_CONTROLS = frozenset(range(32)) - {9, 10, 12, 13}
+HTML_VOID_OPENER = re.compile(rb"<(link|base|meta)(?=[\t\n\f\r />])", re.IGNORECASE)
+HTML_HTTP_EQUIV = re.compile(rb"http-equiv", re.IGNORECASE)
+HTML_INERT_OPENER = b"<wbr"
 
 
 class RangeRefusedError(ValueError):
@@ -79,6 +82,21 @@ def sniff(head: bytes) -> str:
 
 def is_picture(mime: str) -> bool:
     return mime in PICTURES
+
+
+def shown_inert(mime: str, download: bool) -> bool:
+    return mime == HTML and not download
+
+
+def inert_html(data: bytes) -> bytes:
+    last_refresh = max((found.start() for found in HTML_HTTP_EQUIV.finditer(data)), default=-1)
+
+    def inert(opener: re.Match[bytes]) -> bytes:
+        if opener.group(1).lower() == b"meta" and opener.start() > last_refresh:
+            return opener.group(0)
+        return HTML_INERT_OPENER
+
+    return HTML_VOID_OPENER.sub(inert, data).ljust(len(data))
 
 
 def parse_range(header: str | None, size: int) -> ByteRange | None:

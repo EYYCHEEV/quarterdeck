@@ -1,7 +1,10 @@
 import contextlib
+import functools
 import hashlib
 import os
+import re
 import secrets
+import stat
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,8 +23,19 @@ PUBLIC_ENDPOINT = "QD_R2_PUBLIC_ENDPOINT"
 BUCKET = "QD_R2_BUCKET"
 ACCESS_KEY_ID = "QD_R2_ACCESS_KEY_ID"
 SECRET_ACCESS_KEY = "QD_R2_SECRET_ACCESS_KEY"
+ACCESS_KEY_ID_FILE = "QD_R2_ACCESS_KEY_ID_FILE"
+SECRET_ACCESS_KEY_FILE = "QD_R2_SECRET_ACCESS_KEY_FILE"
 REGION = "QD_R2_REGION"
+VERIFY_HEAD = "QD_R2_VERIFY_HEAD"
 DEFAULT_REGION = "auto"
+REGION_NAME = re.compile(r"[a-z0-9-]+")
+HOST_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+PLAIN_TEXT = re.compile(r"[\x21-\x7e]+")
+SECRET_FILE_MODES = (0o600, 0o400)
+SECRET_FILE_BYTES = 4096
+PROBE_TIMEOUT_S = 10.0
+PROBE_HEADERS = {"x-amz-checksum-mode": "ENABLED"}
+INVALID = "media storage configuration is invalid"
 
 
 class MediaConfigError(RuntimeError):
@@ -56,28 +70,94 @@ class Target:
     wanted: object
 
 
-def presigner_from(environment: Mapping[str, str]) -> sigv4.S3Presigner | None:
-    chosen = environment.get(BACKEND) or "disk"
-    if chosen == "disk":
-        return None
-    address = urlsplit(environment.get(PUBLIC_ENDPOINT) or environment.get(ENDPOINT) or "")
-    bucket = environment.get(BUCKET)
-    key_id = environment.get(ACCESS_KEY_ID)
-    secret = environment.get(SECRET_ACCESS_KEY)
+@dataclass(frozen=True)
+class RemoteStore:
+    presigner: sigv4.S3Presigner
+    private: sigv4.Endpoint
+    verified: bool
+
+
+def _endpoint(raw: str, region: str) -> sigv4.Endpoint:
+    try:
+        address = urlsplit(raw)
+        host, port = address.hostname, address.port
+    except ValueError:
+        raise MediaConfigError(INVALID) from None
     if (
-        chosen != "s3"
+        PLAIN_TEXT.fullmatch(raw) is None
         or address.scheme not in ("https", "http")
-        or not address.netloc
+        or address.username is not None
+        or address.password is not None
+        or host is None
+        or HOST_NAME.fullmatch(host) is None
+        or port == 0
         or address.path not in ("", "/")
         or address.query
         or address.fragment
-        or not bucket
-        or not key_id
-        or not secret
     ):
-        raise MediaConfigError("media storage configuration is invalid")
-    endpoint = sigv4.Endpoint(address.scheme, address.netloc, environment.get(REGION) or DEFAULT_REGION)
-    return sigv4.S3Presigner(sigv4.Credentials(key_id, secret), endpoint, bucket)
+        raise MediaConfigError(INVALID)
+    return sigv4.Endpoint(address.scheme, host if port is None else f"{host}:{port}", region)
+
+
+def _secret_file(path: str) -> str:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            metadata = os.fstat(descriptor)
+            raw = os.read(descriptor, SECRET_FILE_BYTES + 1)
+        finally:
+            os.close(descriptor)
+        value = raw.decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        raise MediaConfigError(INVALID) from None
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or stat.S_IMODE(metadata.st_mode) not in SECRET_FILE_MODES
+        or len(raw) > SECRET_FILE_BYTES
+        or PLAIN_TEXT.fullmatch(value) is None
+    ):
+        raise MediaConfigError(INVALID)
+    return value
+
+
+def _secret(environment: Mapping[str, str], name: str, file_name: str) -> str:
+    inline = environment.get(name)
+    path = environment.get(file_name)
+    if bool(inline) == bool(path):
+        raise MediaConfigError(INVALID)
+    return inline or _secret_file(path or "")
+
+
+def remote_store(environment: Mapping[str, str]) -> RemoteStore | None:
+    chosen = environment.get(BACKEND) or "disk"
+    if chosen == "disk":
+        return None
+    private = environment.get(ENDPOINT)
+    public = environment.get(PUBLIC_ENDPOINT)
+    bucket = environment.get(BUCKET)
+    region = environment.get(REGION) or DEFAULT_REGION
+    verified = environment.get(VERIFY_HEAD) or "0"
+    if (
+        chosen != "s3"
+        or not (private or public)
+        or not bucket
+        or REGION_NAME.fullmatch(region) is None
+        or verified not in ("0", "1")
+    ):
+        raise MediaConfigError(INVALID)
+    reached = {raw: _endpoint(raw, region) for raw in (private, public) if raw}
+    credentials = sigv4.Credentials(
+        _secret(environment, ACCESS_KEY_ID, ACCESS_KEY_ID_FILE),
+        _secret(environment, SECRET_ACCESS_KEY, SECRET_ACCESS_KEY_FILE),
+    )
+    presigner = sigv4.S3Presigner(credentials, reached[public or private or ""], bucket)
+    return RemoteStore(presigner, reached[private or public or ""], verified == "1")
+
+
+def presigner_from(environment: Mapping[str, str]) -> sigv4.S3Presigner | None:
+    remote = remote_store(environment)
+    return None if remote is None else remote.presigner
 
 
 def remote_origin(environment: Mapping[str, str]) -> str | None:
@@ -91,8 +171,14 @@ def backend_from(
     root: str | os.PathLike[str],
 ) -> backends.MediaBackend:
     disk = backends.DiskStreamingMediaBackend(catalog, root)
-    presigner = presigner_from(environment)
-    return disk if presigner is None else backends.S3PresignedMediaBackend(catalog, presigner, disk)
+    remote = remote_store(environment)
+    if remote is None:
+        return disk
+    probe = None
+    if remote.verified:
+        client = sigv4.S3Client(remote.presigner.credentials, remote.private, PROBE_TIMEOUT_S)
+        probe = functools.partial(client.request, "HEAD", remote.presigner.bucket, headers=PROBE_HEADERS)
+    return backends.S3PresignedMediaBackend(catalog, remote.presigner, disk, probe=probe)
 
 
 class MediaFiles:
@@ -184,9 +270,13 @@ class MediaFiles:
             raise MediaRefusedError("media name is invalid")
         return self.root / sha256
 
-    def chunks(self, sha256: str, span: media_rules.ByteRange | None) -> Iterator[bytes]:
+    def chunks(self, sha256: str, span: media_rules.ByteRange | None, *, inert: bool = False) -> Iterator[bytes]:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
         with os.fdopen(os.open(self.path(sha256), flags), "rb") as source:
+            if inert:
+                shown = media_rules.inert_html(source.read())
+                yield shown if span is None else shown[span.start : span.end + 1]
+                return
             remaining = os.fstat(source.fileno()).st_size
             if span is not None:
                 source.seek(span.start)

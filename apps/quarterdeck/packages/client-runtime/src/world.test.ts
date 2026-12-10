@@ -1,8 +1,18 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { BENCH_CARD_TITLE, BENCH_PROOF_LINE, CARD_DEPLOY, CARD_PLAIN, CARD_STUDIO, LEDGER_MAIN, LEDGER_STUDIO } from "./fixture.ts";
+import { fleetRealm, seatRealm } from "./api.ts";
+import {
+  BENCH_CARD_TITLE,
+  BENCH_PROOF_LINE,
+  CARD_DEPLOY,
+  CARD_PLAIN,
+  CARD_STUDIO,
+  EXAMPLE_MEDIA,
+  LEDGER_MAIN,
+  LEDGER_STUDIO,
+} from "./fixture.ts";
 import { receiptOf } from "./receipts.ts";
-import { createWorld, DELIVER_AFTER_MS, READ_AFTER_MS } from "./world.ts";
+import { createExampleClient, createWorld, DELIVER_AFTER_MS, READ_AFTER_MS } from "./world.ts";
 
 const make = (seed: "example" | "bench" = "example") => {
   const timers: Array<{ readonly run: () => void; readonly ms: number }> = [];
@@ -165,5 +175,16 @@ describe("the example world", () => {
       ["m3-max", "offline", "offline"],
     ]);
     expect(world.answer(CARD_DEPLOY, request)).toEqual({ outcome: "applied" });
+  });
+
+  it("shows an example file from its bundled copy whatever realm is named, and asks the named realm for any other file", () => {
+    const client = createExampleClient(make().world);
+    const bundled = EXAMPLE_MEDIA.diagram;
+    expect(client.mediaUrl(bundled.sha256)).toBe(`/example/${bundled.file}`);
+    expect(client.mediaUrl(bundled.sha256, seatRealm("alba"))).toBe(`/example/${bundled.file}`);
+    expect(client.mediaUrl(bundled.sha256, fleetRealm(LEDGER_MAIN), true)).toBe(`/example/${bundled.file}`);
+    const other = "c".repeat(64);
+    expect(client.mediaUrl(other)).toBe(`/captain/media/${other}`);
+    expect(client.mediaUrl(other, seatRealm("dale"))).toBe(`/captain/media/${other}?realm=seat%3Adale`);
   });
 });

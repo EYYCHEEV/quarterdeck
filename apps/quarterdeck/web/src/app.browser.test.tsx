@@ -9,6 +9,7 @@ import {
   createExampleClient,
   createHttpClient,
   createWorld,
+  EXAMPLE_MEDIA,
   exampleCards,
   exampleMachines,
   LEDGER_MAIN,
@@ -204,6 +205,43 @@ it("send: a two-line message is sent whole, the box clears, and the receipt reac
   expect(world.thread("alba")?.at(-1)?.text).toBe("Benchmark message\nSecond benchmark line");
   await until("the read receipt", () => row.querySelector('[data-receipt="read"]') !== null);
 });
+
+for (const width of [1440, 700]) {
+  it(`retry at ${width} px: a mouse click on Not sent · Retry sends the message again without selecting the row, and a sent receipt opens its times`, async () => {
+    let asked = 0;
+    const { world } = await start("/chat/alba", {
+      width,
+      wrap: (client) => ({
+        ...client,
+        send: async (seatId, draft) => {
+          asked += 1;
+          if (asked === 1) throw new Error("the server refused the first send");
+          return client.send(seatId, draft);
+        },
+      }),
+    });
+    await userEvent.click(await one("composer-input"));
+    await userEvent.keyboard("Benchmark retry");
+    await userEvent.click(await one("composer-send"));
+    const row = await rowWith("Benchmark retry");
+    await until("the failed receipt", () => row.querySelector('[data-action="retry"]') !== null);
+    expect(all("msg-action-select", row).length).toBe(1);
+    const retry = await one("receipt", row);
+    expect(retry.textContent).toBe("Not sent · Retry");
+    await userEvent.click(retry, { force: true });
+    expect({ sends: asked, selected: all("msg-row").filter((item) => item.dataset.selected === "true").length }).toEqual({
+      sends: 2,
+      selected: 0,
+    });
+    await until("the read receipt", () => row.querySelector('[data-receipt="read"]') !== null);
+    expect(world.thread("alba")?.filter((message) => message.text === "Benchmark retry").length).toBe(1);
+    expect(all("receipt-detail", row)).toEqual([]);
+    await userEvent.click(await one("receipt", row), { force: true });
+    expect((await one("receipt-detail", row)).textContent).toMatch(/^Sent /);
+    expect(all("msg-row").filter((item) => item.dataset.selected === "true")).toEqual([]);
+    expect(all("bulk-bar")).toEqual([]);
+  });
+}
 
 it("reply: quoting a message cites it, and the citation jumps back to the original", async () => {
   const { world } = await start("/chat/alba");
@@ -445,7 +483,7 @@ it("attachment download: tampered bytes fail the SHA-256 check and are never sav
     }),
   });
   let served = "run log: 98 of 99 checks pass\n";
-  vi.spyOn(window, "fetch").mockImplementation(async () => new Response(served));
+  const asked = vi.spyOn(window, "fetch").mockImplementation(async () => new Response(served));
   const made = vi.spyOn(URL, "createObjectURL");
   const revoked = vi.spyOn(URL, "revokeObjectURL");
   const clicked = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
@@ -454,6 +492,7 @@ it("attachment download: tampered bytes fail the SHA-256 check and are never sav
   await userEvent.click(download);
   await until("the mismatch", () => download.dataset.state === "mismatch");
   expect(download.textContent).toBe("Hash mismatch · not saved");
+  expect(asked.mock.calls.map((call) => call[0])).toEqual([`/captain/media/${sha256}?realm=seat%3Aalba&download=1`]);
   expect((await one("attachment-download-mismatch")).getAttribute("role")).toBe("alert");
   expect(made).not.toHaveBeenCalled();
   expect(clicked).not.toHaveBeenCalled();
@@ -467,6 +506,56 @@ it("attachment download: tampered bytes fail the SHA-256 check and are never sav
   if (typeof later !== "function") throw new Error("the blob link is never released");
   later();
   expect(revoked).toHaveBeenCalledWith(made.mock.results[0]?.value);
+});
+
+it("media realm in chat: a thread picture is asked from that seat's realm, and a picture not sent yet from the captain's own", async () => {
+  const picture: Attachment = { kind: "image", sha256: "c".repeat(64), name: "shot.png", mime: "image/png", bytes: 3 };
+  const gate = Promise.withResolvers<void>();
+  const { app } = await start("/chat/dale", {
+    wrap: (client) => ({
+      ...client,
+      mediaUrl: overWire({}).mediaUrl,
+      upload: async () => picture,
+      send: async (seatId, draft) => {
+        await gate.promise;
+        return client.send(seatId, draft);
+      },
+      thread: async (seatId, before) => {
+        const held = await client.thread(seatId, before);
+        return { ...held, messages: held.messages.map((message, index) => (index === 0 ? { ...message, attachments: [picture] } : message)) };
+      },
+    }),
+  });
+  const own = `/captain/media/${picture.sha256}`;
+  const inRealm = `${own}?realm=seat%3Adale`;
+  const sources = (): ReadonlyArray<string | null> =>
+    all("attachment-image").map((node) => node.querySelector("img")?.getAttribute("src") ?? null);
+  const shown = await one("attachment-image");
+  expect(sources()).toEqual([inRealm]);
+  await userEvent.click(shown);
+  expect((await one("lightbox")).querySelector("img")?.getAttribute("src")).toBe(inRealm);
+  app.setOverlay(null);
+  await app.attach("dale", new File(["png"], "shot.png", { type: "image/png" }));
+  expect((await one("attachment-chip")).querySelector("img")?.getAttribute("src")).toBe(own);
+  await userEvent.click(await one("composer-send"));
+  await until("the waiting picture", () => all("attachment-image").length === 2);
+  expect(sources()).toEqual([inRealm, own]);
+  gate.resolve();
+  await until("the sent picture", () => sources()[1] === inRealm);
+});
+
+it("media realm on a docket: proof download, the inert preview and proof view are asked from the ledger's fleet realm", async () => {
+  await start(`/queue/${encodeURIComponent(CARD_DEPLOY)}`, { wrap: (client) => ({ ...client, mediaUrl: overWire({}).mediaUrl }) });
+  const realm = `?realm=fleet%3A${LEDGER_MAIN}`;
+  const asked = vi.spyOn(window, "fetch").mockImplementation(async () => new Response(""));
+  const download = await one("proof-download");
+  await userEvent.click(download);
+  await until("the download attempt", () => download.dataset.state === "mismatch");
+  expect(asked.mock.calls.map((call) => call[0])).toEqual([`/captain/media/${EXAMPLE_MEDIA.log.sha256}${realm}&download=1`]);
+  await userEvent.click(await one("proof-preview-toggle"));
+  expect((await one("proof-frame")).getAttribute("src")).toBe(`/captain/media/${EXAMPLE_MEDIA.report.sha256}${realm}`);
+  await userEvent.click(await one("proof-view"));
+  expect((await one("lightbox")).querySelector("img")?.getAttribute("src")).toBe(`/captain/media/${EXAMPLE_MEDIA.diagram.sha256}${realm}`);
 });
 
 it("proof fetch: a fetch the machine has not confirmed yet shows as fetching, not as failed", async () => {

@@ -1740,21 +1740,16 @@ class V2Store:
             )
         return receipt
 
-    def grant(self, realm: str, sha256: str) -> None:
-        held = self.blob(sha256)
-        if held is not None:
-            self.catalog.share(held.realm, realm, sha256)
+    def grant(self, source: str, realm: str, sha256: str) -> None:
+        self.catalog.share(source, realm, sha256)
 
-    def blob(self, sha256: str) -> Blob | None:
-        realms = [str(row[0]) for row in self._state_rows("SELECT realm FROM blob_grants WHERE sha256 = ?", sha256)]
-        for realm in sorted(realms):
-            local = self.catalog.disk_blob(realm, sha256)
-            if local is not None:
-                return Blob(sha256, local[0].mime, local[0].size_bytes, realm, local[1])
-        for realm in sorted(realms):
-            remote = self.catalog.remote_object(realm, sha256)
-            if remote is not None:
-                return Blob(sha256, remote.info.mime, remote.info.size_bytes, realm, None)
+    def blob(self, sha256: str, realm: str) -> Blob | None:
+        local = self.catalog.disk_blob(realm, sha256)
+        if local is not None:
+            return Blob(sha256, local[0].mime, local[0].size_bytes, realm, local[1])
+        remote = self.catalog.remote_object(realm, sha256)
+        if remote is not None:
+            return Blob(sha256, remote.info.mime, remote.info.size_bytes, realm, None)
         return None
 
     def granted(self, sha256: str, realm: str | None = None) -> bool:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import datetime
 import decimal
+import functools
 import hashlib
 import http.client
 import io
@@ -418,6 +419,83 @@ class ExifCleanTests(unittest.TestCase):
         self.assertNotIn(b"Exif", cleaned)
         self.assertEqual([marker for marker, _ in jpeg_markers(cleaned)], [0xE0, 0xE2, 0xDB, 0xC0, 0xC4])
 
+    def test_everything_after_the_first_end_marker_is_dropped(self) -> None:
+        cleaned = exif_clean.strip_jpeg(structural_jpeg(1, jpeg_scan(6)))
+        second = structural_jpeg(6, jpeg_scan(7))
+        for name, trailer in (
+            ("second picture", second),
+            ("video", b"\x00\x00\x00\x18ftypmp42 MOTION-PRIVATE"),
+            ("one byte", b"\x00"),
+            ("half a marker", b"\xff"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(exif_clean.strip_jpeg(cleaned[:-2] + b"\xff\xd9" + trailer), cleaned)
+
+    def test_metadata_between_two_scans_is_dropped_and_both_scans_survive(self) -> None:
+        first, later = jpeg_scan(8), jpeg_scan(9)
+        hidden = (
+            jpeg_segment(0xE1, exif_payload(6)),
+            jpeg_segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"),
+            jpeg_segment(0xE2, b"ICC_PROFILE\x00\x01\x01LATE-PRIVATE"),
+            jpeg_segment(0xE2, b"MPF\x00MM\x00\x2aMPF-PRIVATE"),
+            jpeg_segment(0xFE, b"COMMENT-PRIVATE"),
+        )
+        plain = exif_clean.strip_jpeg(structural_jpeg(1, first))
+        raw = b"".join((plain[:-2], *hidden, jpeg_segment(0xDA, JPEG_SCAN_HEADER), later, b"\xff\xd9"))
+        cleaned = exif_clean.strip_jpeg(raw)
+        for private in (b"GPS-PRIVATE", b"LATE-PRIVATE", b"MPF", b"COMMENT-PRIVATE"):
+            self.assertNotIn(private, cleaned)
+        self.assertEqual(cleaned, b"".join((plain[:-2], jpeg_segment(0xDA, JPEG_SCAN_HEADER), later, b"\xff\xd9")))
+        self.assertEqual(cleaned.count(b"JFIF\x00"), 1)
+
+    def test_only_colour_segments_are_kept_from_the_application_range(self) -> None:
+        scan = jpeg_scan(10)
+        raw = b"".join(
+            (
+                b"\xff\xd8",
+                jpeg_segment(0xE0, b"JFXX\x00\x10THUMB-PRIVATE"),
+                jpeg_segment(0xE2, b"MPF\x00MPF-PRIVATE"),
+                jpeg_segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x00"),
+                jpeg_segment(0xEB, b"OTHER-PRIVATE"),
+                jpeg_segment(0xDA, JPEG_SCAN_HEADER),
+                scan,
+                b"\xff\xd9",
+            )
+        )
+        cleaned = exif_clean.strip_jpeg(raw)
+        self.assertEqual([marker for marker, _ in jpeg_markers(cleaned)], [0xEE])
+        self.assertNotIn(b"PRIVATE", cleaned)
+        self.assertTrue(cleaned.endswith(scan + b"\xff\xd9"))
+
+    def test_inert_html_renames_every_opener_that_could_open_a_connection(self) -> None:
+        renamed = (
+            b'<link rel="preconnect" href="https://example.test">',
+            b"<LINK/REL=dns-prefetch/HREF=//example.test>",
+            b"<link\nrel=prefetch href=//example.test",
+            b"<li<link rel=preload href=//example.test>nk>",
+            b"<!--><link rel=preconnect href=//example.test>-->",
+            b"<![CDATA[><link rel=preconnect href=//example.test>]]>",
+            b"<svg><style></svg><link rel=preconnect href=//example.test>",
+            b'<base href="https://example.test/">',
+            b'<meta content="a>b" http-equiv=refresh>',
+            b"<meta content=x<link/http-equiv=refresh>",
+            b'<meta charset="utf-8"><META HTTP-EQUIV=refresh content=0>',
+        )
+        for page in renamed:
+            with self.subTest(page=page):
+                shown = exif_clean.inert_html(page)
+                self.assertEqual(len(shown), len(page))
+                self.assertNotRegex(shown, rb"(?i)<(link|base|meta)[\t\n\f\r />]")
+        kept = (
+            sample_media.html_proof(4096, 1),
+            b'<!doctype html><meta charset="utf-8"><meta name="viewport" content="w"><p>proof</p>',
+            b"<linker><metadata><basefont><base64>< link>",
+            b"",
+        )
+        for page in kept:
+            with self.subTest(page=page):
+                self.assertEqual(exif_clean.inert_html(page), page)
+
     def test_malformed_jpeg_is_refused(self) -> None:
         good = structural_jpeg(1, jpeg_scan(5))
         for name, data in (
@@ -680,6 +758,28 @@ class DiskBackendTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "private, no-store")
         self.assertEqual(headers["Content-Length"], str(len(html)))
         self.assertEqual(headers["ETag"], f'"{info.sha256}"')
+
+    def test_html_shown_inline_cannot_open_a_connection_and_a_download_is_byte_exact(self) -> None:
+        html = (
+            b'<!doctype html><html><head><meta charset="utf-8">'
+            b'<LINK rel="preconnect" href="https://example.test"><base href="https://example.test/">'
+            b'<meta content="0;url=https://example.test/" http-equiv="refresh">'
+            b'<meta name="viewport" content="width=device-width"></head><body>proof</body></html>'
+        )
+        info = self.ingest(html, "text/html")
+        self.assertEqual((info.sha256, info.size_bytes), (digest(html), len(html)))
+        response = self.disk.serve(REALM_A, info.sha256)
+        shown = self.body(response)
+        self.assertEqual((response.status, dict(response.headers)["Content-Length"]), (200, str(len(html))))
+        self.assertEqual(shown, exif_clean.inert_html(html))
+        self.assertNotRegex(shown, rb"(?i)<(link|base)[\s/>]")
+        self.assertNotRegex(shown, rb"(?i)<meta[^>]*http-equiv")
+        self.assertIn(b'<meta name="viewport" content="width=device-width"></head><body>proof</body>', shown)
+        part = self.disk.serve(REALM_A, info.sha256, range_header="bytes=50-80")
+        self.assertEqual((part.status, self.body(part)), (206, shown[50:81]))
+        self.assertEqual(self.body(self.disk.serve(REALM_A, info.sha256, download=True)), html)
+        with self.assertRaises(backends.MediaDeniedError):
+            self.disk.serve(REALM_B, info.sha256)
 
     def test_downloads_and_unknown_types_are_attachments(self) -> None:
         bundle = self.ingest(sample_media.bundle(2048, 1), "application/gzip")
@@ -1039,9 +1139,8 @@ class S3BackendZeroEgressTests(unittest.TestCase):
         self.catalog, self.inline, _ = workspace(self)
         credentials = sigv4.Credentials("qdtest-offline", secrets.token_hex(20))
         endpoint = sigv4.Endpoint("https", "objects.example.test", "auto")
-        self.backend = backends.S3PresignedMediaBackend(
-            self.catalog, sigv4.S3Presigner(credentials, endpoint, BUCKET), self.inline
-        )
+        self.presigner = sigv4.S3Presigner(credentials, endpoint, BUCKET)
+        self.backend = backends.S3PresignedMediaBackend(self.catalog, self.presigner, self.inline)
         self.video = sample_media.webm(100_000, 1)
         self.sha256 = digest(self.video)
 
@@ -1064,6 +1163,62 @@ class S3BackendZeroEgressTests(unittest.TestCase):
         self.assertEqual(plan.headers["content-length"], str(len(self.video)))
         self.assertEqual(plan.headers["content-type"], "video/webm")
         self.assertEqual(base64.b64decode(plan.headers["x-amz-checksum-sha256"]).hex(), self.sha256)
+
+    def test_a_picture_that_must_be_cleaned_never_gets_an_upload_url(self) -> None:
+        for mime in ("image/jpeg", "image/png", "image/webp", "IMAGE/JPEG; q=1"):
+            for size in (len(self.video), backends.INLINE_MAX_BYTES + 1, backends.MAX_OBJECT_BYTES):
+                intent = backends.UploadIntent(REALM_A, self.sha256, size, mime, clean=True)
+                with self.subTest(mime=mime, size=size):
+                    self.assertEqual(self.backend.begin_upload(intent), backends.UploadPlan("direct"))
+        self.assertIsNone(self.catalog.planned_remote(REALM_A, self.sha256))
+        with self.assertRaises(backends.MediaRejectedError):
+            self.backend.begin_upload(
+                backends.UploadIntent(REALM_A, self.sha256, backends.MAX_OBJECT_BYTES + 1, "image/jpeg", clean=True)
+            )
+        for mime in ("image/gif", "video/webm"):
+            intent = backends.UploadIntent(REALM_A, self.sha256, len(self.video), mime, clean=True)
+            self.assertEqual(self.backend.begin_upload(intent).mode, "presigned")
+        self.assertEqual(self.plan(REALM_B, "image/jpeg").mode, "presigned")
+
+    def test_completion_asks_the_store_when_a_probe_is_given(self) -> None:
+        asked: list[str] = []
+        answer: list[sigv4.HttpResult | Exception] = []
+
+        def probe(key: str) -> sigv4.HttpResult:
+            asked.append(key)
+            current = answer[0]
+            if isinstance(current, Exception):
+                raise current
+            return current
+
+        checked = backends.S3PresignedMediaBackend(self.catalog, self.presigner, self.inline, probe=probe)
+        with self.assertRaises(backends.MediaDeniedError):
+            checked.complete_upload(REALM_A, self.sha256)
+        self.assertEqual(asked, [])
+        self.plan(REALM_A)
+        checksum = base64.b64encode(bytes.fromhex(self.sha256)).decode()
+        size = str(len(self.video))
+        matching = {"content-length": size, "x-amz-checksum-sha256": checksum}
+        refused = (
+            sigv4.HttpResult(404, {}, b""),
+            sigv4.HttpResult(403, matching, b""),
+            sigv4.HttpResult(200, {"content-length": "1", "x-amz-checksum-sha256": checksum}, b""),
+            sigv4.HttpResult(200, {"content-length": size}, b""),
+            sigv4.HttpResult(200, {"content-length": size, "x-amz-checksum-sha256": checksum[::-1]}, b""),
+        )
+        for result in refused:
+            answer[:] = [result]
+            with self.subTest(result=result), self.assertRaises(backends.MediaRejectedError) as raised:
+                checked.complete_upload(REALM_A, self.sha256)
+            self.assertEqual((raised.exception.status, raised.exception.code), (409, "upload_not_stored"))
+        for fault in (sigv4.HttpResult(503, matching, b""), ConnectionRefusedError(), http.client.IncompleteRead(b"")):
+            answer[:] = [fault]
+            with self.subTest(fault=fault), self.assertRaises(backends.MediaUnavailableError):
+                checked.complete_upload(REALM_A, self.sha256)
+        self.assertIsNone(checked.head(REALM_A, self.sha256))
+        answer[:] = [sigv4.HttpResult(200, matching, b"")]
+        self.assertEqual(checked.complete_upload(REALM_A, self.sha256).size_bytes, len(self.video))
+        self.assertEqual(set(asked), {backends.object_key(REALM_A, self.sha256)})
 
     def test_grant_appears_only_after_completion_and_stays_in_the_realm(self) -> None:
         self.plan(REALM_A)
@@ -1106,7 +1261,9 @@ class S3BackendZeroEgressTests(unittest.TestCase):
         self.assertTrue(download["response-content-disposition"].startswith("attachment; filename="))
         ticket = self.backend.ticket(REALM_A, self.sha256)
         self.assertIn("response-content-disposition=attachment", ticket.url)
-        self.assertEqual((ticket.sha256, ticket.size_bytes, ticket.expires_in_s), (self.sha256, len(self.video), 60))
+        self.assertEqual((ticket.sha256, ticket.size_bytes, ticket.expires_in_s), (self.sha256, len(self.video), 300))
+        self.assertEqual((inline["X-Amz-Expires"], download["X-Amz-Expires"]), ("300", "300"))
+        self.assertIn("X-Amz-Expires=300&", ticket.url)
         self.plan(REALM_B, "application/gzip")
         self.backend.complete_upload(REALM_B, self.sha256)
         bundle = dict(urllib.parse.parse_qsl(self.location(REALM_B).query))
@@ -1242,13 +1399,23 @@ class LiveMinioTests(unittest.TestCase):
         if cls.minio.client().create_bucket(BUCKET).status != 200:
             raise AssertionError("MinIO refused the test bucket")
 
-    def presigner(self, *, ttl_s: int = 60, path_style: bool = True) -> sigv4.S3Presigner:
+    def presigner(
+        self, *, ttl_s: int = 60, held_s: int = sigv4.MAX_TTL_S, path_style: bool = True
+    ) -> sigv4.S3Presigner:
         endpoint = self.minio.endpoint(path_style=path_style)
-        return sigv4.S3Presigner(self.minio.credentials, endpoint, BUCKET, default_ttl_s=ttl_s)
+        return sigv4.S3Presigner(self.minio.credentials, endpoint, BUCKET, default_ttl_s=ttl_s, max_ttl_s=held_s)
 
-    def backend(self, *, ttl_s: int = 60) -> tuple[backends.MediaCatalog, backends.S3PresignedMediaBackend]:
+    def backend(
+        self, *, held_s: int = sigv4.MAX_TTL_S, verified: bool = False
+    ) -> tuple[backends.MediaCatalog, backends.S3PresignedMediaBackend]:
         catalog, inline, _ = workspace(self)
-        return catalog, backends.S3PresignedMediaBackend(catalog, self.presigner(ttl_s=ttl_s), inline)
+        presigner = self.presigner(ttl_s=min(60, held_s), held_s=held_s)
+        probe = None
+        if verified:
+            probe = functools.partial(
+                self.minio.client().request, "HEAD", BUCKET, headers={"x-amz-checksum-mode": "ENABLED"}
+            )
+        return catalog, backends.S3PresignedMediaBackend(catalog, presigner, inline, probe=probe)
 
     def upload(self, backend: backends.MediaBackend, realm: str, data: bytes, mime: str) -> str:
         sha256 = digest(data)
@@ -1376,7 +1543,7 @@ class LiveMinioTests(unittest.TestCase):
         self.assertEqual((kept.status, digest(kept.body)), (200, sha256))
 
     def test_revocation_window_is_the_remaining_lifetime(self) -> None:
-        catalog, backend = self.backend(ttl_s=3)
+        catalog, backend = self.backend(held_s=3)
         data = sample_media.webm(200_000, 41)
         sha256 = self.upload(backend, REALM_A, data, "video/webm")
         held = self.redirect(backend, REALM_A, sha256)
@@ -1387,6 +1554,23 @@ class LiveMinioTests(unittest.TestCase):
         self.assertEqual(backends.fetch_presigned(held, range_header="bytes=0-9").status, 206)
         time.sleep(max(0.0, issued + 4.3 - time.monotonic()))
         self.assertEqual(backends.fetch_presigned(held, range_header="bytes=0-9").status, 403)
+
+    def test_a_checked_completion_takes_only_an_object_that_is_really_stored(self) -> None:
+        catalog, backend = self.backend(verified=True)
+        data = sample_media.webm(200_000, 43)
+        sha256 = digest(data)
+        plan = backend.begin_upload(backends.UploadIntent(REALM_A, sha256, len(data), "video/webm"))
+        with self.assertRaises(backends.MediaRejectedError) as refused:
+            backend.complete_upload(REALM_A, sha256)
+        self.assertEqual((refused.exception.status, refused.exception.code), (409, "upload_not_stored"))
+        self.assertFalse(catalog.granted(REALM_A, sha256))
+        self.assertEqual(sigv4.send("PUT", required(plan.url), headers=plan.headers, body=data).status, 200)
+        backend.begin_upload(backends.UploadIntent(REALM_B, sha256, 1, "application/zip"))
+        with self.assertRaises(backends.MediaRejectedError):
+            backend.complete_upload(REALM_B, sha256)
+        self.assertEqual(backend.complete_upload(REALM_A, sha256).size_bytes, len(data))
+        fetched = backends.fetch_presigned(self.redirect(backend, REALM_A, sha256))
+        self.assertEqual((fetched.status, digest(fetched.body)), (200, sha256))
 
     def test_store_cannot_enforce_the_html_policy_so_html_stays_same_origin(self) -> None:
         html = sample_media.html_proof(50_000, 1)

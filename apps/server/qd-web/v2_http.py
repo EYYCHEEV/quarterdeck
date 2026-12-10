@@ -372,13 +372,14 @@ class Hosted:
             )
             self.gate.authenticate(request)
             sha256 = item.group(1)
-            blob = self.store.blob(sha256)
+            flags = parse_qsl(query, keep_blank_values=True)
+            named = dict(flags)
+            blob = self.store.blob(sha256, named.get("realm", CAPTAIN_REALM))
             if blob is None or (blob.path is not None and not self.media.path(sha256).is_file()):
                 raise v2_live.RouteRefusedError(404, "not_found")
-            flags = dict(parse_qsl(query, keep_blank_values=True))
-            if not set(flags) <= {"download"}:
+            if not set(named) <= {"download", "realm"} or len(named) != len(flags):
                 raise v2_live.RouteRefusedError(400, "bad_request")
-            download = flags.get("download") == "1"
+            download = named.get("download") == "1"
             if blob.path is None and not head:
                 try:
                     moved = self.backend.serve(blob.realm, sha256, download=download)
@@ -412,7 +413,7 @@ class Hosted:
             )
             chunks: Iterator[bytes] = iter(())
             if not head:
-                chunks = self.media.chunks(sha256, span)
+                chunks = self.media.chunks(sha256, span, inert=media_rules.shown_inert(blob.mime, download))
         except HANDLED as error:
             write_response(handler, failure(error), head=head)
             return

@@ -298,7 +298,7 @@ class MediaRouteTests(RouteCase):
         support.record(self.store, "fetch_proof", "req-0002", payload, int(support.START) + 30)
         wrong = self.upload(self.machine, b"other bytes", "request_key=req-0002")
         self.assertEqual((wrong.status, wrong.payload), (422, {"error": "proof_mismatch"}))
-        self.assertIsNone(self.store.blob(hashlib.sha256(b"other bytes").hexdigest()))
+        self.assertIsNone(self.store.blob(hashlib.sha256(b"other bytes").hexdigest(), f"fleet:{LEDGER}"))
         self.assertEqual(list((self.root / "blobs" / "tmp").iterdir()), [])
         reply = self.upload(self.machine, support.PROOF_BYTES, "request_key=req-0002")
         self.assertEqual(
@@ -327,7 +327,7 @@ class MediaRouteTests(RouteCase):
         unknown = self.upload(other, support.PROOF_BYTES, "request_key=req-0404")
         self.assertEqual((theirs.status, theirs.payload), (403, {"error": "forbidden"}))
         self.assertEqual((unknown.status, unknown.payload), (theirs.status, theirs.payload))
-        self.assertIsNone(self.store.blob(support.PROOF))
+        self.assertIsNone(self.store.blob(support.PROOF, f"fleet:{LEDGER}"))
 
     def test_a_body_longer_than_it_says_or_over_the_limit_is_refused(self) -> None:
         limit = support.media_rules.MAX_MEDIA_BYTES

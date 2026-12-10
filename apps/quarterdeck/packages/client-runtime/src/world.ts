@@ -17,7 +17,7 @@ import type {
   Theme,
 } from "@quarterdeck/contracts";
 
-import type { QdClient } from "./api.ts";
+import { mediaPath, type QdClient } from "./api.ts";
 import {
   BENCH_CARD_TITLE,
   BENCH_PROOF_LINE,
@@ -421,7 +421,7 @@ export const createExampleClient = (world: World): QdClient => {
     fenceMachine: async (machineUid) =>
       world.fence(machineUid) ? { outcome: "applied" } : { outcome: "refused", state: "rejected" },
     putTheme: async (theme) => world.setTheme(theme),
-    mediaUrl: (sha256) => EXAMPLE_FILES[sha256] ?? `/captain/media/${sha256}`,
+    mediaUrl: (sha256, realm, download) => EXAMPLE_FILES[sha256] ?? mediaPath(sha256, realm, download),
     subscribe: (onEvent, onLink) => {
       onLink(true);
       return world.subscribe(onEvent);

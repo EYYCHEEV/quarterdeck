@@ -3,6 +3,7 @@ import {
   quoteStillThere,
   type Receipt,
   receiptOf,
+  seatRealm,
   sizeOf,
   stamp,
   stampSeconds,
@@ -88,10 +89,10 @@ function QuoteRef(props: { readonly quote: Quote; readonly index: number; readon
   );
 }
 
-function Attached(props: { readonly item: Attachment }) {
+function Attached(props: { readonly item: Attachment; readonly realm: string | undefined }) {
   const app = useApp();
   const [open, setOpen] = useState(false);
-  const src = app.mediaUrl(props.item.sha256);
+  const src = app.mediaUrl(props.item.sha256, props.realm);
   if (props.item.kind === "image") {
     return (
       <button
@@ -131,7 +132,7 @@ function Attached(props: { readonly item: Attachment }) {
         <VerifiedDownload
           className="qd-link"
           testId="attachment-download"
-          url={src}
+          url={app.mediaUrl(props.item.sha256, props.realm, true)}
           sha256={props.item.sha256}
           name={props.item.name}
         />
@@ -243,7 +244,7 @@ export const MessageRow = memo(function MessageRow(props: { readonly rowKey: str
           <Markdown text={message.text} />
         </div>
         {message.attachments.map((item) => (
-          <Attached key={item.sha256} item={item} />
+          <Attached key={item.sha256} item={item} realm={message.sentAt === null ? undefined : seatRealm(message.seatId)} />
         ))}
         {!mine && looksLikeSender(message.text) ? (
           <span className="qd-warn" data-testid="sender-like" data-chrome="">

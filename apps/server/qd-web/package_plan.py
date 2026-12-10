@@ -59,6 +59,7 @@ VOLUMES = (
     "${QD_ROOT}/volumes/captain-state:/var/lib/quarterdeck-captain:ro",
     "${QD_ROOT}/volumes/qd-web-state:/var/lib/quarterdeck-qd-web:rw",
     "${QD_ROOT}/volumes/qd-auth:/run/quarterdeck-qd-auth:ro",
+    "${QD_ROOT}/secrets/qd-web-r2:/run/quarterdeck-qd-web-r2:ro",
     "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:ro",
 )
 COMMAND = [
@@ -78,8 +79,9 @@ ENVIRONMENT = {
     "QD_R2_PUBLIC_ENDPOINT": "${QD_R2_PUBLIC_ENDPOINT}",
     "QD_R2_BUCKET": "${QD_R2_BUCKET}",
     "QD_R2_REGION": "${QD_R2_REGION}",
-    "QD_R2_ACCESS_KEY_ID": "${QD_R2_ACCESS_KEY_ID}",
-    "QD_R2_SECRET_ACCESS_KEY": "${QD_R2_SECRET_ACCESS_KEY}",
+    "QD_R2_VERIFY_HEAD": "${QD_R2_VERIFY_HEAD}",
+    "QD_R2_ACCESS_KEY_ID_FILE": "/run/quarterdeck-qd-web-r2/access-key-id",
+    "QD_R2_SECRET_ACCESS_KEY_FILE": "/run/quarterdeck-qd-web-r2/secret-access-key",
 }
 EXCEPTIONS = [
     {
