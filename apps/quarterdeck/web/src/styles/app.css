@@ -811,7 +811,7 @@ textarea::placeholder {
   border: var(--line-w) solid var(--line-strong);
   border-radius: var(--radius-tag);
 }
-.qd-pri[data-pri="1"] {
+.qd-pri[data-pri="0"] {
   color: var(--bg);
   background: var(--ink);
   border-color: var(--ink);
@@ -890,7 +890,7 @@ textarea::placeholder {
 .qd-proof button,
 .qd-link {
   align-self: flex-start;
-  min-height: 28px;
+  min-height: var(--key-h);
   color: var(--hand);
   text-decoration: underline;
   text-align: left;

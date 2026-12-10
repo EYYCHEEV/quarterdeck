@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -15,6 +18,9 @@ import {
 } from "./index.ts";
 
 const sha = "a".repeat(64);
+const card2 = JSON.parse(
+  readFileSync(join(import.meta.dirname, "..", "..", "..", "..", "server", "api", "contracts-v1", "card-2.json"), "utf8"),
+) as { readonly fleetCard: unknown; readonly seatCard: unknown };
 
 describe("reading home-api/2 replies", () => {
   it("reads chat rows and drops rows without a seat id", () => {
@@ -117,7 +123,6 @@ describe("reading home-api/2 replies", () => {
         ],
       },
       { cards: [{ id: "seat:dale:card-7", seatId: "dale", title: "Pick one", body: "Which?", options: [{ key: "A" }], answerState: "applied", sentAt: "2026-12-10T13:00:00Z" }] },
-      "2026-12-10T14:00:00Z",
     );
     expect(fleets.machines[0]?.ledgers[0]).toMatchObject({ ledgerId: "l1", ledgerState: "current", fleet: "main" });
     expect(fleets.asks[0]).toMatchObject({ stage: 5, stageName: "closure", door: "one_way", ledgerState: "syncing" });
@@ -133,7 +138,7 @@ describe("reading home-api/2 replies", () => {
       answerState: "open",
       ledgerState: "offline",
       resolution: null,
-      asOf: "2026-12-10T14:00:00Z",
+      asOf: null,
       origin: { kind: "fleet", askRef: "l1:3:a42", asker: { seatId: "alba", home: "local" } },
       options: [{ key: "A", label: "Deploy now", door: "one_way" }],
       risk: [
@@ -153,10 +158,58 @@ describe("reading home-api/2 replies", () => {
   });
 
   it("treats a fleet card with an unknown ledger state as not answerable", () => {
-    const fleets = fleetsFromWire({ cards: [{ id: "fleet:l1:1:c1", origin: {}, ledgerState: "brand-new-state" }] }, null, "");
+    const fleets = fleetsFromWire({ cards: [{ id: "fleet:l1:1:c1", origin: {}, ledgerState: "brand-new-state" }] }, null);
     expect(fleets.cards[0]?.ledgerState).toBe("syncing");
     expect(fleets.projects).toEqual([]);
     expect(fleets.queue).toEqual([]);
+  });
+
+  it("reads the card/2 samples: a Unix sentAt becomes a time, and a plain seat card keeps its whole id", () => {
+    const fleets = fleetsFromWire({ cards: [card2.fleetCard] }, { cards: [card2.seatCard] });
+    expect(fleets.cards[0]).toMatchObject({
+      id: "fleet:00000000-0000-4000-8000-000000000001:3:card-a42-3",
+      asOf: null,
+      origin: { kind: "fleet", rawCardId: "card-a42-3" },
+    });
+    expect(fleets.cards[1]).toMatchObject({
+      id: "card-bot-b-7",
+      asOf: "2026-12-09T20:20:00.000Z",
+      origin: { kind: "seat", rawCardId: "card-bot-b-7", asker: { seatId: "seat_bot-b" } },
+    });
+  });
+
+  it("reads a source time given as Unix seconds or as text, and has none where the server sent none", () => {
+    const fleets = fleetsFromWire(
+      {
+        machines: [
+          { machineUid: "u1", heardAt: 1796847000 },
+          { machineUid: "u2", heardAt: "2026-12-09T21:00:00Z" },
+          { machineUid: "u3", heardAt: 0 },
+          { machineUid: "u4" },
+        ],
+        asks: [{ id: "l1:3:a1", stageEnteredAt: 1796847000 }],
+        cards: [
+          { id: "fleet:l1:3:c1", origin: {}, asOf: 1796847000, updatedAt: 1796847600 },
+          { id: "fleet:l1:3:c2", origin: {}, updatedAt: 1796847600 },
+          { id: "fleet:l1:3:c3", origin: {}, asOf: Number.NaN, sentAt: "2026-12-10T13:00:00Z" },
+          { id: "fleet:l1:3:c4", origin: {}, asOf: 9e15 },
+        ],
+      },
+      null,
+    );
+    expect(fleets.machines.map((machine) => machine.heardAt)).toEqual([
+      "2026-12-09T20:10:00.000Z",
+      "2026-12-09T21:00:00Z",
+      null,
+      null,
+    ]);
+    expect(fleets.asks[0]?.stageEnteredAt).toBe("2026-12-09T20:10:00.000Z");
+    expect(fleets.cards.map((card) => card.asOf)).toEqual([
+      "2026-12-09T20:10:00.000Z",
+      "2026-12-09T20:20:00.000Z",
+      "2026-12-10T13:00:00Z",
+      null,
+    ]);
   });
 
   it("maps every answer reply to one outcome", () => {

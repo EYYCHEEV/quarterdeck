@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 
-import { CARD_DEPLOY, createHttpClient, createWorld, EXAMPLE_MEDIA, EXAMPLE_VIDEO_SHA, LEDGER_MAIN } from "@quarterdeck/client-runtime";
+import {
+  CARD_DEPLOY,
+  createHttpClient,
+  createWorld,
+  EXAMPLE_BASE,
+  EXAMPLE_MEDIA,
+  EXAMPLE_VIDEO_SHA,
+  LEDGER_MAIN,
+} from "@quarterdeck/client-runtime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { createStandin } from "./server.ts";
@@ -145,7 +153,6 @@ describe("the stand-in server", () => {
       online: () => true,
       onOnline: () => () => undefined,
       later: () => () => undefined,
-      now: () => Date.now(),
       bootstrap: null,
     });
     await client.meta();
@@ -153,6 +160,7 @@ describe("the stand-in server", () => {
     const card = before.cards.find((item) => item.id === CARD_DEPLOY);
     const lane = before.asks.find((item) => item.cardId === CARD_DEPLOY);
     if (card === undefined || lane === undefined) throw new Error("the seed has no deploy card");
+    expect(card.asOf).toBe(EXAMPLE_BASE);
     expect(before.projects.map((project) => project.project)).toEqual(["quarterdeck", "studio", "workstation"]);
     expect(before.queue[0]).toMatchObject({ cardId: CARD_DEPLOY, askId: lane.id, actionable: true });
     expect(await client.rankAsk(lane.id, 5, "rank-0001")).toEqual({ outcome: "applied" });

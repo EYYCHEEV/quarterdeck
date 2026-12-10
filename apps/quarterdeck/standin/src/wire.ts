@@ -161,6 +161,7 @@ const fleetCardToWire = (card: Card): Json => ({
   risk: card.risk.filter((row) => row.level !== null),
   sort: card.sort,
   ledgerState: card.ledgerState,
+  asOf: card.asOf,
   answer:
     card.resolution === null
       ? null

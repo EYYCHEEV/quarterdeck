@@ -199,7 +199,7 @@ export interface Card {
   readonly answerState: AnswerState;
   readonly ledgerState: LedgerState;
   readonly resolution: Resolution | null;
-  readonly asOf: string;
+  readonly asOf: string | null;
 }
 
 export interface Ask {
@@ -304,6 +304,14 @@ const bag = (value: unknown): Bag | null =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Bag) : null;
 const text = (value: unknown, fallback = ""): string => (typeof value === "string" ? value : fallback);
 const textOrNull = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+const instant = (value: unknown): string | null => {
+  if (typeof value === "string") return value === "" ? null : value;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const at = new Date(value * 1000);
+  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+};
+const sourceTime = (from: Bag): string | null =>
+  instant(from.asOf) ?? instant(from.updatedAt) ?? instant(from.sentAt);
 const count = (value: unknown, fallback = 0): number =>
   typeof value === "number" && Number.isFinite(value) ? value : fallback;
 const list = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : []);
@@ -354,7 +362,7 @@ const machineFromWire = (value: unknown): Machine | null => {
     machineUid,
     label: text(from.label, machineUid),
     machineState: oneOf(from.machineState, ["connected", "syncing", "stale", "offline"] as const, "offline"),
-    heardAt: textOrNull(from.heardAt),
+    heardAt: instant(from.heardAt),
     ledgers: kept(list(from.ledgers).map(ledgerFromWire)),
   };
 };
@@ -533,7 +541,7 @@ const resolutionFromWire = (value: unknown): Resolution | null => {
   return { by: text(detail.by), option: text(detail.option), at: text(detail.at, text(from.at)) };
 };
 
-const fleetCardFromWire = (value: unknown, projects: ReadonlyMap<string, string>, asOf: string): Card | null => {
+const fleetCardFromWire = (value: unknown, projects: ReadonlyMap<string, string>): Card | null => {
   const from = bag(value);
   const id = text(from?.id);
   const origin = bag(from?.origin);
@@ -573,17 +581,16 @@ const fleetCardFromWire = (value: unknown, projects: ReadonlyMap<string, string>
     answerState,
     ledgerState: oneOf(from.ledgerState, LEDGER_STATES, "syncing"),
     resolution: answerState === "open" ? null : resolutionFromWire(from.answer),
-    asOf,
+    asOf: sourceTime(from),
   };
 };
 
-const seatCardFromWire = (value: unknown, asOf: string): Card | null => {
+const seatCardFromWire = (value: unknown): Card | null => {
   const from = bag(value);
   const id = text(from?.id);
   const seatId = text(from?.seatId);
   if (from === null || id === "" || seatId === "") return null;
   const answerState = answerStateFromWire(from.answerState);
-  const sentAt = text(from.sentAt);
   return {
     id,
     origin: {
@@ -594,7 +601,7 @@ const seatCardFromWire = (value: unknown, asOf: string): Card | null => {
       fleet: "",
       askId: "",
       askRef: "",
-      rawCardId: id.split(":").slice(2).join(":"),
+      rawCardId: id.includes(":") ? id.split(":").slice(2).join(":") : id,
       asker: { seatId, home: "local" },
     },
     epoch: 0,
@@ -613,7 +620,7 @@ const seatCardFromWire = (value: unknown, asOf: string): Card | null => {
     answerState,
     ledgerState: "current",
     resolution: answerState === "open" ? null : { by: "", option: "", at: "" },
-    asOf: sentAt === "" ? asOf : sentAt,
+    asOf: sourceTime(from),
   };
 };
 
@@ -636,7 +643,7 @@ const askFromWire = (value: unknown): Ask | null => {
     lifecycle: oneOf(from.lifecycle, LIFECYCLES, "active"),
     door: from.door === "one_way" ? "one_way" : "two_way",
     waitingOn: oneOf(from.waitingOn, ["captain", "commander", "worker", "none"] as const, "none"),
-    stageEnteredAt: textOrNull(from.stageEnteredAt),
+    stageEnteredAt: instant(from.stageEnteredAt),
     cardId: textOrNull(from.cardId),
     sort: sortFromWire(from.sort),
     ledgerState: oneOf(from.ledgerState, LEDGER_STATES, "syncing"),
@@ -673,7 +680,7 @@ const queueEntryFromWire = (value: unknown): QueueEntry | null => {
   };
 };
 
-export const fleetsFromWire = (fleets: unknown, seatCards: unknown, asOf: string): Fleets => {
+export const fleetsFromWire = (fleets: unknown, seatCards: unknown): Fleets => {
   const from = bag(fleets) ?? {};
   const asks = kept(list(from.asks).map(askFromWire));
   const projectOf = new Map(asks.flatMap((ask) => (ask.cardId === null ? [] : [[ask.cardId, ask.project] as const])));
@@ -683,8 +690,8 @@ export const fleetsFromWire = (fleets: unknown, seatCards: unknown, asOf: string
     projects: kept(list(from.projects).map(projectFromWire)),
     queue: kept(list(from.queue).map(queueEntryFromWire)),
     cards: [
-      ...kept(list(from.cards).map((item) => fleetCardFromWire(item, projectOf, asOf))),
-      ...kept(list(bag(seatCards)?.cards).map((item) => seatCardFromWire(item, asOf))),
+      ...kept(list(from.cards).map((item) => fleetCardFromWire(item, projectOf))),
+      ...kept(list(bag(seatCards)?.cards).map(seatCardFromWire)),
     ],
   };
 };

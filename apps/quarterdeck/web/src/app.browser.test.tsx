@@ -3,16 +3,23 @@ import "./styles/index.css";
 import {
   BENCH_CARD_TITLE,
   CARD_DEPLOY,
+  CARD_PLAIN,
   CARD_RETRY,
+  CARD_STUDIO,
   createExampleClient,
+  createHttpClient,
   createWorld,
+  exampleCards,
+  exampleMachines,
   LEDGER_MAIN,
+  plainTime,
   type QdClient,
   sha256Hex,
+  stamp,
   THEME_KEY,
   type World,
 } from "@quarterdeck/client-runtime";
-import { type Attachment, type Mode, STEP_UP_HREF } from "@quarterdeck/contracts";
+import { type Attachment, type Card, type Mode, STEP_UP_HREF } from "@quarterdeck/contracts";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
@@ -33,15 +40,53 @@ interface Running {
 
 const running: Array<Running> = [];
 
+const stop = (item: Running): void => {
+  item.root.unmount();
+  item.app.dispose();
+  item.host.remove();
+};
+
 afterEach(() => {
-  for (const item of running.splice(0)) {
-    item.root.unmount();
-    item.app.dispose();
-    item.host.remove();
-  }
+  for (const item of running.splice(0)) stop(item);
+  vi.useRealTimers();
   vi.restoreAllMocks();
   window.localStorage.clear();
   window.sessionStorage.clear();
+});
+
+const overWire = (answers: Readonly<Record<string, unknown>>): QdClient =>
+  createHttpClient({
+    fetch: async (path) =>
+      path === "/captain/events"
+        ? new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), { status: 200 })
+        : new Response(JSON.stringify(answers[path] ?? []), { status: 200, headers: { "Content-Type": "application/json" } }),
+    online: () => true,
+    onOnline: () => () => undefined,
+    later: () => () => undefined,
+    bootstrap: null,
+  });
+
+const wireCard = (card: Card, times: Readonly<Record<string, number>>): Readonly<Record<string, unknown>> => ({
+  id: card.id,
+  answerState: "pending",
+  epoch: card.epoch,
+  rev: card.rev,
+  offerHash: card.offerHash,
+  origin: {
+    askId: card.origin.askId,
+    commander: card.origin.asker?.seatId ?? "",
+    fleet: card.origin.fleet,
+    ledgerId: card.origin.ledgerId,
+    machineLabel: card.origin.machineLabel,
+    machineUid: card.origin.machineUid,
+    rawCardId: card.origin.rawCardId,
+  },
+  title: card.title,
+  door: card.door,
+  options: card.options,
+  sort: card.sort,
+  ledgerState: card.ledgerState,
+  ...times,
 });
 
 const pause = (ms: number): Promise<void> => {
@@ -451,22 +496,163 @@ it("step-up: an answer that needs a fresh sign-in offers the sign-in page and ke
   expect(world.fleets().cards.find((item) => item.id === CARD_RETRY)?.answerState).toBe("open");
 });
 
-it("rank: a lane's priority moves up and down on the ledger, and an offline ledger says why it cannot", async () => {
+it("rank: a normal ask can be raised to first and lowered to later, and an offline ledger says why it cannot move", async () => {
   const { world } = await start(`/lanes/${encodeURIComponent(`${LEDGER_MAIN}:3:a57`)}`);
   const ranked = (): number | undefined => world.fleets().asks.find((ask) => ask.askId === "a57")?.sort[1];
-  const shown = (): string | null => all("lane-rank")[0]?.textContent ?? null;
   const raise = (await one("lane-rank-raise")) as HTMLButtonElement;
   const lower = (await one("lane-rank-lower")) as HTMLButtonElement;
-  expect([shown(), raise.disabled, lower.disabled]).toEqual(["P1", true, false]);
+  const shows = (label: string, raiseOff: boolean, lowerOff: boolean): boolean =>
+    all("lane-rank")[0]?.textContent === label && raise.disabled === raiseOff && lower.disabled === lowerOff;
+  expect(shows("P1", false, false)).toBe(true);
+  await userEvent.click(raise);
+  await until("first, with nothing above it", () => shows("P0", true, false));
+  expect(ranked()).toBe(0);
   await userEvent.click(lower);
-  await until("P2", () => shown() === "P2");
+  await until("normal again", () => shows("P1", false, false));
+  await userEvent.click(lower);
+  await until("later, with nothing below it", () => shows("P2", false, true));
   expect(ranked()).toBe(2);
   await userEvent.click(raise);
-  await until("P1", () => shown() === "P1");
+  await until("normal once more", () => shows("P1", false, false));
   expect(ranked()).toBe(1);
   world.setMachine("devbox-s1", "offline");
   expect((await one("lane-rank-refusal")).textContent).toContain("devbox-s1/main is offline. No rank change sent.");
-  expect(lower.disabled).toBe(true);
+  expect([raise.disabled, lower.disabled]).toEqual([true, true]);
+});
+
+it("rank notice: what one lane was told is gone when another lane is opened", async () => {
+  await start(`/lanes/${encodeURIComponent(`${LEDGER_MAIN}:3:a57`)}`, {
+    wrap: (client) => ({ ...client, rankAsk: async () => ({ outcome: "pending" }) }),
+  });
+  await userEvent.click(await one("lane-rank-lower"));
+  expect((await one("lane-rank-notice")).textContent).toContain("has not confirmed it yet");
+  const other = all("lane").find((lane) => lane.dataset.askId === `${LEDGER_MAIN}:3:a58`);
+  if (other === undefined) throw new Error("the second lane is not listed");
+  await userEvent.click(other);
+  await until("the second lane's sheet", () => all("lane-sheet")[0]?.getAttribute("aria-label") === "Lane status: Range requests for proof video");
+  expect(all("lane-rank-notice")).toEqual([]);
+});
+
+it("offline reload: an offline fleet card keeps the time its machine was last heard, never the time of the page load", async () => {
+  const heard = "2026-12-10T14:14:00.000Z";
+  const source = "2026-12-10T13:40:00.000Z";
+  const seconds = (iso: string): number => Date.parse(iso) / 1000;
+  const times: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+    [CARD_STUDIO]: { asOf: seconds(source) },
+    [CARD_DEPLOY]: { updatedAt: seconds(source) },
+    [CARD_RETRY]: {},
+  };
+  const wire = {
+    "/captain/api/meta": { mode: "hosted", auth: "oidc-cookie", oneWayPolicy: "signed-hosted", machines: [], features: [], preferences: { theme: "dark" } },
+    "/captain/fleets": {
+      machines: exampleMachines().map((machine) => (machine.label === "m3-max" ? { ...machine, heardAt: seconds(heard) } : machine)),
+      cards: exampleCards().flatMap((card) => {
+        const given = times[card.id];
+        return given === undefined ? [] : [wireCard(card, given)];
+      }),
+    },
+    "/captain/cards": { cards: [] },
+  };
+  const ageOf = (cardId: string): string | null =>
+    all("docket-row")
+      .find((row) => row.dataset.cardId === cardId)
+      ?.querySelector('[data-testid="docket-age"]')?.textContent ?? null;
+  const load = async (clock: string) => {
+    vi.setSystemTime(new Date(clock));
+    const item = await start(`/queue/${encodeURIComponent(CARD_STUDIO)}`, { wrap: () => overWire(wire) });
+    const shown = {
+      header: (await one("docket-header")).textContent,
+      refusal: (await one("docket-refusal")).textContent,
+      studio: ageOf(CARD_STUDIO),
+      deploy: ageOf(CARD_DEPLOY),
+      retry: ageOf(CARD_RETRY),
+    };
+    running.splice(running.indexOf(item), 1);
+    stop(item);
+    return shown;
+  };
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const first = await load("2026-12-10T15:00:00.000Z");
+  const reloaded = await load("2026-12-10T15:37:00.000Z");
+  expect(first).toEqual({
+    header: `P2 · ONE-WAY · m3-max/studio/a12 · REV 2 · LAST HEARD ${stamp(heard)}`,
+    refusal: `HOLDS DISABLED · m3-max/studio is offline. Last heard ${plainTime(heard)}. No approval sent.`,
+    studio: `last heard ${stamp(heard)}`,
+    deploy: "1h",
+    retry: `checked at ${stamp("2026-12-10T15:00:00.000Z")}`,
+  });
+  expect(reloaded).toEqual({ ...first, retry: `checked at ${stamp("2026-12-10T15:37:00.000Z")}` });
+});
+
+it("phone proof: every proof control on a docket is a 44 px touch target", async () => {
+  await start(`/queue/${encodeURIComponent(CARD_DEPLOY)}`, { width: 390, height: 844 });
+  await one("proof-strip");
+  const controls = ["proof-download", "proof-view", "proof-fetch", "proof-preview-toggle"].map((testId) => all(testId));
+  expect(controls.map((found) => found.length)).toEqual([3, 1, 1, 1]);
+  for (const control of controls.flat()) {
+    expect(control.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+  }
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+it("ask in hosted mode: a plain seat can be asked, and a commander whose chat lives on its machine cannot", async () => {
+  const local = (card: Card): Card =>
+    card.id === CARD_RETRY && card.origin.asker !== null
+      ? { ...card, origin: { ...card.origin, asker: { ...card.origin.asker, home: "local" } } }
+      : card;
+  const { path } = await start(`/queue/${encodeURIComponent(CARD_RETRY)}`, {
+    mode: "hosted",
+    wrap: (client) => ({
+      ...client,
+      fleets: async () => {
+        const fleets = await client.fleets();
+        return { ...fleets, cards: fleets.cards.map(local) };
+      },
+    }),
+  });
+  expect(((await one("docket-ask")) as HTMLButtonElement).disabled).toBe(true);
+  expect((await one("docket-ask-refusal")).textContent).toBe("Commander chat lives locally on devbox-s1");
+  const plain = all("docket-row").find((row) => row.dataset.cardId === CARD_PLAIN);
+  if (plain === undefined) throw new Error("the plain seat docket is not listed");
+  await userEvent.click(plain);
+  await until("the plain seat docket", () => all("docket-detail")[0]?.dataset.cardId === CARD_PLAIN);
+  const ask = (await one("docket-ask")) as HTMLButtonElement;
+  expect([ask.textContent, ask.disabled, all("docket-ask-refusal").length]).toEqual(["Ask Dale", false, 0]);
+  await userEvent.click(ask);
+  await until("the Dale chat", () => path() === "/chat/dale");
+  expect((await one("quote-chip")).textContent).toContain("Should the weekly report be a page or a file?");
+});
+
+it("fleet refresh: a burst of fleet events costs one request in flight and one after it, and the last change shows", async () => {
+  let asked = 0;
+  let held = false;
+  const gates: Array<() => void> = [];
+  const { world } = await start("/queue", {
+    wrap: (client) => ({
+      ...client,
+      fleets: async () => {
+        asked += 1;
+        if (held) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          gates.push(resolve);
+          await promise;
+        }
+        return client.fleets();
+      },
+    }),
+  });
+  const booted = asked;
+  held = true;
+  for (const state of ["stale", "offline", "stale", "offline", "stale"] as const) world.setMachine("m3-max", state);
+  world.rank(`${LEDGER_MAIN}:3:a57`, 2);
+  await until("the first request", () => gates.length === 1);
+  expect(asked).toBe(booted + 1);
+  gates[0]?.();
+  await until("the one request after it", () => gates.length === 2);
+  gates[1]?.();
+  await until("the last change", () => (all("docket-row").find((row) => row.dataset.cardId === CARD_RETRY)?.textContent ?? "").startsWith("P2"));
+  await pause(60);
+  expect(asked).toBe(booted + 2);
 });
 
 it("fence: a hosted captain clears a twice-claimed ledger by fencing one machine in two taps", async () => {

@@ -27,7 +27,6 @@ const client = createHttpClient({
     const timer = setTimeout(run, ms);
     return () => clearTimeout(timer);
   },
-  now: () => Date.now(),
   bootstrap: null,
 });
 

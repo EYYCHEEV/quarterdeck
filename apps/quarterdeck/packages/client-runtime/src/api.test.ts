@@ -1,4 +1,7 @@
-import { type Card, type Quote, STEP_UP_HREF } from "@quarterdeck/contracts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { type Card, fleetsFromWire, type Quote, STEP_UP_HREF } from "@quarterdeck/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -47,7 +50,6 @@ const harness = (answer: (call: Call, calls: ReadonlyArray<Call>) => Response | 
       timers.push({ run, ms });
       return () => undefined;
     },
-    now: () => Date.parse("2026-12-10T14:00:00Z"),
     bootstrap,
   };
   return { client: createHttpClient(deps), calls, timers };
@@ -61,6 +63,10 @@ const HOSTED_ROUTES = [
   new RegExp(`^/captain/cards/fleet:(${UUID}):([0-9]{1,9}):([A-Za-z0-9._-]{1,80})/answer$`),
   new RegExp(`^/captain/asks/(${UUID}):([0-9]{1,9}):([a-z0-9][a-z0-9_-]{0,28})/(rank|fetch-proof)$`),
 ];
+const HOSTED_CARD_ACTION = /^\/captain\/cards\/[A-Za-z0-9][A-Za-z0-9-]{0,63}\/(answer|comments)$/;
+const card2 = JSON.parse(
+  readFileSync(join(import.meta.dirname, "..", "..", "..", "..", "server", "api", "contracts-v1", "card-2.json"), "utf8"),
+) as { readonly seatCard: unknown };
 const BRIEFED_ROUTES = [
   /^\/captain\/cards\/([^/]+:[^/]+:[^/]+)\/answer$/,
   /^\/captain\/asks\/([^/]+:[^/]+:[^/]+)\/rank$/,
@@ -187,13 +193,32 @@ describe("the HTTP client", () => {
 
   it("encodes each part of an id on its own and refuses an id that could leave its path segment", async () => {
     expect(encodeColonPathId("seat:dale:card 7")).toBe("seat:dale:card%207");
-    for (const id of ["fleet:l1:3:card a/1", "a::b", "a:..:b", "a:.:b", "a:b", "a:b\\c:d", ""]) {
+    expect(encodeColonPathId("card-bot-b-7", true)).toBe("card-bot-b-7");
+    for (const id of ["fleet:l1:3:card a/1", "a::b", "a:..:b", "a:.:b", "a:b", "a:b\\c:d", "", "card-bot-b-7", "a:b\n:c"]) {
       expect(() => encodeColonPathId(id)).toThrow(/cannot be put in a path/);
+    }
+    for (const id of ["../x", "a/b", "", "a::b", "a:b", "..", ".", "a\\b", "card\t7"]) {
+      expect(() => encodeColonPathId(id, true)).toThrow(/cannot be put in a path/);
     }
     const { client, calls } = harness(() => json(200, {}));
     const card = { id: "fleet:l1:3:card a/1" } as Card;
     await expect(client.answer(card, answerRequest)).rejects.toThrow(/cannot be put in a path/);
     expect(calls).toEqual([]);
+  });
+
+  it("answers the card/2 plain seat card under its whole id, and sends nothing for an id that could leave the path", async () => {
+    const seatCard = fleetsFromWire(null, { cards: [card2.seatCard] }).cards[0];
+    if (seatCard === undefined) throw new Error("the contract's seat card could not be read");
+    const { client, calls } = harness(() => json(200, { requestKey: "r1", answerState: "applied", detail: {} }));
+    const request = { ...answerRequest, rev: seatCard.rev, offerHash: seatCard.offerHash };
+    expect(await client.answer(seatCard, request)).toEqual({ outcome: "applied" });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["POST /captain/cards/card-bot-b-7/answer"]);
+    expect(HOSTED_CARD_ACTION.test(calls[0]?.path ?? "")).toBe(true);
+    expect(calls[0]?.body).toEqual({ rev: 0, offerHash: "", pick: "A", note: "go", requestKey: "r1" });
+    for (const id of ["../x", "a/b", "", "a::b"]) {
+      await expect(client.answer({ ...seatCard, id }, request)).rejects.toThrow(/cannot be put in a path/);
+    }
+    expect(calls.length).toBe(1);
   });
 
   it("fences a machine with the csrf word alone", async () => {
@@ -262,6 +287,50 @@ describe("the HTTP client", () => {
       "POST /captain/api/chat/alba/send",
     ]);
     expect(calls[3]?.body?.csrf).toBe("word-2");
+  });
+
+  it("renews a refused csrf word and sends the same write once more under the same request key", async () => {
+    let issued = 0;
+    const { client, calls } = harness((call) => {
+      if (call.method === "GET") {
+        issued += 1;
+        return json(200, { ...wireMeta, csrf: `word-${issued}` });
+      }
+      if (call.body?.csrf === "word-1") return json(401, { error: "session" });
+      return json(200, { requestKey: "r1", answerState: "applied", detail: {} });
+    });
+    await client.meta();
+    expect(await client.answer(fleetCard, answerRequest)).toEqual({ outcome: "applied" });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      "GET /captain/api/meta",
+      `POST /captain/cards/fleet:${LEDGER}:3:card-a42-3/answer`,
+      "GET /captain/api/meta",
+      `POST /captain/cards/fleet:${LEDGER}:3:card-a42-3/answer`,
+    ]);
+    const sentBody = { rev: 3, offerHash: "h3", pick: "A", note: "go", requestKey: "r1" };
+    expect(calls[1]?.body).toEqual({ ...sentBody, csrf: "word-1" });
+    expect(calls[3]?.body).toEqual({ ...sentBody, csrf: "word-2" });
+  });
+
+  it("sends a refused write twice at most, and only once when the session itself is gone", async () => {
+    let issued = 0;
+    const stubborn = harness((call) => {
+      if (call.method !== "GET") return json(401, { error: "session" });
+      issued += 1;
+      return json(200, { ...wireMeta, csrf: `word-${issued}` });
+    });
+    await stubborn.client.meta();
+    await expect(stubborn.client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null })).rejects.toThrow(/401/);
+    expect(stubborn.calls.filter((call) => call.method === "POST").map((call) => [call.body?.clientId, call.body?.csrf])).toEqual([
+      ["k1", "word-1"],
+      ["k1", "word-2"],
+    ]);
+    const signedOut = harness((call, all) =>
+      call.method === "GET" && all.length === 1 ? json(200, { ...wireMeta, csrf: "word-1" }) : json(401, { error: "session" }),
+    );
+    await signedOut.client.meta();
+    expect(await signedOut.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "unknown" });
+    expect(signedOut.calls.map((call) => call.method)).toEqual(["GET", "POST", "GET"]);
   });
 
   it("reads a proof fetch that the machine has not confirmed yet as pending, not as a failure", async () => {

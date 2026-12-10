@@ -1,4 +1,4 @@
-import { age, cardHeader, isArmed, sizeOf, stamp } from "@quarterdeck/client-runtime";
+import { askRefusal, cardHeader, cardTime, cardTimeWords, isArmed, sizeOf, stamp } from "@quarterdeck/client-runtime";
 import { type Ask, type Card, type ProofItem, RISK_AXES, type RiskRow } from "@quarterdeck/contracts";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -22,8 +22,11 @@ const filters = createStore<Filters>(() => ({ tab: "decisions", machine: "", pro
 const LIFE_TONE = { waiting: "wait", active: "moving", stalled: "stop", done: undefined } as const;
 
 function DocketRow(props: { readonly card: Card; readonly here: boolean }) {
+  const app = useApp();
   const { card } = props;
   const [now] = useState(() => Date.now());
+  const heardAt = useAppState(() => app.heardAtOf(card));
+  const checkedAt = useAppState((state) => state.checkedAt);
   const held = card.ledgerState !== "current";
   const done = card.answerState !== "open";
   return (
@@ -56,7 +59,7 @@ function DocketRow(props: { readonly card: Card; readonly here: boolean }) {
           </span>
         )}
         <span>REV {card.rev}</span>
-        <span>{age(card.asOf, now)}</span>
+        <span data-testid="docket-age">{cardTimeWords(cardTime(card, heardAt, checkedAt), now)}</span>
         {held ? (
           <span className="qd-tag" data-tone="wait">
             Not current
@@ -294,7 +297,7 @@ function ActionDeck(props: { readonly card: Card; readonly nextId: string | null
     return () => clearInterval(timer);
   }, [app, armedAt, card]);
 
-  const askHere = asker !== null && askerName !== null && (mode === "hosted" ? asker.home === "hosted" : true);
+  const askNo = asker === null ? null : askRefusal(card, mode, askerName !== null);
   const ask = (): void => {
     if (asker === null) return;
     app.addQuotes(asker.seatId, [
@@ -419,15 +422,15 @@ function ActionDeck(props: { readonly card: Card; readonly nextId: string | null
         />
         <div className="qd-deck-bar">
           {asker === null ? null : (
-            <button type="button" className="qd-key" data-testid="docket-ask" disabled={!askHere} onClick={ask}>
+            <button type="button" className="qd-key" data-testid="docket-ask" disabled={askNo !== null} onClick={ask}>
               Ask {askerName ?? asker.seatId}
             </button>
           )}
-          {asker !== null && !askHere ? (
+          {askNo === null ? null : (
             <span className="qd-hint" data-testid="docket-ask-refusal">
-              {askerName === null ? "This commander has no chat here" : `Commander chat lives locally on ${card.origin.machineLabel}`}
+              {askNo}
             </span>
-          ) : null}
+          )}
           <button
             type="button"
             className="qd-key qd-key-lit"
@@ -460,6 +463,8 @@ function DocketDetail(props: { readonly card: Card; readonly nextId: string | nu
   const writable = useAppState(() => app.refusalFor(card) === null);
   const askerName = useAppState((state) => state.seats.find((seat) => seat.seatId === card.origin.asker?.seatId)?.name ?? "");
   const [seenRev] = useState(viewed);
+  const heardAt = useAppState(() => app.heardAtOf(card));
+  const checkedAt = useAppState((state) => state.checkedAt);
   const [preview, setPreview] = useState(false);
   const html = card.proof.find((proof) => proof.kind === "html" && proof.here);
 
@@ -474,7 +479,7 @@ function DocketDetail(props: { readonly card: Card; readonly nextId: string | nu
           </Link>
         )}
         <span className="qd-mono-head" data-testid="docket-header">
-          {cardHeader(card, askerName === "" ? (card.origin.asker?.seatId ?? "seat") : askerName)}
+          {cardHeader(card, askerName === "" ? (card.origin.asker?.seatId ?? "seat") : askerName, cardTime(card, heardAt, checkedAt))}
         </span>
       </header>
       <div className="qd-scroll" data-testid="docket-scroll" onScroll={() => app.deckEvent(card, { t: "scroll" })}>

@@ -121,6 +121,7 @@ export interface AppState {
   readonly meta: Meta | null;
   readonly machines: ReadonlyArray<Machine>;
   readonly ledgerSince: Readonly<Record<string, string>>;
+  readonly checkedAt: string;
   readonly linkDownSince: string | null;
   readonly seats: ReadonlyArray<Seat>;
   readonly unread: Readonly<Record<string, number>>;
@@ -262,6 +263,7 @@ export interface App {
   readonly loadOlder: (seatId: string) => Promise<void>;
   readonly forward: (targetSeatId: string, note: string) => Promise<boolean>;
   readonly refusalFor: (card: Card) => string | null;
+  readonly heardAtOf: (card: Card) => string | null;
   readonly setTheme: (theme: Theme) => void;
   readonly setOverlay: (overlay: Overlay | null) => void;
   readonly toggleRail: () => void;
@@ -299,6 +301,9 @@ export const createApp = (options: AppOptions): App => {
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let landTimer: ReturnType<typeof setTimeout> | undefined;
   let nonce = 0;
+  let watching = false;
+  let fleetsLoad: Promise<void> | null = null;
+  let fleetsAgain = false;
   const registry = AtomRegistry.make();
   const drafts = createDraftStore(deviceStorage);
   const keysById = new Map<string, string>();
@@ -314,6 +319,7 @@ export const createApp = (options: AppOptions): App => {
     meta: null,
     machines: [],
     ledgerSince: {},
+    checkedAt: new Date().toISOString(),
     linkDownSince: window.navigator.onLine ? null : new Date().toISOString(),
     seats: [],
     unread: {},
@@ -396,11 +402,16 @@ export const createApp = (options: AppOptions): App => {
     if (step.state !== deck.state) set({ deck: { ...deck, state: step.state } });
   };
 
-  const noteLedgers = (cards: ReadonlyArray<Card>): void => {
+  const noteLedgers = (before: ReadonlyArray<Card>, cards: ReadonlyArray<Card>): void => {
     const held = get().ledgerSince;
+    const wasCurrent = new Set(
+      watching ? before.filter((card) => card.ledgerState === "current").map((card) => card.id) : [],
+    );
     const next: Record<string, string> = {};
     for (const card of cards) {
-      if (card.ledgerState !== "current") next[card.id] = held[card.id] ?? new Date().toISOString();
+      if (card.ledgerState === "current") continue;
+      const since = held[card.id] ?? (wasCurrent.has(card.id) ? new Date().toISOString() : undefined);
+      if (since !== undefined) next[card.id] = since;
     }
     const same = Object.keys(next).length === Object.keys(held).length && Object.keys(next).every((id) => id in held);
     if (!same) set({ ledgerSince: next });
@@ -411,7 +422,7 @@ export const createApp = (options: AppOptions): App => {
     const present = cards.some((item) => item.id === card.id);
     const next = sortCards(present ? cards.map((item) => (item.id === card.id ? card : item)) : [...cards, card]);
     set({ cards: next });
-    noteLedgers(next);
+    noteLedgers(cards, next);
     settleDeck(next);
   };
 
@@ -486,12 +497,35 @@ export const createApp = (options: AppOptions): App => {
     }
   };
 
-  const loadFleets = async (): Promise<void> => {
-    const fleets = await client.fleets();
-    const cards = sortCards(fleets.cards);
-    set({ cards, asks: sortAsks(fleets.asks), projects: fleets.projects, queue: fleets.queue, machines: fleets.machines });
-    noteLedgers(cards);
-    settleDeck(cards);
+  const takeFleets = async (): Promise<void> => {
+    do {
+      fleetsAgain = false;
+      const fleets = await client.fleets();
+      const before = get().cards;
+      const cards = sortCards(fleets.cards);
+      set({
+        cards,
+        asks: sortAsks(fleets.asks),
+        projects: fleets.projects,
+        queue: fleets.queue,
+        machines: fleets.machines,
+        checkedAt: new Date().toISOString(),
+      });
+      noteLedgers(before, cards);
+      settleDeck(cards);
+      watching = get().linkDownSince === null;
+    } while (fleetsAgain);
+  };
+
+  const loadFleets = (): Promise<void> => {
+    if (fleetsLoad !== null) {
+      fleetsAgain = true;
+      return fleetsLoad;
+    }
+    fleetsLoad = takeFleets().finally(() => {
+      fleetsLoad = null;
+    });
+    return fleetsLoad;
   };
 
   const adoptTheme = (theme: Theme): void => {
@@ -588,6 +622,7 @@ export const createApp = (options: AppOptions): App => {
       flush();
       void refresh().catch(() => undefined);
     }
+    if (!up) watching = false;
     if (!up && !down) set({ linkDownSince: new Date().toISOString() });
   };
 
@@ -662,8 +697,16 @@ export const createApp = (options: AppOptions): App => {
       : { cardId: card.id, state: restingDeck(card.rev), busy: false, notice: null, stepUp: null, receipt: false };
   };
 
+  const heardAtOf = (card: Card): string | null =>
+    get().machines.find((machine) => machine.machineUid === card.origin.machineUid)?.heardAt ?? null;
+
   const refusalFor = (card: Card): string | null =>
-    holdRefusal(card, get().meta?.oneWayPolicy ?? null, get().ledgerSince[card.id] ?? null, get().linkDownSince);
+    holdRefusal(
+      card,
+      get().meta?.oneWayPolicy ?? null,
+      { since: get().ledgerSince[card.id] ?? null, heardAt: heardAtOf(card), checkedAt: get().checkedAt },
+      get().linkDownSince,
+    );
 
   const submit = async (card: Card, optionKey: string): Promise<void> => {
     const base = deckFor(card);
@@ -733,6 +776,7 @@ export const createApp = (options: AppOptions): App => {
     registry,
     drafts,
     boot,
+    heardAtOf,
     dispose: () => {
       unsubscribe?.();
       clearTimeout(toastTimer);

@@ -89,7 +89,6 @@ export interface HttpDeps {
   readonly online: () => boolean;
   readonly onOnline: (run: () => void) => () => void;
   readonly later: (run: () => void, ms: number) => () => void;
-  readonly now: () => number;
   readonly bootstrap: string | null;
 }
 
@@ -100,9 +99,10 @@ const META_PATH = "/captain/api/meta";
 
 const seatPath = (seatId: string): string => `/captain/api/chat/${encodeURIComponent(seatId)}`;
 
-export const encodeColonPathId = (id: string): string => {
+export const encodeColonPathId = (id: string, plain = false): string => {
   const parts = id.split(":");
-  if (parts.length < 3 || parts.some((part) => part === "" || part === "." || part === ".." || /[/\\]/.test(part))) {
+  const shaped = parts.length >= 3 || (plain && parts.length === 1);
+  if (!shaped || parts.some((part) => part === "" || part === "." || part === ".." || /[/\\\p{Cc}]/u.test(part))) {
     throw new Error("the id cannot be put in a path");
   }
   return parts.map((part) => encodeURIComponent(part)).join(":");
@@ -164,13 +164,12 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
     return value;
   };
 
-  const exchange = async (
+  const attempt = async (
     method: "POST" | "PUT",
     path: string,
     body: Readonly<Record<string, unknown>>,
     keepalive: boolean,
   ): Promise<Reply> => {
-    if (csrfSpent) await read(META_PATH).catch(() => undefined);
     const used = csrf;
     const spend = (): void => {
       if (used !== null && csrf === used) csrfSpent = true;
@@ -191,6 +190,20 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
     const value = await jsonOf(response);
     if (!adopt(value)) spend();
     return { status: response.status, ok: response.ok, value, stepUp: stepUpOf(response) };
+  };
+
+  const exchange = async (
+    method: "POST" | "PUT",
+    path: string,
+    body: Readonly<Record<string, unknown>>,
+    keepalive: boolean,
+  ): Promise<Reply> => {
+    if (csrfSpent) await read(META_PATH).catch(() => undefined);
+    const used = csrf;
+    const first = await attempt(method, path, body, keepalive);
+    if (first.status !== 401 || used === null) return first;
+    if (csrf === used) await read(META_PATH).catch(() => undefined);
+    return csrf === used ? first : attempt(method, path, body, keepalive);
   };
 
   const write = (
@@ -328,11 +341,11 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
       sent(await write("POST", `${seatPath(targetSeatId)}/forward`, { ...request }), targetSeatId),
     fleets: async () => {
       const [fleets, cards] = await Promise.all([read("/captain/fleets"), read("/captain/cards")]);
-      return fleetsFromWire(fleets, cards, new Date(deps.now()).toISOString());
+      return fleetsFromWire(fleets, cards);
     },
     answer: async (card, request) =>
       outcomeOf(
-        await write("POST", `/captain/cards/${encodeColonPathId(card.id)}/answer`, {
+        await write("POST", `/captain/cards/${encodeColonPathId(card.id, true)}/answer`, {
           rev: request.rev,
           offerHash: request.offerHash,
           pick: request.optionKey,

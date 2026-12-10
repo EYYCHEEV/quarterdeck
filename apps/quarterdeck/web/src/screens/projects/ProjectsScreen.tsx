@@ -81,7 +81,7 @@ function Rank(props: { readonly ask: Ask }) {
         className="qd-key"
         data-testid="lane-rank-raise"
         aria-label={`Raise priority to P${rank - 1}`}
-        disabled={off || rank <= 1}
+        disabled={off || rank <= 0}
         onClick={() => move(rank - 1)}
       >
         Raise
@@ -91,7 +91,7 @@ function Rank(props: { readonly ask: Ask }) {
         className="qd-key"
         data-testid="lane-rank-lower"
         aria-label={`Lower priority to P${rank + 1}`}
-        disabled={off}
+        disabled={off || rank >= 2}
         onClick={() => move(rank + 1)}
       >
         Lower
@@ -216,7 +216,7 @@ export function ProjectsScreen() {
           </div>
         </div>
       ) : null}
-      {open === null ? null : <LaneSheet ask={open} />}
+      {open === null ? null : <LaneSheet key={open.id} ask={open} />}
       {open === null && params.askId !== undefined && ready ? (
         <p className="qd-empty" data-testid="lane-missing">
           This ask is not on the ledger any more.
