@@ -1,12 +1,13 @@
 import { enterAction, hasOpenFence } from "@quarterdeck/client-runtime";
-import type { Quote } from "@quarterdeck/contracts";
-import type { ClipboardEvent, FormEvent, KeyboardEvent } from "react";
+import type { Attachment, Quote } from "@quarterdeck/contracts";
+import { type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent, useRef } from "react";
 
 import { type DraftStore, useDraft } from "../../stores/draftStore.ts";
 
 export const LONG_PASTE_CHARS = 20_000;
 
 const NO_QUOTES: ReadonlyArray<Quote> = [];
+const NO_ATTACHMENTS: ReadonlyArray<Attachment> = [];
 
 interface ComposerProps {
   readonly chatId: string;
@@ -15,11 +16,21 @@ interface ComposerProps {
   readonly quotes?: ReadonlyArray<Quote>;
   readonly onDropQuote?: (index: number) => void;
   readonly onSend?: (text: string) => boolean;
+  readonly attachments?: ReadonlyArray<Attachment>;
+  readonly mediaUrl?: (sha256: string) => string;
+  readonly onAttach?: (file: File) => void;
+  readonly onDropAttachment?: (index: number) => void;
 }
 
 export function Composer(props: ComposerProps) {
   const text = useDraft(props.drafts, props.chatId);
   const quotes = props.quotes ?? NO_QUOTES;
+  const attachments = props.attachments ?? NO_ATTACHMENTS;
+  const picker = useRef<HTMLInputElement>(null);
+  const onPick = (event: ChangeEvent<HTMLInputElement>): void => {
+    for (const file of event.target.files ?? []) props.onAttach?.(file);
+    event.target.value = "";
+  };
   const catchLongPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
     const pasted = event.clipboardData.getData("text/plain");
     if (pasted.length <= LONG_PASTE_CHARS) return;
@@ -77,6 +88,25 @@ export function Composer(props: ComposerProps) {
             ))}
           </div>
         )}
+        {attachments.length === 0 ? null : (
+          <div className="qd-chips">
+            {attachments.map((item, index) => (
+              <div key={item.sha256} className="qd-chip" data-testid="attachment-chip">
+                <img src={props.mediaUrl?.(item.sha256)} alt="" />
+                <p>{item.name}</p>
+                <button
+                  type="button"
+                  className="qd-icon"
+                  aria-label={`Remove ${item.name}`}
+                  data-testid="attachment-chip-remove"
+                  onClick={() => props.onDropAttachment?.(index)}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="composer-row">
           <textarea
             className="tx-input w-full"
@@ -90,6 +120,23 @@ export function Composer(props: ComposerProps) {
             onPaste={catchLongPaste}
             onKeyDown={onKeyDown}
           />
+          {props.onAttach === undefined ? null : (
+            <>
+              <input
+                ref={picker}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                data-testid="composer-file"
+                aria-label={`Attach a picture for ${props.chatName}`}
+                onChange={onPick}
+              />
+              <button type="button" className="qd-key" data-testid="composer-attach" onClick={() => picker.current?.click()}>
+                Picture
+              </button>
+            </>
+          )}
           {props.onSend === undefined ? null : (
             <button type="submit" className="qd-key qd-key-lit" data-testid="composer-send" aria-label="Send message">
               Send

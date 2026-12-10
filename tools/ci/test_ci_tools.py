@@ -1428,6 +1428,44 @@ class WakeArchiveCheckReconstructionTest(unittest.TestCase):
         self.assertEqual(without_wake_archive_check(original), original)
 
 
+HOME_PAIR_STEPS = (
+    "\n      - name: Build the app for the two real homes\n"
+    "        working-directory: apps/quarterdeck\n"
+    "        run: npm run build\n"
+    "\n      - name: Built app against a real local home and a real hosted home\n"
+    "        env:\n"
+    "          QD_APP_DIST: apps/quarterdeck/dist\n"
+    "        run: python3 -B -m unittest -v apps/server/qd-web/tests/test_home_pair.py\n"
+)
+
+
+def without_home_pair(text):
+    if text.count(HOME_PAIR_STEPS) > 1:
+        raise ValueError("unexpected home pair steps: found more than once")
+    return text.replace(HOME_PAIR_STEPS, "")
+
+
+class HomePairReconstructionTest(unittest.TestCase):
+    def test_doubled_steps_are_refused_and_never_silently_kept(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(text.count(HOME_PAIR_STEPS), 1)
+        doubled = text.replace(HOME_PAIR_STEPS, HOME_PAIR_STEPS + HOME_PAIR_STEPS, 1)
+        with self.assertRaisesRegex(ValueError, "unexpected home pair steps: found more than once"):
+            without_home_pair(doubled)
+
+    def test_taking_the_steps_out_leaves_no_trace_of_them(self):
+        original = without_home_pair(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertNotIn("test_home_pair.py", original)
+        self.assertEqual(without_home_pair(original), original)
+
+    def test_the_pair_runs_in_the_lane_that_has_the_pinned_browser_and_cannot_skip_there(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        lane = text[text.index("  app-browser:\n"):text.index("  pr-title:\n")]
+        self.assertIn(HOME_PAIR_STEPS, lane)
+        self.assertLess(lane.index("QD_CHROME="), lane.index(HOME_PAIR_STEPS))
+        self.assertLess(lane.index('test -x "$QD_CHROME"'), lane.index(HOME_PAIR_STEPS))
+
+
 RELEASE_BUILD_PIECES = (
     "      release-version: ${{ steps.version.outputs.version }}\n",
     "\n      - name: Read the release version\n"

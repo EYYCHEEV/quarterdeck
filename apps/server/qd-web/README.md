@@ -10,16 +10,16 @@ Related notes: the chat contract is in `docs/internals/chat-contract-v2.md`. The
 
 | Path | Methods | What |
 |---|---|---|
-| `/captain/cards`, `/captain/cards/{id}` | GET | cards API v1 |
-| `/captain/cards/{id}/answer`, `/captain/cards/{id}/comments` | POST | answer and comment, as the frozen answer API |
-| `/captain/events` | GET | server-sent events; every refresh event's data is `{"cards":true,"chats":<true or false>,"mail":true}`; `chats` is true only when the chat state changed in the span the event covers |
+| `/captain/cards`, `/captain/cards/{id}` | GET | cards API v1; the list also carries `cards`, every open or settled seat card in the shape the app reads (`seatCard` in `apps/server/api/home-v2/contract.json`) |
+| `/captain/cards/{id}/answer`, `/captain/cards/{id}/comments` | POST | answer and comment, as the frozen answer API; an answer may add `offerHash` and `requestKey`, see Card answers |
+| `/captain/events` | GET | server-sent events; every refresh event's data is `{"cards":true,"chats":<true or false>,"mail":true}`; `chats` is true only when the chat state changed in the span the event covers; a quiet stream gets one `: keepalive` line every 20 seconds |
 | `/captain/api/chats` | GET | the chat rows, newest first: `{bot:{id, name, note?}, preview, at, last, unread, rev}`; no query |
 | `/captain/api/chat?bot=&before=&after=` | GET | the newest messages of one bot, the ones before `before`, or the messages after `after` (at most 50), oldest first, with `older`; a page holds at most 15 messages and at most 786,432 bytes of messages, so fewer when they are long, and always at least one; `after` answers 409 `cursor` when the messages after it pass that size; a bot not in the list is 422 `bot` |
 | `/captain/api/chat` | POST | send one chat message; body `{bot, text, clientId, csrf}` and an optional `quote`, at most 131,072 bytes (every other request body is at most 16 KB); a body over 16,384 bytes is read only after the origin and then the session pass, so a cross-site one is 403 `request refused` and an unsigned one is 401 `session`, each with no body byte read; the text has no limit in characters; the answer is one flat object `{id, from, text, at, refs, clientId, uploadVerdicts, csrf, freshUntil}`; no fresh sign-in; at most 10 sends a minute per session |
 | `/captain/api/chat/read` | POST | mark read, see Chat answers; at most 30 a minute per session |
 | `/captain/api/chat/{seat}?before=&after=` | GET | the same thread as `?bot=`, with the seat in the path |
-| `/captain/api/chat/{seat}/send` | POST | the same send, with the seat in the path; body `{text, clientId, csrf}` and optional `quote`, `attachments` and `forwardedFrom` |
-| `/captain/api/chat/{seat}/forward` | POST | forward one chat message to this seat; body exactly `{fromSeatId, messageId, clientId, csrf}` |
+| `/captain/api/chat/{seat}/send` | POST | the same send, with the seat in the path; body `{text, clientId, csrf}` and optional `quote`, `attachments` and `forwardedFrom`; the answer adds `quote` (the quote as the thread shows it, or `null`) and `files` (`[]`), so it is a whole message |
+| `/captain/api/chat/{seat}/forward` | POST | forward one chat message to this seat; body exactly `{fromSeatId, messageId, clientId, csrf}`; the answer is a whole message, like a send |
 | `/captain/chat` | GET | 303 to `/`, empty body, no-store |
 | `/captain/api/meta` | GET | home store only: `{mode, auth, oneWayPolicy, machines, features, preferences, csrf}` |
 | `/captain/api/preferences` | GET, PUT | home store only: the theme, one of `system`, `light`, `dark`; a PUT body is exactly `{theme, csrf}` |
@@ -27,8 +27,10 @@ Related notes: the chat contract is in `docs/internals/chat-contract-v2.md`. The
 | `/captain/cards/fleet:{ledger}:{epoch}:{card}/answer` | POST | home store only: answer a fleet card, see Fleet commands |
 | `/captain/asks/{ledger}:{epoch}:{ask}/rank`, `.../fetch-proof` | POST | home store only: change an ask's rank, or ask the machine for one proof file |
 | `/captain/media/{sha256}` | GET, HEAD | home store only: one stored file, with `Range` support, see Media |
+| `/captain/media` | POST | home store only: keep one file the owner picked, see Media |
 | `/captain/api/credentials`, `/captain/api/credentials/{id}/revoke`, `/captain/api/machines/{uid}/fence`, `/captain/api/ledgers/{ledger}/assign-epoch` | GET, POST | home store only: the operator routes, see Home store |
 | `/bot/chat/receipt`, `/bot/fleet/snapshot`, `/bot/fleet/answer-receipt`, `/bot/media` | POST | home store only: the bot routes, each with a bearer credential |
+| `/bot/media/plan`, `/bot/media/{sha256}/complete` | POST | home store only: ask where one file goes, and report that it arrived, see Media |
 | `/bot/fleet/commands` | GET | home store only: a machine's command stream (server-sent events) |
 | `/bot/media/{sha256}` | HEAD | home store only: whether this credential's realm already holds a file |
 | `/`, `/queue`, `/queue/{id}`, `/lanes/{id}`, `/projects`, `/projects/{id}`, `/projects/{id}/pages`, `/projects/{id}/pages/{ref}`, `/projects/{id}/artifacts/{ref}`, `/chat/{id}`, `/settings`, `/settings/{section}`, `/settings/bots/{id}` | GET, HEAD | the app page (`index.html`) |
@@ -40,6 +42,7 @@ Every other path is 404 and every other method on a known path is 405 with an `A
 
 - Answering the same card, revision and pick with the same note again gives 200 with the first answer's time in its message. The mail already sent is found in the sent copy and is never sent twice. A recipient the first answer did not reach gets its mail now, with the first answer's time in it.
 - It counts as a repeat only when the sent copy has the same sender, recipient, subject and message id and the same card, revision, pick and note. Only the time may differ. Another note, another sender or no sent copy keeps the refusal, 503 `request unavailable`.
+- An answer that adds `requestKey` (8 to 80 characters of `A-Z a-z 0-9 _ -`) is answered in the shape the app reads: `{requestKey, answerState, detail, csrf, freshUntil}`. `answerState` is `applied`, or `already_resolved` when the card is no longer open. An older `rev` is 409 `hold_superseded` with `currentRev` and a new `csrf`. The server keeps no request keys for seat cards, so a repeat of a key after the card settled answers `already_resolved`. `offerHash` is accepted and not checked, because a seat card has no offer.
 
 ## Chat answers
 
@@ -112,8 +115,8 @@ One line each to stderr. None carries message text, a client id, a cookie, a tok
 - Served from the folder named by `bundleDir` (default `/opt/quarterdeck/qd-web/static`, read only). The folder is read once at start into a table, and a request path is only ever looked up in that table, never joined to a folder.
 - Start is refused when the folder is missing, has no `index.html`, or breaks a size limit (4096 files, 16 MiB a file, 128 MiB in all).
 - Skipped and listed, not served: links, dot files and folders, names with characters outside `A-Z a-z 0-9 . _ ~ @ + = -`, anything under `captain/`, and extensions outside a short allow-list.
-- `index.html` and the app pages get `Cache-Control: no-store` and no `ETag`. Hashed chunks (`chunk-` plus eight capital letters or digits and `.js`, at the top level) get `public, max-age=31536000, immutable`. Everything else gets `no-cache` with a strong `ETag` and `304`.
-- Content-Security-Policy: `default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Each inline script in `index.html` is hashed at start and added as `script-src 'self' 'sha256-...'`.
+- `index.html` and the app pages get `Cache-Control: no-store` and no `ETag`. Hashed files under `/assets/` (a name, a hyphen, eight characters of `A-Z a-z 0-9 _ -` and an extension) get `public, max-age=31536000, immutable`. Everything else gets `no-cache` with a strong `ETag` and `304`.
+- Content-Security-Policy: `default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Each inline script in `index.html` is hashed at start and added as `script-src 'self' 'sha256-...'`. With `QD_MEDIA_BACKEND=s3` the one origin of the object store is added to `img-src`, `media-src` and `connect-src`, and nothing else is.
 
 ## Runtime config
 
@@ -145,7 +148,7 @@ The Compose fragment is `compose-fragment.json` in `deploy/qd-web/`; `package_pl
 | `${QD_ROOT}/volumes/qd-auth` | `/run/quarterdeck-qd-auth` (auth socket) | ro |
 | `${QD_ROOT}/secrets/qd-web-signing` | `/run/quarterdeck-qd-web-signing` (`ed25519.key`, the signing key) | ro |
 
-The fragment sets `QD_SIGNING_KEY_FILE` to `/run/quarterdeck-qd-web-signing/ed25519.key` and `QD_SIGNING_KEY_ID` to `qd-web-1`. The container is held to 1 GiB of memory with no extra swap, 1.5 CPUs, 96 processes and 1024 open files.
+The fragment sets `QD_SIGNING_KEY_FILE` to `/run/quarterdeck-qd-web-signing/ed25519.key` and `QD_SIGNING_KEY_ID` to `qd-web-1`. It sets none of the media variables (see Media), so a deployment stores files on disk until its maintainers add them. The container is held to 1 GiB of memory with no extra swap, 1.5 CPUs, 96 processes and 1024 open files.
 
 ## Home store
 
@@ -153,7 +156,7 @@ The home store lives in the folder named by `stateDir` (mode 0700; files 0600).
 
 | Path | What it is |
 |---|---|
-| `state.db` | What cannot be rebuilt: bot credentials (only the sha256 of each bearer), machines, which machine owns which ledger and the highest position seen, pending commands and their fences, answer receipts, file records and grants, chat receipts, preferences |
+| `state.db` | What cannot be rebuilt: bot credentials (only the sha256 of each bearer), machines, which machine owns which ledger and the highest position seen, pending commands and their fences, answer receipts, file records and grants (the tables of `media_store.MediaCatalog`: `blobs`, `blob_grants` with the type each realm stored, `remote_objects`, `proof_manifest`), chat receipts, preferences |
 | `projection.db` | The newest accepted snapshot of each ledger. It can be deleted; the next snapshot fills it again, and until then the ledger shows `syncing` |
 | `blobs/<sha256>` | Stored files, written once |
 
@@ -179,8 +182,12 @@ The home store lives in the folder named by `stateDir` (mode 0700; files 0600).
 ### Media
 
 - `POST /bot/media` takes one file of at most 20 MiB as the request body. A seat's file goes to the realm `seat:<seat>`; a JPEG, PNG or WebP picture is stored without its metadata. A machine names `?request_key=` (the proof of a pending fetch, stored byte for byte and refused with 422 `proof_mismatch` when the sha256 differs) or `?ledger_id=` (a ledger it owns); its realm is `fleet:<ledger>`. A request key or ledger that is unknown gets the same 403 as one that belongs to another machine.
+- `POST /captain/media` takes one file the owner picked, of at most 20 MiB, as the raw request body. The `csrf` value travels in the `X-Csrf-Token` header and the route takes no query; without the header, with a query or with an empty body it is 400 `bad_request`, and over the limit it is 413 `too_large`. The file goes to the realm `captain`, a picture loses its metadata, and the answer is `{sha256, mime, size, csrf}`. A seat holds the file only once a send names it in `attachments`.
 - `HEAD /bot/media/{sha256}` answers 200 only when one of the caller's own realms holds the file, and the same 404 for a file that is absent or held by another realm.
 - `GET /captain/media/{sha256}` needs a session and a grant in any realm. It honours one `Range` (206, or 416 with `Content-Range: bytes */<size>`). Every answer carries `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and the fixed `Content-Security-Policy` of the contract, which sandboxes the file and allows no script. The type comes from the first bytes of the file, never from the uploader. `?download=1` asks for an attachment.
+- Where files are kept is chosen once at start by `QD_MEDIA_BACKEND`. Unset or `disk` keeps every file under `blobs/`. `s3` signs short-lived URLs for an S3-compatible store and needs `QD_R2_BUCKET`, `QD_R2_ACCESS_KEY_ID`, `QD_R2_SECRET_ACCESS_KEY` and an `http` or `https` origin in `QD_R2_PUBLIC_ENDPOINT` or `QD_R2_ENDPOINT`; `QD_R2_REGION` is optional. Any other value, or `s3` with one of them missing, stops the start. qd-web never connects to the store itself.
+- With `s3`, a bot posts `{sha256, size, mime}` to `/bot/media/plan` (a machine adds the same `?request_key=` or `?ledger_id=` as above) and gets `{mode, url, headers, expiresIn}`. `mode` is `presigned` with a URL to `PUT` the bytes to, or `direct` when the file must come through `POST /bot/media` (always so on disk, for HTML, and for a machine's file with no pending fetch). After the `PUT` the bot posts `{}` to `/bot/media/{sha256}/complete`. A `GET /captain/media/{sha256}` of a file kept in the store is a 307 to a signed URL; `HEAD` is answered from the record and never redirects.
+- The public door (`apps/server/door`) does not pass `/bot/media/plan` or `/bot/media/{sha256}/complete` yet, so `s3` works only for a bot that reaches qd-web directly.
 - `media_rules.py` and `picture_clean.py` are the same bytes in `apps/server/qd-local`; a test compares them.
 
 ## Files
@@ -188,7 +195,7 @@ The home store lives in the folder named by `stateDir` (mode 0700; files 0600).
 - Shared with the approval app and taken unchanged: `auth_bridge.py`, `checker_adapter.py`, `security.py`, `approval_app.py`, `approval_security.py`, `invite_prompt.py`, `door_policy.py`, `qd_cards.py`, `qd_jmap.py`.
 - Changed for qd-web: `application.py` (chat removed, one shared failure mapper), `cards.py` (chat receipts, answers, attachments), `live.py` (the state gate and the fixed event text), `mail_gateway.py` (owned by qd-web: the send line, incremental reads, read marks, and the chat envelope with its optional quote, attachments and forward origin), `server.py`.
 - Specific to qd-web: `webapp.py` (the router), `bundle.py`, `mailstate.py`, `package_plan.py`, `chat_api.py` (chat rows, threads, send, forward, mark read) and `bot_list.py` (the `chat-bots.json` reader).
-- The home store: `v2_store.py` (the two SQLite files and the state rules), `signer.py` (Ed25519 and the command envelope), `captain_v2.py` and `bot_routes.py` (the routes), `v2_http.py` (wiring, streaming and the media route), `v2_live.py`, `v2_media.py`, `media_rules.py`, `picture_clean.py`.
+- The home store: `v2_store.py` (the two SQLite files and the state rules), `signer.py` (Ed25519 and the command envelope), `captain_v2.py` and `bot_routes.py` (the routes), `v2_http.py` (wiring, streaming and the media routes), `v2_live.py`, `v2_media.py` (the upload edge and the storage choice), `media_rules.py`, `picture_clean.py`, and from `apps/server/media_store` the files `backends.py`, `sigv4.py` and `exif_clean.py` (the file records, grants and signed URLs).
 
 `application.ApprovalGate` is the approval app's in-process session gate, kept byte for byte because the frozen sample generators and the frozen answer suite build it. `server.py` never builds it: sessions are checked only through `auth_bridge.SocketApprovalGate`, and a test pins both facts.
 
@@ -205,4 +212,11 @@ The suites cover the routes, the static bundle, the server, the modules shared w
 
 ```sh
 uvx --with hypothesis==6.170.36 python3 -B -m unittest apps/server/qd-web/tests/test_v2_properties.py
+```
+
+`test_home_pair.py` starts this server and `qd-local` on loopback ports, both serving the built app from `apps/quarterdeck/dist` (or the folder named by `QD_APP_DIST`), and asks both the same things over HTTP: the app page and its policy, the home routes, an upload sent beside a quote, an HTML proof, and a card answer. With `QD_CHROME` set it also drives the built app in the pinned browser against both. Sign-in and mail are the only stand-ins. It is skipped when the app is not built; with `QD_APP_DIST` set, a missing build or browser is a failure instead:
+
+```sh
+(cd apps/quarterdeck && npm run build)
+QD_APP_DIST=apps/quarterdeck/dist python3 -B -m unittest apps/server/qd-web/tests/test_home_pair.py
 ```

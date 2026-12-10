@@ -25,6 +25,7 @@ import mail_gateway
 import mailstate
 import qd_jmap
 import v2_http
+import v2_media
 import webapp
 
 DEFAULT_BUNDLE_DIR = "/opt/quarterdeck/qd-web/static"
@@ -332,7 +333,8 @@ def assemble(
     clock: Callable[[], float] = time.time,
     environment: Mapping[str, str] | None = None,
 ) -> tuple[webapp.QdWeb, live.LiveUpdates]:
-    site = bundle.Bundle.load(config.bundle_dir)
+    settings = os.environ if environment is None else environment
+    site = bundle.Bundle.load(config.bundle_dir, media_origin=v2_media.remote_origin(settings))
     bot_source = None if config.chat_bots_path is None else bot_list.BotList(config.chat_bots_path)
     service = cards.CardService(
         mailbox,
@@ -355,8 +357,9 @@ def assemble(
             gate,
             updates,
             addressed=service.chat_addressed,
-            command_signer=v2_http.load_signer(os.environ if environment is None else environment),
+            command_signer=v2_http.load_signer(settings),
             clock=clock,
+            environment=settings,
         )
         service.receipts = hosted.store
     cards_app = application.CardApplication(

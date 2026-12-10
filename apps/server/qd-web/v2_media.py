@@ -2,16 +2,30 @@ import contextlib
 import hashlib
 import os
 import secrets
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import media_rules
 import picture_clean
+from media_store import backends, sigv4
 
 DIRECTORY_MODE = 0o700
 FILE_MODE = 0o600
+BACKEND = "QD_MEDIA_BACKEND"
+ENDPOINT = "QD_R2_ENDPOINT"
+PUBLIC_ENDPOINT = "QD_R2_PUBLIC_ENDPOINT"
+BUCKET = "QD_R2_BUCKET"
+ACCESS_KEY_ID = "QD_R2_ACCESS_KEY_ID"
+SECRET_ACCESS_KEY = "QD_R2_SECRET_ACCESS_KEY"
+REGION = "QD_R2_REGION"
+DEFAULT_REGION = "auto"
+
+
+class MediaConfigError(RuntimeError):
+    pass
 
 
 class MediaRefusedError(ValueError):
@@ -32,6 +46,53 @@ class Received:
     mime: str
     size: int
     path: Path
+
+
+@dataclass(frozen=True)
+class Target:
+    realm: str
+    clean: bool
+    request_key: str | None
+    wanted: object
+
+
+def presigner_from(environment: Mapping[str, str]) -> sigv4.S3Presigner | None:
+    chosen = environment.get(BACKEND) or "disk"
+    if chosen == "disk":
+        return None
+    address = urlsplit(environment.get(PUBLIC_ENDPOINT) or environment.get(ENDPOINT) or "")
+    bucket = environment.get(BUCKET)
+    key_id = environment.get(ACCESS_KEY_ID)
+    secret = environment.get(SECRET_ACCESS_KEY)
+    if (
+        chosen != "s3"
+        or address.scheme not in ("https", "http")
+        or not address.netloc
+        or address.path not in ("", "/")
+        or address.query
+        or address.fragment
+        or not bucket
+        or not key_id
+        or not secret
+    ):
+        raise MediaConfigError("media storage configuration is invalid")
+    endpoint = sigv4.Endpoint(address.scheme, address.netloc, environment.get(REGION) or DEFAULT_REGION)
+    return sigv4.S3Presigner(sigv4.Credentials(key_id, secret), endpoint, bucket)
+
+
+def remote_origin(environment: Mapping[str, str]) -> str | None:
+    presigner = presigner_from(environment)
+    return None if presigner is None else f"{presigner.endpoint.scheme}://{presigner.endpoint.authority}"
+
+
+def backend_from(
+    environment: Mapping[str, str],
+    catalog: backends.MediaCatalog,
+    root: str | os.PathLike[str],
+) -> backends.MediaBackend:
+    disk = backends.DiskStreamingMediaBackend(catalog, root)
+    presigner = presigner_from(environment)
+    return disk if presigner is None else backends.S3PresignedMediaBackend(catalog, presigner, disk)
 
 
 class MediaFiles:

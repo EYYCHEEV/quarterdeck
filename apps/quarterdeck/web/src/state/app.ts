@@ -33,6 +33,7 @@ import {
 import type {
   AnswerOutcome,
   Ask,
+  Attachment,
   Card,
   Machine,
   Message,
@@ -141,6 +142,7 @@ export interface AppState {
   readonly focusKey: string | null;
   readonly selectText: string | null;
   readonly quotes: Readonly<Record<string, ReadonlyArray<Quote>>>;
+  readonly attachments: Readonly<Record<string, ReadonlyArray<Attachment>>>;
   readonly pill: Pill;
   readonly offer: Offer | null;
   readonly find: Find;
@@ -160,6 +162,8 @@ const SEEN_KEY = "quarterdeck.seen.v1";
 const NO_PILL: Pill = { count: 0, from: null, away: false };
 const NO_FIND: Find = { open: false, query: "", at: 0 };
 const TOAST_MS = 4000;
+const ATTACHMENTS_MAX = 8;
+const ATTACHMENT_NAME_CHARS = 200;
 const LAND_MS = 2600;
 const UNKNOWN: AnswerOutcome = { outcome: "unknown" };
 
@@ -271,6 +275,8 @@ export interface App {
   readonly dismissToast: () => void;
   readonly addQuotes: (seatId: string, quotes: ReadonlyArray<Quote>) => void;
   readonly dropQuote: (seatId: string, index: number) => void;
+  readonly attach: (seatId: string, file: File) => Promise<void>;
+  readonly dropAttachment: (seatId: string, index: number) => void;
   readonly toggleSelect: (key: string, range: boolean) => void;
   readonly extendSelect: (step: 1 | -1) => void;
   readonly selectEvery: () => void;
@@ -339,6 +345,7 @@ export const createApp = (options: AppOptions): App => {
     focusKey: null,
     selectText: null,
     quotes: {},
+    attachments: {},
     pill: NO_PILL,
     offer: null,
     find: NO_FIND,
@@ -553,6 +560,7 @@ export const createApp = (options: AppOptions): App => {
           text: queued.text,
           quote: queued.quotes[0] ?? null,
           cardRef: queued.cardRef,
+          attachments: queued.attachments,
         }),
       );
     } catch {
@@ -807,8 +815,9 @@ export const createApp = (options: AppOptions): App => {
     },
     send: (seatId, text) => {
       const picked = get().quotes[seatId] ?? [];
+      const files = get().attachments[seatId] ?? [];
       const typed = text.replace(/\s+$/, "");
-      if (typed.trim() === "") return false;
+      if (typed.trim() === "" && files.length === 0) return false;
       const docket = picked.find((quote) => quote.messageId.startsWith("card:"));
       const passages = picked.filter((quote) => quote !== docket);
       const first = docket === undefined ? passages[0] : undefined;
@@ -824,7 +833,7 @@ export const createApp = (options: AppOptions): App => {
         text: body,
         quotes,
         cardRef: docket === undefined ? null : { cardId: docket.messageId.slice(5), version: Math.max(1, docket.start) },
-        attachments: [],
+        attachments: files,
         forwardedFrom: null,
         clientId,
         sentAt: null,
@@ -836,6 +845,7 @@ export const createApp = (options: AppOptions): App => {
       const key = keep(queued);
       append(seatId, [key]);
       if (picked.length > 0) set({ quotes: { ...get().quotes, [seatId]: [] } });
+      if (files.length > 0) set({ attachments: { ...get().attachments, [seatId]: [] } });
       void deliver(seatId, key);
       return true;
     },
@@ -890,7 +900,8 @@ export const createApp = (options: AppOptions): App => {
         },
       });
       if (note.trim() !== "") {
-        void client.send(targetSeatId, { clientId: newId(), text: note.trim(), quote: null, cardRef: null }).then(
+        const draft = { clientId: newId(), text: note.trim(), quote: null, cardRef: null, attachments: [] };
+        void client.send(targetSeatId, draft).then(
           (sent) => {
             const key = keep(sent);
             if (get().threads[targetSeatId] !== undefined) append(targetSeatId, [key]);
@@ -924,6 +935,26 @@ export const createApp = (options: AppOptions): App => {
     dropQuote: (seatId, index) => {
       const held = get().quotes[seatId] ?? [];
       set({ quotes: { ...get().quotes, [seatId]: index < 0 ? [] : held.filter((_, at) => at !== index) } });
+    },
+    attach: async (seatId, file) => {
+      if ((get().attachments[seatId] ?? []).length >= ATTACHMENTS_MAX) {
+        say(`A message carries at most ${ATTACHMENTS_MAX} pictures.`);
+        return;
+      }
+      const name = file.name.replace(/[/\\\p{Cc}]/gu, "_").slice(0, ATTACHMENT_NAME_CHARS) || "picture";
+      const made = await client.upload(file, name).catch(() => null);
+      if (made === null) {
+        say(`${name} could not be attached.`);
+        return;
+      }
+      const held = get().attachments[seatId] ?? [];
+      if (held.length < ATTACHMENTS_MAX && !held.some((item) => item.sha256 === made.sha256)) {
+        set({ attachments: { ...get().attachments, [seatId]: [...held, made] } });
+      }
+    },
+    dropAttachment: (seatId, index) => {
+      const held = get().attachments[seatId] ?? [];
+      set({ attachments: { ...get().attachments, [seatId]: held.filter((_, at) => at !== index) } });
     },
     toggleSelect: (key, range) => {
       const held = get().selection;

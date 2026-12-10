@@ -13,6 +13,7 @@ import { Timeline } from "./Timeline.tsx";
 
 export const CHAT_LIST = "~";
 const NO_QUOTES: ReadonlyArray<never> = [];
+const NO_ATTACHMENTS: ReadonlyArray<never> = [];
 
 export function SeatRow(props: { readonly seat: Seat; readonly here: boolean; readonly rich: boolean; readonly tagged: boolean }) {
   const unread = useAppState((state) => state.unread[props.seat.seatId] ?? 0);
@@ -294,6 +295,7 @@ function Thread(props: { readonly seatId: string }) {
   const selecting = useAppState((state) => state.selecting);
   const findOpen = useAppState((state) => state.find.open);
   const quotes = useAppState((state) => state.quotes[props.seatId] ?? NO_QUOTES);
+  const attachments = useAppState((state) => state.attachments[props.seatId] ?? NO_ATTACHMENTS);
   const jump = useAppState((state) => state.jump);
   const linkDownSince = useAppState((state) => state.linkDownSince);
   const [now] = useState(() => Date.now());
@@ -356,6 +358,10 @@ function Thread(props: { readonly seatId: string }) {
         quotes={quotes}
         onDropQuote={(index) => app.dropQuote(seat.seatId, index)}
         onSend={(text) => app.send(seat.seatId, text)}
+        attachments={attachments}
+        mediaUrl={app.mediaUrl}
+        onAttach={(file) => void app.attach(seat.seatId, file)}
+        onDropAttachment={(index) => app.dropAttachment(seat.seatId, index)}
       />
       <QuoteOffer seatId={seat.seatId} />
     </div>

@@ -186,8 +186,15 @@ class MediaApp:
             )
         if (scope, action, method) == ("captain", "/ticket", "GET"):
             return json_response(200, asdict(self.backend.ticket(realm, sha256)))
-        if (scope, action) == ("captain", None) and method in ("GET", "HEAD"):
-            return self.backend.serve(realm, sha256, range_header=range_header, download=query.get("download") == "1")
+        download = query.get("download") == "1"
+        if (scope, action, method) == ("captain", None, "HEAD"):
+            held = self.backend.head(realm, sha256)
+            if held is None:
+                raise backends.MediaDeniedError
+            described = (*backends.entity_headers(held, download=download), ("Content-Length", str(held.size_bytes)))
+            return backends.MediaResponse(200, described, iter(()))
+        if (scope, action, method) == ("captain", None, "GET"):
+            return self.backend.serve(realm, sha256, range_header=range_header, download=download)
         raise not_found()
 
 

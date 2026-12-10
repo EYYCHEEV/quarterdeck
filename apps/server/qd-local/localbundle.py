@@ -31,7 +31,7 @@ TYPES = {
     ".txt": "text/plain; charset=utf-8",
 }
 FILE_PATH = re.compile(r"/[A-Za-z0-9._~@+=-]+(?:/[A-Za-z0-9._~@+=-]+)*")
-HASHED_CHUNK = re.compile(r"/chunk-[A-Z0-9]{8}\.js")
+HASHED_CHUNK = re.compile(r"/assets/[A-Za-z0-9._~@+=-]*-[A-Za-z0-9_-]{8}\.[a-z0-9]+")
 SEGMENT = r"[A-Za-z0-9._~%-]{1,128}"
 APP_PATH = re.compile(
     rf"/|/queue|/queue/{SEGMENT}|/lanes/{SEGMENT}|/projects|/projects/{SEGMENT}"

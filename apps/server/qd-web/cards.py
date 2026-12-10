@@ -42,6 +42,7 @@ NAME_LIMIT = 40
 UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"})
 BOT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 RECEIPT_FEATURES = ("delivered", "answers", "attachments", "forward")
+SEAT_CARD_STATES = {"open": "pending", "done": "applied", "withdrawn": "voided"}
 PRODUCT_NAMES = {
     "stronkbot": "StronkBot",
     "quarterdeck": "Quarterdeck",
@@ -714,6 +715,39 @@ class CardService:
             ],
         }
 
+    def seat_cards(self) -> list[dict[str, Any]]:
+        shown: list[dict[str, Any]] = []
+        for card_id, entry in sorted(self._cards.items()):
+            summary = entry["summary"]
+            document = entry["document"]
+            state = SEAT_CARD_STATES.get(summary["state"])
+            try:
+                sent = int(datetime.fromisoformat(summary["changed-at"]).timestamp())
+            except (TypeError, ValueError):
+                continue
+            if state is None:
+                continue
+            options = [
+                {"key": label[0], "label": label[3:]}
+                for label in (option.get("label") for option in document.get("options", []) if isinstance(option, dict))
+                if isinstance(label, str) and len(label) >= 3 and label[1:3] == ". "
+            ]
+            parts = [document.get(name) for name in ("about", "context")]
+            shown.append(
+                {
+                    "id": card_id,
+                    "answerState": state,
+                    "seatId": summary["from"],
+                    "sentAt": sent,
+                    "sort": [1, 1, 0, sent],
+                    "title": summary["title"],
+                    "body": "\n\n".join(part for part in parts if isinstance(part, str) and part),
+                    "options": options,
+                    "rev": entry["latest_rev"],
+                }
+            )
+        return shown
+
     def _validate_action(
         self,
         entry: dict[str, Any],
@@ -1372,11 +1406,11 @@ class CardService:
             raise ChatTextRefusedError("chat text is invalid")
         return bot, self._request(request_id)
 
-    def check_chat_quote(self, bot: str, quote: Any) -> Any:
+    def check_chat_quote(self, bot: str, quote: Any) -> dict[str, Any] | None:
         view = self._chat_view(bot, self._chat_mails(self._messages, bot))
         if self._quote_resolve(quote, view["events"], view["index"], QUOTE_LIMIT) is None:
             raise ChatQuoteRefusedError("chat quote is invalid")
-        return quote
+        return self._quote_shown(quote, view["events"], view["index"])
 
     def _read_targets(self, bot: str, up_to: Any) -> tuple[str, list[MailMessage]]:
         bot = self._chat_bot(bot, self._chat_set())

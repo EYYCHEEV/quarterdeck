@@ -16,6 +16,8 @@ import cards
 MAX_BODY_BYTES = 16_384
 CHAT_SEND_BODY_BYTES = 131_072
 CARD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
+HOME_ANSWER_FIELDS = frozenset({"offerHash", "requestKey"})
+REQUEST_KEY = re.compile(r"[A-Za-z0-9_-]{8,80}")
 CHAT_PAGE_PATH = "/captain/chat"
 CHAT_SEND_PATH = "/captain/api/chat"
 CHAT_SEAT_SEND = re.compile(r"/captain/api/chat/[a-z][a-z0-9-]{0,31}/send")
@@ -187,7 +189,7 @@ class CardApplication:
         owner = self.sessions.authenticate(request)
         etag = None
         if path == "/captain/cards":
-            payload = self.updates.snapshot()
+            payload = {**self.updates.snapshot(), "cards": self.service.seat_cards()}
             encoded = json.dumps(
                 payload,
                 sort_keys=True,
@@ -236,6 +238,7 @@ class CardApplication:
             payload = self._json(
                 request,
                 {"rev", "pick", "note", "csrf"},
+                HOME_ANSWER_FIELDS,
             )
         else:
             payload = self._json(
@@ -246,14 +249,28 @@ class CardApplication:
         if not isinstance(csrf, str):
             raise cards.CardRefusedError("card csrf is invalid")
         owner = self.sessions.authorize_post(request, csrf)
+        status = 200
         if answer is not None:
-            result = self.service.answer(
-                answer.group(1),
-                payload["rev"],
-                payload["pick"],
-                payload["note"],
-                now=datetime.fromtimestamp(self.clock(), UTC),
-            )
+            keyed = "requestKey" in payload
+            if keyed and (
+                not isinstance(payload["requestKey"], str) or REQUEST_KEY.fullmatch(payload["requestKey"]) is None
+            ):
+                raise cards.CardRefusedError("answer request key is invalid")
+            held = self.service.card(answer.group(1)) if keyed else None
+            if held is not None and payload["rev"] != held["rev"]:
+                status, result = 409, {"error": "hold_superseded", "currentRev": held["rev"]}
+            elif held is not None and held["state"] != "open":
+                result = {"requestKey": payload["requestKey"], "answerState": "already_resolved", "detail": {}}
+            else:
+                result = self.service.answer(
+                    answer.group(1),
+                    payload["rev"],
+                    payload["pick"],
+                    payload["note"],
+                    now=datetime.fromtimestamp(self.clock(), UTC),
+                )
+                if held is not None:
+                    result = {"requestKey": payload["requestKey"], "answerState": "applied", "detail": {}}
         elif comment is not None:
             self.service.comment(
                 comment.group(1),
@@ -266,7 +283,7 @@ class CardApplication:
         result = dict(result)
         result["csrf"] = self.sessions.issue_csrf(owner)
         result["freshUntil"] = self.sessions.fresh_until(owner)
-        return self._response(200, result)
+        return self._response(status, result)
 
     def open_events(
         self,

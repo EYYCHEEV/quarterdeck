@@ -282,6 +282,15 @@ class HeaderTests(Folder):
         site = self.load({"index.html": b'<html><body><script type="module" src="/app.js"></script></body></html>'})
         self.assertEqual(site.csp, CONTRACT_CSP)
 
+    def test_a_named_object_store_is_the_only_other_origin_for_pictures_and_video(self) -> None:
+        self.put({"index.html": b"<html><body></body></html>"})
+        site = bundle.Bundle.load(str(self.root), media_origin="https://r2.example.test")
+        self.assertEqual(
+            site.csp,
+            "default-src 'self'; img-src 'self' https://r2.example.test; media-src 'self' https://r2.example.test; "
+            "connect-src 'self' https://r2.example.test; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+
     def test_every_inline_script_is_hashed_once_in_document_order(self) -> None:
         page = (
             b"<html><SCRIPT>one()</SCRIPT><script type='module'>two()</script><script>one()</script>"
@@ -324,18 +333,24 @@ class HeaderTests(Folder):
                 self.assertEqual(header(response, "Content-Type"), "text/html; charset=utf-8")
 
     def test_only_hashed_chunk_names_get_the_long_cache(self) -> None:
-        hashed = {"chunk-ABCD1234.js", "chunk-0Z9Y8X7W.js"}
+        hashed = {
+            "assets/index-B-Xnnwyu.js",
+            "assets/index-i4okoich.css",
+            "assets/events.worker-DwkdJQP1.js",
+            "assets/rolldown-runtime-WkwZ5CU-.js",
+            "assets/plex-sans-latin-400-ABCD_123.woff2",
+        }
         plain = {
             "app.js",
             "app.css",
             "lanes.css",
-            "chunk-abcd1234.js",
-            "chunk-ABCD123.js",
-            "chunk-ABCD12345.js",
-            "chunk-ABCD1234.css",
-            "sub/chunk-ABCD1234.js",
+            "chunk-ABCD1234.js",
+            "assets/index.js",
+            "assets/index-ABCD123.js",
+            "assets/index-ABCD12345.js",
+            "assets/sub/index-ABCD1234.js",
+            "assets/index-ABCD1234.js.txt",
             "logo.png",
-            "chunk-ABCD1234.js.txt",
         }
         site = self.load({"index.html": INDEX, **dict.fromkeys(hashed | plain, b"x")})
         for name in hashed:

@@ -310,6 +310,36 @@ class SmokeTests(Running):
         self.assertEqual((again, json.loads(refused)), (403, {"error": "request refused"}))
         self.assertEqual(len(self.mailbox.sent), 2)
 
+    def test_the_card_list_names_each_seat_card_for_the_home_app(self) -> None:
+        _, _, data = self.call("GET", "/captain/cards")
+        shown = json.loads(data)["cards"]
+        self.assertEqual([card["id"] for card in shown], ["repo-lead-1"])
+        card = shown[0]
+        named = ["answerState", "body", "id", "options", "rev", "seatId", "sentAt", "sort", "title"]
+        self.assertEqual(sorted(card), named)
+        self.assertEqual((card["answerState"], card["rev"], card["seatId"]), ("pending", 1, "repo-lead"))
+        self.assertEqual(card["sort"], [1, 1, 0, card["sentAt"]])
+        self.assertIn("A", [option["key"] for option in card["options"]])
+
+    def test_the_home_app_answers_a_seat_card_under_a_request_key(self) -> None:
+        _, _, data = self.call("GET", "/captain/cards")
+        path = "/captain/cards/repo-lead-1/answer"
+        asked = {"rev": 2, "offerHash": "", "pick": "A", "note": "", "requestKey": "request-key-0001"}
+        status, _, raw = self.post(path, {**asked, "csrf": json.loads(data)["csrf"]})
+        late = json.loads(raw)
+        self.assertEqual((status, late["error"], late["currentRev"]), (409, "hold_superseded", 1))
+        self.assertEqual(self.mailbox.sent, [])
+        status, _, raw = self.post(path, {**asked, "rev": 1, "requestKey": "short", "csrf": late["csrf"]})
+        self.assertEqual(status, 400)
+        _, _, data = self.call("GET", "/captain/cards")
+        status, _, raw = self.post(path, {**asked, "rev": 1, "csrf": json.loads(data)["csrf"]})
+        done = json.loads(raw)
+        self.assertEqual(
+            (status, done["requestKey"], done["answerState"], done["detail"]),
+            (200, "request-key-0001", "applied", {}),
+        )
+        self.assertEqual([entry[0] for entry in self.mailbox.sent], ["repo-lead", "bot-a"])
+
     def test_a_comment_is_sent_as_mail(self) -> None:
         _, _, data = self.call("GET", "/captain/cards")
         status, _, receipt = self.post(

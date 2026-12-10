@@ -31,10 +31,10 @@ The Local mode home store for Quarterdeck. It serves the same Captain API as the
 
 - A request must name `127.0.0.1:<port>` or `localhost:<port>` in `Host`, or it gets 421.
 - A request that changes something must carry the same `Origin` and `Sec-Fetch-Site: same-origin`, or it gets 403 before its body is read.
-- Every `/captain/*` route needs the session cookie. Every change also needs the session's `csrf` value in the body.
+- Every `/captain/*` route needs the session cookie. Every change also needs the session's `csrf` value in the body. An upload (`POST /captain/media`) carries it in the `X-Csrf-Token` header instead, because its body is the file.
 - A refusal (421, 403, 401, 404) is sent at once and the connection is closed. The server never waits for the body of a request it refuses.
 - No CORS headers are ever sent.
-- Media is served only when a grant row exists, with `nosniff` and the scripts-off policy from the contract.
+- Media is served only when a grant row exists, with `nosniff` and the scripts-off policy from the contract. A file the owner uploads is kept under the realm `captain`, a picture without its metadata; a seat holds it only once a send names it.
 - Fleet state comes only from `fleets/*/projection/fleet-1.json` under the sfleet home. The sfleet database is never opened, and no route takes a file path.
 - A `projection` folder that is a link is not followed. A link, a FIFO or a folder in place of `fleet-1.json`, `hold-tokens.json` or a proof file is refused without waiting on it.
 - The hold token is read from `projection/hold-tokens.json` only to send it to the fleet socket. It is never stored, logged or returned. If that file is there but cannot be read safely, a one-way answer gets 503 `unavailable` and nothing is sent or stored.
@@ -68,3 +68,5 @@ From the repository root:
 ```sh
 python3 -B -m unittest discover -s apps/server/qd-local/tests -p 'test_*.py'
 ```
+
+`apps/server/qd-web/tests/test_home_pair.py` starts this server beside `qd-web`, both serving the built app, and asks both the same things. See `apps/server/qd-web/README.md`.

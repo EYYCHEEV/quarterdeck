@@ -40,6 +40,13 @@ npm run build:a && npm run build:b && npm run check:builds && npm run check:bund
 
 The browser tests run in the pinned Chrome for Testing headless shell (see `docs/operations/CI.md`). Set `QD_CHROME` to its path. Never run `npx playwright install`.
 
+Those checks use the stand-in. One more runs the built app against the two real servers, `qd-local` and `qd-web`, first over HTTP and then in the pinned browser with `tools/real-smoke.mjs` (quote a message, attach a picture, send, open an HTML proof, change the theme). From the repository root:
+
+```sh
+(cd apps/quarterdeck && npm run build)
+QD_CHROME=/path/to/chrome-headless-shell QD_APP_DIST=apps/quarterdeck/dist python3 -B -m unittest apps/server/qd-web/tests/test_home_pair.py
+```
+
 ## UI benchmark
 
 The frozen benchmark drives a running app. Serve the build with the benchmark seed and point the runner's fixture hook at `tools/bench-fixture.mjs`:
@@ -59,6 +66,7 @@ The hooks reset the stand-in before each flow, make a seat speak, and take a mac
 - Filters on Dockets are buttons, not `<select>` menus: WebKit reports a content-policy error for every `<select>` under the server's strict policy.
 - The theme lives in Settings, Appearance. It is kept on the device for the first paint and on the server for other devices.
 - An HTML proof file is shown only when asked for, in a frame with scripts off.
+- A picture is uploaded when it is picked, and its thumbnail in the composer is the copy the server kept, already without its metadata. The page policy therefore needs no `blob:` source. A send may carry up to eight pictures, with or without text or a quote. The example world has no server, so it refuses a picture.
 
 ## Keys
 

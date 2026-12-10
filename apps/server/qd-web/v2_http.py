@@ -24,6 +24,7 @@ import signer
 import v2_live
 import v2_media
 import v2_store
+from media_store import backends
 
 STATE_FILE = "state.db"
 PROJECTION_FILE = "projection.db"
@@ -36,6 +37,9 @@ BODY_TIMEOUT = 5.0
 DRAIN_SECONDS = 5.0
 MEDIA_ITEM = re.compile(r"/captain/media/([0-9a-f]{64})")
 MEDIA_PREFIX = "/captain/media/"
+UPLOAD_PATH = "/captain/media"
+CSRF_HEADER = "X-Csrf-Token"
+CAPTAIN_REALM = backends.CAPTAIN_REALM
 CLOSE_FLAG = "close_connection"
 JSON_TYPE = "application/json; charset=utf-8"
 EVENT_HEADERS = (
@@ -195,6 +199,7 @@ class Hosted:
         command_signer: signer.CommandSigner | None,
         clock: Callable[[], float] = time.time,
         wait_seconds: float = captain_v2.WAIT_SECONDS,
+        environment: Mapping[str, str] | None = None,
     ) -> None:
         root = Path(state_dir)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -202,9 +207,17 @@ class Hosted:
         self.store = v2_store.V2Store(root / STATE_FILE, root / PROJECTION_FILE, clock=clock)
         self.store.reset_streams()
         self.media = v2_media.MediaFiles(root / BLOB_FOLDER)
+        self.backend = v2_media.backend_from({} if environment is None else environment, self.store.catalog, root)
         self.hub = v2_live.CommandHub()
         self.events = v2_live.CaptainEvents(updates)
-        self.bots = bot_routes.BotRoutes(self.store, self.media, self.hub, addressed=addressed, clock=clock)
+        self.bots = bot_routes.BotRoutes(
+            self.store,
+            self.media,
+            self.hub,
+            backend=self.backend,
+            addressed=addressed,
+            clock=clock,
+        )
         self.captain = captain_v2.CaptainRoutes(
             self.store,
             gate,
@@ -247,11 +260,14 @@ class Hosted:
     def intercept(self, handler: BaseHTTPRequestHandler) -> bool:
         parsed = urlsplit(handler.path)
         bot = self.bots.owns(parsed.path)
-        if not bot and not parsed.path.startswith(MEDIA_PREFIX):
+        owned = parsed.path == UPLOAD_PATH or parsed.path.startswith(MEDIA_PREFIX)
+        if not bot and not owned:
             return False
         try:
             if bot:
                 self._bot(handler, parsed.path, parsed.query)
+            elif parsed.path == UPLOAD_PATH:
+                self._upload(handler, parsed.query)
             else:
                 self._media(handler, parsed.path, parsed.query)
         except (OSError, sqlite3.Error):
@@ -294,6 +310,39 @@ class Hosted:
             return
         write_response(handler, response(reply), head=head)
 
+    def _upload(self, handler: BaseHTTPRequestHandler, query: str) -> None:
+        setattr(handler, CLOSE_FLAG, True)
+        if handler.command != "POST":
+            refused = v2_live.Reply(405, {"error": "method not allowed"}, (("Allow", "POST"),))
+            write_response(handler, response(refused), head=handler.command == "HEAD")
+            return
+        try:
+            request = approval_app.Request(
+                "POST",
+                handler.path,
+                dict(handler.headers.items()),
+                bytearray(),
+                handler.client_address[0],
+            )
+            csrf = handler.headers.get(CSRF_HEADER)
+            if csrf is None or query:
+                self.gate.admit_post(request)
+                raise v2_live.RouteRefusedError(400, "bad_request")
+            owner = self.gate.authorize_post(request, csrf)
+            length = content_length(handler)
+            if length == 0:
+                raise v2_live.RouteRefusedError(400, "bad_request")
+            if length > media_rules.MAX_MEDIA_BYTES:
+                raise v2_live.RouteRefusedError(413, "too_large")
+            handler.connection.settimeout(BODY_TIMEOUT)
+            kept = self.bots.keep(handler.rfile, length, v2_media.Target(CAPTAIN_REALM, True, None, None))
+            stored = {name: value for name, value in dict(kept.payload).items() if name != "realm"}
+            reply = v2_live.Reply(200, {**stored, "csrf": self.gate.issue_csrf(owner)})
+        except HANDLED as error:
+            write_response(handler, failure(error))
+            return
+        write_response(handler, response(reply))
+
     def _media(self, handler: BaseHTTPRequestHandler, path: str, query: str) -> None:
         head = handler.command == "HEAD"
         try:
@@ -324,15 +373,23 @@ class Hosted:
             self.gate.authenticate(request)
             sha256 = item.group(1)
             blob = self.store.blob(sha256)
-            if blob is None or not self.media.path(sha256).is_file():
+            if blob is None or (blob.path is not None and not self.media.path(sha256).is_file()):
                 raise v2_live.RouteRefusedError(404, "not_found")
-            if not self.store.granted(sha256):
-                raise v2_live.RouteRefusedError(403, "forbidden")
             flags = dict(parse_qsl(query, keep_blank_values=True))
             if not set(flags) <= {"download"}:
                 raise v2_live.RouteRefusedError(400, "bad_request")
+            download = flags.get("download") == "1"
+            if blob.path is None and not head:
+                try:
+                    moved = self.backend.serve(blob.realm, sha256, download=download)
+                except backends.MediaError:
+                    raise v2_live.RouteRefusedError(404, "not_found") from None
+                write_stream(handler, moved.status, moved.headers, moved.body)
+                return
             try:
-                span = media_rules.parse_range(handler.headers.get("Range"), blob.size_bytes)
+                span = None
+                if blob.path is not None:
+                    span = media_rules.parse_range(handler.headers.get("Range"), blob.size_bytes)
             except media_rules.RangeRefusedError:
                 write_response(
                     handler,
@@ -350,7 +407,7 @@ class Hosted:
                 blob.mime,
                 blob.size_bytes,
                 span,
-                download=flags.get("download") == "1",
+                download=download,
                 sha256=sha256,
             )
             chunks: Iterator[bytes] = iter(())

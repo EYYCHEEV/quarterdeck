@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from media_store import backends as media
+
 FLEET_FORMAT = "fleet/1"
 THEMES = ("system", "light", "dark")
 DEFAULT_THEME = "system"
@@ -138,16 +140,6 @@ STATE_SCHEMA = (
         "read_at INTEGER, answered_at INTEGER, PRIMARY KEY(seat_id, msg_id)) STRICT"
     ),
     (
-        "CREATE TABLE IF NOT EXISTS blobs("
-        "sha256 TEXT PRIMARY KEY, mime TEXT NOT NULL, size_bytes INTEGER NOT NULL, "
-        "created_at INTEGER NOT NULL) STRICT"
-    ),
-    (
-        "CREATE TABLE IF NOT EXISTS blob_grants("
-        "realm TEXT NOT NULL, sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, "
-        "PRIMARY KEY(realm, sha256)) STRICT"
-    ),
-    (
         "CREATE TABLE IF NOT EXISTS pending_commands("
         "request_key TEXT PRIMARY KEY, command_kind TEXT NOT NULL, "
         "machine_uid TEXT NOT NULL, ledger_id TEXT NOT NULL, epoch INTEGER NOT NULL, "
@@ -260,6 +252,8 @@ class Blob:
     sha256: str
     mime: str
     size_bytes: int
+    realm: str
+    path: str | None
 
 
 @dataclass(frozen=True)
@@ -543,6 +537,25 @@ def snapshot_problem(snapshot: Mapping[str, object]) -> str | None:
     return None
 
 
+def listed_proofs(snapshot: Mapping[str, object]) -> list[media.ManifestEntry]:
+    entries: list[media.ManifestEntry] = []
+    asks = snapshot["asks"]
+    for ask in asks if isinstance(asks, list) else []:
+        card = ask.get("card") if isinstance(ask, dict) else None
+        proofs = card.get("proof") if isinstance(card, dict) else None
+        for proof in proofs if isinstance(proofs, list) else []:
+            sha256, size, label = proof.get("sha256"), proof.get("bytes"), proof.get("label")
+            if (
+                isinstance(sha256, str)
+                and HEX_64.fullmatch(sha256) is not None
+                and is_int(size)
+                and as_int(size) >= 0
+                and isinstance(label, str)
+            ):
+                entries.append(media.ManifestEntry(sha256, as_int(size), label))
+    return entries
+
+
 def fleet_card_id(ledger_id: str, epoch: int, raw_card_id: str) -> str:
     return f"fleet:{ledger_id}:{epoch}:{raw_card_id}"
 
@@ -559,6 +572,7 @@ def _open(path: Path, schema: Sequence[str]) -> sqlite3.Connection:
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=FULL")
     connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA busy_timeout=5000")
     for statement in schema:
         connection.execute(statement)
     return connection
@@ -595,6 +609,7 @@ class V2Store:
         self._state_lock = threading.RLock()
         self._projection_lock = threading.RLock()
         self._state = _open(self.state_path, STATE_SCHEMA)
+        self.catalog = media.MediaCatalog(self.state_path)
         self._projection = _open(self.projection_path, PROJECTION_SCHEMA)
         self._watched: dict[str, str] = {}
         self._announced = False
@@ -602,6 +617,7 @@ class V2Store:
     def close(self) -> None:
         with self._state_lock, self._projection_lock:
             self._state.close()
+            self.catalog.close()
             self._projection.close()
 
     def set_notify(self, notify: Notify | None) -> None:
@@ -989,6 +1005,7 @@ class V2Store:
         )
         if installing:
             self._install(machine_uid, snapshot, now)
+            self.catalog.sync_manifest(ledger_id, listed_proofs(snapshot))
         if decision.outcome in ("bind", "refresh", "advance"):
             self.settle_fetches(now, ledger_id)
         seen = self.binding(ledger_id)
@@ -1228,6 +1245,7 @@ class V2Store:
                 state, installed = self._ledger_facts(binding, status, now)
                 actionable = 0
                 if installed is not None:
+                    known = len(cards)
                     actionable = self._collect(
                         binding.ledger_id,
                         machine_uid,
@@ -1241,6 +1259,8 @@ class V2Store:
                         queue,
                         projects,
                     )
+                    for card in cards[known:]:
+                        card["asOf"] = iso_time(_optional_int(row[2]))
                 ledgers.append(
                     {
                         "ledgerId": binding.ledger_id,
@@ -1693,26 +1713,22 @@ class V2Store:
         mime: str,
         size_bytes: int,
         realm: str,
+        path: str | os.PathLike[str],
         *,
         request_key: str | None = None,
     ) -> Receipt | None:
         if HEX_64.fullmatch(sha256) is None or not realm or size_bytes < 0:
             raise StoreRefusedError("blob is invalid")
-        now = self._now()
-        with self._write_state() as state:
-            state.execute(
-                "INSERT OR IGNORE INTO blobs VALUES(?,?,?,?)",
-                (sha256, mime, size_bytes, now),
-            )
-            state.execute(
-                "INSERT OR IGNORE INTO blob_grants VALUES(?,?,?)",
-                (realm, sha256, now),
-            )
-            if request_key is not None:
+        self.catalog.record_disk_blob(realm, media.BlobInfo(sha256, mime, size_bytes, "disk"), str(path), None)
+        return self.blob_arrived(sha256, request_key)
+
+    def blob_arrived(self, sha256: str, request_key: str | None) -> Receipt | None:
+        if request_key is not None:
+            with self._write_state() as state:
                 row = state.execute(PENDING_SELECT + " WHERE request_key = ?", (request_key,)).fetchone()
                 if row is not None:
                     detail = {"sha256": sha256, "available": True}
-                    self._settle(state, self._pending(row), "applied", detail, now)
+                    self._settle(state, self._pending(row), "applied", detail, self._now())
         self._emit("media", {"sha256": sha256})
         if request_key is None:
             return None
@@ -1725,28 +1741,26 @@ class V2Store:
         return receipt
 
     def grant(self, realm: str, sha256: str) -> None:
-        with self._write_state() as state:
-            state.execute(
-                "INSERT OR IGNORE INTO blob_grants VALUES(?,?,?)",
-                (realm, sha256, self._now()),
-            )
+        held = self.blob(sha256)
+        if held is not None:
+            self.catalog.share(held.realm, realm, sha256)
 
     def blob(self, sha256: str) -> Blob | None:
-        rows = self._state_rows("SELECT sha256, mime, size_bytes FROM blobs WHERE sha256 = ?", sha256)
-        if not rows:
-            return None
-        return Blob(str(rows[0][0]), str(rows[0][1]), int(str(rows[0][2])))
+        realms = [str(row[0]) for row in self._state_rows("SELECT realm FROM blob_grants WHERE sha256 = ?", sha256)]
+        for realm in sorted(realms):
+            local = self.catalog.disk_blob(realm, sha256)
+            if local is not None:
+                return Blob(sha256, local[0].mime, local[0].size_bytes, realm, local[1])
+        for realm in sorted(realms):
+            remote = self.catalog.remote_object(realm, sha256)
+            if remote is not None:
+                return Blob(sha256, remote.info.mime, remote.info.size_bytes, realm, None)
+        return None
 
     def granted(self, sha256: str, realm: str | None = None) -> bool:
-        if realm is None:
-            rows = self._state_rows("SELECT 1 FROM blob_grants WHERE sha256 = ? LIMIT 1", sha256)
-        else:
-            rows = self._state_rows(
-                "SELECT 1 FROM blob_grants WHERE sha256 = ? AND realm = ?",
-                sha256,
-                realm,
-            )
-        return bool(rows)
+        if realm is not None:
+            return self.catalog.granted(realm, sha256)
+        return bool(self._state_rows("SELECT 1 FROM blob_grants WHERE sha256 = ? LIMIT 1", sha256))
 
     def _mark(self, seat_id: str, msg_id: str, state_name: str, at: int) -> Marks:
         if SEAT_ID.fullmatch(seat_id) is None or MESSAGE_ID.fullmatch(msg_id) is None:

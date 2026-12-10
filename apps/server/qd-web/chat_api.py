@@ -335,6 +335,7 @@ class ChatApi:
         text: str,
         quote: Any,
         extra: dict[str, Any] | None,
+        shape: dict[str, Any],
     ) -> approval_app.Response:
         self._take(request, self._sends, SEND_LIMIT, SEND_WINDOW)
         with MailBoundary("chat mail was not sent"):
@@ -350,6 +351,7 @@ class ChatApi:
                 "text": text,
                 "at": at,
                 "refs": [],
+                **shape,
                 "clientId": client_id,
                 "uploadVerdicts": [],
                 **({} if extra is None else extra),
@@ -385,11 +387,11 @@ class ChatApi:
             extra.get("attachments", ()),
         )
         quote = payload.get("quote")
-        if "quote" in payload:
-            self.service.check_chat_quote(bot, quote)
+        shown = self.service.check_chat_quote(bot, quote) if "quote" in payload else None
         if "forwardedFrom" in payload:
             extra["forwardedFrom"] = self._origin(payload["forwardedFrom"], payload["text"])
-        return self._deliver(request, owner, bot, client_id, payload["text"], quote, extra or None)
+        shape = {} if seat is None else {"quote": shown, "files": []}
+        return self._deliver(request, owner, bot, client_id, payload["text"], quote, extra or None, shape)
 
     def _forward(self, request: approval_app.Request, seat: str) -> approval_app.Response:
         if urlsplit(request.path).query:
@@ -416,7 +418,7 @@ class ChatApi:
         extra: dict[str, Any] = {"forwardedFrom": origin_of(origin_seat, source)}
         if "attachments" in source:
             extra["attachments"] = source["attachments"]
-        return self._deliver(request, owner, bot, client_id, source["text"], None, extra)
+        return self._deliver(request, owner, bot, client_id, source["text"], None, extra, {"quote": None, "files": []})
 
     def _read(self, request: approval_app.Request) -> approval_app.Response:
         if urlsplit(request.path).query or len(request.body) > READ_BODY:

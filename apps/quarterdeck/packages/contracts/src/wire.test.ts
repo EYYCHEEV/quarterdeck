@@ -15,6 +15,7 @@ import {
   stepUpFromWire,
   themeFromWire,
   threadFromWire,
+  uploadFromWire,
 } from "./index.ts";
 
 const sha = "a".repeat(64);
@@ -230,6 +231,24 @@ describe("reading home-api/2 replies", () => {
     expect(answerFromWire(200, { answerState: "unknown" })).toEqual({ outcome: "unknown" });
     expect(answerFromWire(200, { answerState: "voided" })).toEqual({ outcome: "refused", state: "voided" });
     expect(answerFromWire(200, null)).toEqual({ outcome: "unknown" });
+  });
+
+  it("keeps the revision of a hosted seat card, the Unix time of a recorded answer, and an upload reply", () => {
+    const fleets = fleetsFromWire(
+      { cards: [{ id: "fleet:l1:3:c1", origin: {}, answerState: "applied", answer: { detail: {}, at: 1796847000 } }] },
+      { cards: [{ id: "card-7", seatId: "bot-a", rev: 4 }] },
+    );
+    expect(fleets.cards[0]?.resolution).toEqual({ by: "", option: "", at: "2026-12-09T20:10:00.000Z" });
+    expect(fleets.cards[1]?.rev).toBe(4);
+    const sha256 = "c".repeat(64);
+    expect(uploadFromWire({ sha256, mime: "image/png", size: 7, csrf: "word" }, "shot.png")).toEqual({
+      kind: "image",
+      sha256,
+      name: "shot.png",
+      mime: "image/png",
+      bytes: 7,
+    });
+    expect(uploadFromWire({ sha256: "short" }, "shot.png")).toBeNull();
   });
 
   it("keeps a step-up link only when it is the same-origin step-up page", () => {

@@ -317,6 +317,24 @@ def disposition(mime: str, sha256: str, *, inline: bool) -> str:
     return f'attachment; filename="{sha256[:16]}{FILE_EXTENSIONS.get(mime, ".bin")}"'
 
 
+def entity_headers(info: BlobInfo, *, download: bool) -> list[tuple[str, str]]:
+    inline = info.mime in INLINE_TYPES and not download
+    content_type = info.mime if inline else exif_clean.OCTET_STREAM
+    if content_type.startswith("text/"):
+        content_type += "; charset=utf-8"
+    return [
+        ("Content-Type", content_type),
+        ("Content-Disposition", disposition(info.mime, info.sha256, inline=inline)),
+        ("Accept-Ranges", "bytes"),
+        ("ETag", f'"{info.sha256}"'),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Security-Policy", HTML_CSP),
+        ("Cache-Control", "private, no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+    ]
+
+
 class MediaCatalog:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._lock = threading.RLock()
@@ -422,8 +440,10 @@ class MediaCatalog:
         with self._write() as db:
             db.execute(
                 "INSERT INTO remote_objects VALUES (?, ?, ?, ?, ?, 0, ?, ?) "
-                "ON CONFLICT(realm, sha256) DO UPDATE SET mime = excluded.mime, size_bytes = excluded.size_bytes, "
-                "request_key = excluded.request_key WHERE stored = 0",
+                "ON CONFLICT(realm, sha256) DO UPDATE SET "
+                "mime = CASE stored WHEN 0 THEN excluded.mime ELSE mime END, "
+                "size_bytes = CASE stored WHEN 0 THEN excluded.size_bytes ELSE size_bytes END, "
+                "request_key = excluded.request_key",
                 (realm, info.sha256, info.mime, info.size_bytes, object_key, request_key, int(time.time())),
             )
 
@@ -464,7 +484,7 @@ class MediaCatalog:
         rows = [(ledger_id, require_sha256(entry.sha256), entry.size_bytes, entry.label) for entry in entries]
         with self._write() as db:
             db.execute("DELETE FROM proof_manifest WHERE ledger_id = ?", (ledger_id,))
-            db.executemany("INSERT INTO proof_manifest VALUES (?, ?, ?, ?)", rows)
+            db.executemany("INSERT OR REPLACE INTO proof_manifest VALUES (?, ?, ?, ?)", rows)
 
     def manifest(self, ledger_id: str) -> list[ManifestEntry]:
         with self._lock:
@@ -693,21 +713,7 @@ class DiskStreamingMediaBackend:
             size = os.stat(path).st_size
         except OSError as error:
             raise MediaUnavailableError from error
-        inline = info.mime in INLINE_TYPES and not download
-        content_type = info.mime if inline else exif_clean.OCTET_STREAM
-        if content_type.startswith("text/"):
-            content_type += "; charset=utf-8"
-        headers = [
-            ("Content-Type", content_type),
-            ("Content-Disposition", disposition(info.mime, sha256, inline=inline)),
-            ("Accept-Ranges", "bytes"),
-            ("ETag", f'"{sha256}"'),
-            ("X-Content-Type-Options", "nosniff"),
-            ("Content-Security-Policy", HTML_CSP),
-            ("Cache-Control", "private, no-store"),
-            ("Referrer-Policy", "no-referrer"),
-            ("Cross-Origin-Resource-Policy", "same-origin"),
-        ]
+        headers = entity_headers(info, download=download)
         try:
             span = parse_range(range_header, size)
         except ValueError:

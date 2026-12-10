@@ -127,6 +127,7 @@ export interface Draft {
   readonly text: string;
   readonly quote: Quote | null;
   readonly cardRef: CardRef | null;
+  readonly attachments: ReadonlyArray<Attachment>;
 }
 
 export interface ForwardRequest {
@@ -339,6 +340,7 @@ export const themeFromWire = (value: unknown): Theme | null => {
 };
 
 export const csrfFromWire = (value: unknown): string | null => textOrNull(bag(value)?.csrf);
+export const refusalFromWire = (value: unknown): string => text(bag(value)?.error);
 
 const ledgerFromWire = (value: unknown): Ledger | null => {
   const from = bag(value);
@@ -420,6 +422,11 @@ const attachmentFromWire = (value: unknown): Attachment | null => {
   if (from === null || !SHA256.test(sha256)) return null;
   const mime = text(from.mime, "application/octet-stream");
   return { kind: kindOfMime(mime), sha256, name: text(from.name, sha256.slice(0, 12)), mime, bytes: count(from.size) };
+};
+
+export const uploadFromWire = (value: unknown, name: string): Attachment | null => {
+  const from = bag(value);
+  return from === null ? null : attachmentFromWire({ sha256: from.sha256, mime: from.mime, size: from.size, name });
 };
 
 const senderFromWire = (value: unknown): Sender => (value === "captain" ? "captain" : "seat");
@@ -538,7 +545,7 @@ const resolutionFromWire = (value: unknown): Resolution | null => {
   const from = bag(value);
   if (from === null) return null;
   const detail = bag(from.detail) ?? {};
-  return { by: text(detail.by), option: text(detail.option), at: text(detail.at, text(from.at)) };
+  return { by: text(detail.by), option: text(detail.option), at: instant(detail.at) ?? instant(from.at) ?? "" };
 };
 
 const fleetCardFromWire = (value: unknown, projects: ReadonlyMap<string, string>): Card | null => {
@@ -605,7 +612,7 @@ const seatCardFromWire = (value: unknown): Card | null => {
       asker: { seatId, home: "local" },
     },
     epoch: 0,
-    rev: 0,
+    rev: count(from.rev),
     offerHash: "",
     sort: sortFromWire(from.sort),
     door: "two_way",

@@ -131,7 +131,7 @@ describe("the HTTP client", () => {
     }, "0123456789abcdef0123456789abcdef");
     expect((await client.meta())?.mode).toBe("local");
     await client.meta();
-    await client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null });
+    await client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null, attachments: [] });
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
       "POST /captain/api/session",
       "GET /captain/api/meta",
@@ -156,7 +156,7 @@ describe("the HTTP client", () => {
     const { client, calls } = harness((call, all) =>
       all.length === 1 ? json(422, { error: "quote", csrf: "word-2" }) : json(200, { ...wireMessage, text: String(call.body?.text) }),
     );
-    const message = await client.send("alba", { clientId: "k1", text: "agreed", quote, cardRef: null });
+    const message = await client.send("alba", { clientId: "k1", text: "agreed", quote, cardRef: null, attachments: [] });
     expect(calls[0]?.body).toEqual({ text: "agreed", clientId: "k1", quote: { id: "m1", text: "the suite" } });
     expect(calls[1]?.body).toEqual({ text: "> the suite\n\nagreed", clientId: "k1", csrf: "word-2" });
     expect(message.text).toBe(quoteAsText("the suite", "agreed"));
@@ -165,7 +165,8 @@ describe("the HTTP client", () => {
 
   it("cites a docket by card id and version", async () => {
     const { client, calls } = harness(() => json(200, wireMessage));
-    await client.send("dale", { clientId: "k2", text: "why?", quote: null, cardRef: { cardId: "seat:dale:card-7", version: 2 } });
+    const docket = { cardId: "seat:dale:card-7", version: 2 };
+    await client.send("dale", { clientId: "k2", text: "why?", quote: null, cardRef: docket, attachments: [] });
     expect(calls[0]?.body).toEqual({ text: "why?", clientId: "k2", quote: { cardId: "seat:dale:card-7", version: 2 } });
   });
 
@@ -254,8 +255,8 @@ describe("the HTTP client", () => {
       return promise;
     });
     await client.meta();
-    const first = client.send("alba", { clientId: "k1", text: "one", quote: null, cardRef: null });
-    const second = client.send("alba", { clientId: "k2", text: "two", quote: null, cardRef: null });
+    const first = client.send("alba", { clientId: "k1", text: "one", quote: null, cardRef: null, attachments: [] });
+    const second = client.send("alba", { clientId: "k2", text: "two", quote: null, cardRef: null, attachments: [] });
     await expect.poll(() => gates.length).toBe(1);
     expect(calls.length).toBe(2);
     gates[0]?.(json(200, { ...wireMessage, csrf: "word-2" }));
@@ -279,7 +280,7 @@ describe("the HTTP client", () => {
     });
     await client.meta();
     await client.answer(fleetCard, answerRequest);
-    await client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null });
+    await client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null, attachments: [] });
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
       "GET /captain/api/meta",
       `POST /captain/cards/fleet:${LEDGER}:3:card-a42-3/answer`,
@@ -320,7 +321,8 @@ describe("the HTTP client", () => {
       return json(200, { ...wireMeta, csrf: `word-${issued}` });
     });
     await stubborn.client.meta();
-    await expect(stubborn.client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null })).rejects.toThrow(/401/);
+    const refused = stubborn.client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null, attachments: [] });
+    await expect(refused).rejects.toThrow(/401/);
     expect(stubborn.calls.filter((call) => call.method === "POST").map((call) => [call.body?.clientId, call.body?.csrf])).toEqual([
       ["k1", "word-1"],
       ["k1", "word-2"],
@@ -345,7 +347,52 @@ describe("the HTTP client", () => {
 
   it("raises when a send is refused so the row can show Retry", async () => {
     const { client } = harness(() => json(403, { error: "forbidden" }));
-    await expect(client.send("alba", { clientId: "k1", text: "x", quote: null, cardRef: null })).rejects.toThrow(/403/);
+    const denied = client.send("alba", { clientId: "k1", text: "x", quote: null, cardRef: null, attachments: [] });
+    await expect(denied).rejects.toThrow(/403/);
+  });
+
+  it("uploads a picture as raw bytes under the csrf header, then names it in the send beside a quote", async () => {
+    const sha256 = "c".repeat(64);
+    const { client, calls } = harness((call, all) => {
+      if (call.path === "/captain/api/meta") return json(200, { ...wireMeta, csrf: "word-1" });
+      if (call.path === "/captain/media") return json(200, { sha256, mime: "image/png", size: 3, csrf: "word-2" });
+      return all.length === 3 ? json(422, { error: "quote", csrf: "word-3" }) : json(200, wireMessage);
+    });
+    await client.meta();
+    const picture = await client.upload(new Blob(["png"], { type: "image/png" }), "shot.png");
+    expect(picture).toEqual({ kind: "image", sha256, name: "shot.png", mime: "image/png", bytes: 3 });
+    expect(calls[1]?.headers).toMatchObject({ "X-Csrf-Token": "word-1" });
+    expect(calls[1]?.body).toBeNull();
+    await client.send("alba", { clientId: "k1", text: "see", quote, cardRef: null, attachments: [picture] });
+    const files = [{ sha256, mime: "image/png", size: 3, name: "shot.png" }];
+    const quoted = { text: "see", clientId: "k1", attachments: files, quote: { id: "m1", text: "the suite" } };
+    expect(calls[2]?.body).toEqual({ ...quoted, csrf: "word-2" });
+    expect(calls[3]?.body).toEqual({ text: "> the suite\n\nsee", clientId: "k1", attachments: files, csrf: "word-3" });
+  });
+
+  it("renews a csrf word that a local home refuses with 403, and does not resend any other 403", async () => {
+    let issued = 0;
+    const { client, calls } = harness((call) => {
+      if (call.method === "GET") {
+        issued += 1;
+        return json(200, { ...wireMeta, csrf: `word-${issued}` });
+      }
+      return call.body?.csrf === "word-1" ? json(403, { error: "forbidden" }) : json(200, wireMessage);
+    });
+    await client.meta();
+    await client.send("alba", { clientId: "k1", text: "hello", quote: null, cardRef: null, attachments: [] });
+    expect(calls.map((call) => [call.method, call.body?.csrf])).toEqual([
+      ["GET", undefined],
+      ["POST", "word-1"],
+      ["GET", undefined],
+      ["POST", "word-2"],
+    ]);
+    const readOnly = harness((call) =>
+      call.method === "GET" ? json(200, { ...wireMeta, csrf: "word-1" }) : json(403, { error: "read_only_decisions" }),
+    );
+    await readOnly.client.meta();
+    expect(await readOnly.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "read_only" });
+    expect(readOnly.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
   });
 
   it("reads events, reports the link, and reconnects from the last id after a drop", async () => {

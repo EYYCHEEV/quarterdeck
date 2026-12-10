@@ -26,7 +26,7 @@ ACTIONS = {
     "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
 }
 COMPARE = "Fail if the two builds differ"
-WEB_FOLDER = '(cd "web-$n/apps/web" && '
+WEB_FOLDER = '(cd "web-$n/apps/quarterdeck" && '
 WAKE_SCRIPT = "python3 tools/ci/wake_archive_check.py"
 WAKE_TEST = "Test the extension from its unpacked archive"
 CONFIRM = "Confirm the commit, the branch and the version"
@@ -97,7 +97,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_the_web_job_gets_node_with_the_same_two_steps_as_ci(self):
         for name in ("Fetch the pinned Node", "Put the pinned Node first on the path"):
             with self.subTest(step=name):
-                theirs = named(CI, "web-build", name)
+                theirs = named(CI, "app-build", name)
                 self.assertIsNotNone(theirs)
                 self.assertEqual(solid(named(BUILD, "build-web", name)), solid(theirs))
         wanted = [
@@ -105,13 +105,13 @@ class ReleaseWorkflowTest(unittest.TestCase):
             "Put the pinned Node first on the path",
             "Install the web dependencies from the lock file",
             "Verify registry signatures",
-            "Build the web bundle twice with chat on",
+            "Build the web bundle twice",
         ]
         names = [step_value(step, "name") for step in steps(BUILD, "build-web")]
         self.assertEqual([name for name in names if name in wanted], wanted)
 
-    def test_the_web_job_installs_checks_and_builds_with_exactly_server_and_chat(self):
-        commands = ("npm ci --ignore-scripts", "npm audit signatures", "npm run build:app -- --server --chat")
+    def test_the_web_job_installs_checks_and_builds_the_new_app(self):
+        commands = ("npm ci --ignore-scripts", "npm audit signatures", "npm run build")
         self.assertEqual(
             [line for line in job_lines(BUILD, "build-web") if "npm" in line],
             [WEB_FOLDER + command + ")" for command in commands],
@@ -123,13 +123,26 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(elsewhere, [])
 
     def test_the_web_bundle_is_packed_with_the_tar_options_of_ci(self):
-        theirs = [line.strip() for line in CI.splitlines() if line.strip().startswith("tar ") and "server-chat.tar" in line]
+        theirs = [line.strip() for line in CI.splitlines() if line.strip().startswith("tar ") and "/app.tar" in line]
         ours = [line for line in job_lines(BUILD, "build-web") if line.startswith("tar ")]
         self.assertEqual(len(theirs), 1)
         self.assertEqual(len(ours), 1)
         options, _, target = ours[0].partition(" -cf ")
         self.assertEqual(options, theirs[0].partition(" -cf ")[0])
-        self.assertEqual(target, '"out-$n/' + WEB + '" -C "web-$n/apps/web/dist" .')
+        self.assertEqual(target, '"out-$n/' + WEB + '" -C "web-$n/apps/quarterdeck/dist" .')
+
+    def test_the_parts_list_names_the_folder_the_web_bundle_was_built_from(self):
+        self.assertNotIn("apps/web", BUILD)
+        self.assertNotIn("buildFlags", BUILD + RELEASE)
+        self.assertEqual(BUILD.count('part["source"] = "apps/quarterdeck"'), 1)
+        self.assertEqual(RELEASE.count('assert document["parts"][2]["source"] == "apps/quarterdeck"'), 1)
+
+    def test_the_server_package_is_listed_by_its_files_because_it_holds_a_folder(self):
+        lines = [line for line in job_lines(BUILD, "build") if "find . -mindepth 1" in line]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn("&& find . -mindepth 1 -type f) | LC_ALL=C sort > ", line)
+        self.assertEqual([line for line in job_lines(BUILD, "build") if "media_store" in line], ["from media_store import backends"])
 
     def test_the_wake_archive_is_packed_and_tested_only_through_the_shared_script(self):
         lines = job_lines(BUILD, "build")

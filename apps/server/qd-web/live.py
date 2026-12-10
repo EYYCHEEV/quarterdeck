@@ -7,6 +7,9 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
+KEEPALIVE_SECONDS = 20.0
+KEEPALIVE_FRAME = ": keepalive\n\n"
+
 
 class Refreshable(Protocol):
     def refresh(self) -> dict[str, Any]: ...
@@ -107,20 +110,22 @@ class LiveUpdates:
         with self._publishing:
             return self._publish_now(self._payload)
 
-    def events(self, *, after: int) -> Iterator[str]:
+    def events(self, *, after: int, keepalive: float = KEEPALIVE_SECONDS) -> Iterator[str]:
         if not isinstance(after, int) or isinstance(after, bool) or after < 0:
             raise ValueError("event cursor is invalid")
         cursor = after
         while True:
             with self._condition:
-                while self.version <= cursor and not self._stop.is_set():
-                    self._condition.wait()
+                if self.version <= cursor and not self._stop.is_set():
+                    self._condition.wait(keepalive)
                 if self._stop.is_set():
                     return
-                changed = self._chats_version > cursor
-                cursor = self.version
-                data = '{"cards":true,"chats":%s,"mail":true}' % ("true" if changed else "false")
-            yield f"id: {cursor}\nevent: refresh\ndata: {data}\n\n"
+                idle = self.version <= cursor
+                if not idle:
+                    changed = self._chats_version > cursor
+                    cursor = self.version
+                    data = '{"cards":true,"chats":%s,"mail":true}' % ("true" if changed else "false")
+            yield KEEPALIVE_FRAME if idle else f"id: {cursor}\nevent: refresh\ndata: {data}\n\n"
 
     def _run(self, wait_first: bool = False) -> None:
         if wait_first:

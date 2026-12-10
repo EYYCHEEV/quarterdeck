@@ -1686,6 +1686,12 @@ textarea::placeholder {
 .qd-chip b {
   color: var(--ink);
 }
+.qd-chip img {
+  width: var(--hit);
+  height: var(--hit);
+  object-fit: cover;
+  border-radius: var(--radius-key);
+}
 .composer-row {
   display: flex;
   align-items: flex-end;

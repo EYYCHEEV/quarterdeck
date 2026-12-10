@@ -79,6 +79,9 @@ class Service:
     def comment(self, card_id: str, text: str, request_id: str) -> None:
         self.calls.append(("comment", card_id, text, request_id))
 
+    def seat_cards(self) -> list[dict[str, Any]]:
+        return []
+
 
 class Updates:
     SNAPSHOT: ClassVar[dict[str, Any]] = {"projects": [{"name": "Caf\u00e9"}], "z": 1, "a": 2}
@@ -222,9 +225,8 @@ class CardApplicationTests(unittest.TestCase):
         self.assertNotIn(b"\\u00e9", card_body)
         listed = app.handle(request("GET", "/captain/cards"))
         self.assertIn("Caf\u00e9".encode("utf-8"), listed.body)
-        encoded = json.dumps(Updates.SNAPSHOT, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-            "utf-8"
-        )
+        shown = {**Updates.SNAPSHOT, "cards": []}
+        encoded = json.dumps(shown, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         etag = f'"{hashlib.sha256(encoded).hexdigest()}"'
         self.assertEqual(dict(listed.headers)["ETag"], etag)
         again = app.handle(request("GET", "/captain/cards", headers={"If-None-Match": etag}))

@@ -26,6 +26,10 @@ QD_WEB_SHARED = (
     (SERVER / "shared" / "invite_prompt.py", "invite_prompt.py"),
     (SERVER / "cards" / "qd_cards.py", "qd_cards.py"),
     (SERVER / "mail" / "qd_jmap.py", "qd_jmap.py"),
+    (SERVER / "media_store" / "__init__.py", "media_store/__init__.py"),
+    (SERVER / "media_store" / "backends.py", "media_store/backends.py"),
+    (SERVER / "media_store" / "exif_clean.py", "media_store/exif_clean.py"),
+    (SERVER / "media_store" / "sigv4.py", "media_store/sigv4.py"),
 )
 
 APP_FOLDERS = (

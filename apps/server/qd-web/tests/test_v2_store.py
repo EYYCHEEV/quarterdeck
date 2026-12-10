@@ -364,6 +364,7 @@ class CommandTests(StoreCase):
             "text/plain; charset=utf-8",
             20,
             f"fleet:{LEDGER}",
+            "proof-file",
             request_key="req-0002",
         )
         self.assertEqual(
@@ -397,7 +398,7 @@ class CommandTests(StoreCase):
 
 class GrantTests(StoreCase):
     def test_a_grant_is_per_realm(self) -> None:
-        self.store.put_blob(support.PROOF, "text/plain; charset=utf-8", 20, "seat:bot-a")
+        self.store.put_blob(support.PROOF, "text/plain; charset=utf-8", 20, "seat:bot-a", "proof-file")
         self.assertTrue(self.store.granted(support.PROOF, "seat:bot-a"))
         self.assertFalse(self.store.granted(support.PROOF, "seat:bot-b"))
         self.assertFalse(self.store.granted(support.PROOF, f"fleet:{LEDGER}"))

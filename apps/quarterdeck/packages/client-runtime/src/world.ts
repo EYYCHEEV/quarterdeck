@@ -218,6 +218,7 @@ export const createWorld = (options: WorldOptions): World => {
         clientId: draft.clientId,
         quotes: draft.quote === null ? [] : [draft.quote],
         cardRef: draft.cardRef,
+        attachments: draft.attachments,
       });
     },
     forward: (targetSeatId, request) => {
@@ -403,6 +404,9 @@ export const createExampleClient = (world: World): QdClient => {
       const message = world.send(seatId, draft);
       if (message === null) throw missing(seatId);
       return message;
+    },
+    upload: async () => {
+      throw missing("a place to keep pictures");
     },
     forward: async (targetSeatId, request) => {
       const made = world.forward(targetSeatId, request);

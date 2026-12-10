@@ -78,7 +78,7 @@ jobs:
           assert document["format"] == 1 and document["version"] == version and document["commit"] == commit
           assert [part["name"] for part in document["parts"]] == names
           assert [part["file"] for part in document["parts"]] == files
-          assert document["parts"][2]["buildFlags"] == ["--server", "--chat"]
+          assert document["parts"][2]["source"] == "apps/quarterdeck"
           for part in document["parts"]:
               with open(part["file"], "rb") as handle:
                   assert part["sha256"] == hashlib.sha256(handle.read()).hexdigest(), part["file"]

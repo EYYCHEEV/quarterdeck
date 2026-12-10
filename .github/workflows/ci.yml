@@ -640,6 +640,15 @@ jobs:
         working-directory: apps/quarterdeck
         run: npm run test:browser
 
+      - name: Build the app for the two real homes
+        working-directory: apps/quarterdeck
+        run: npm run build
+
+      - name: Built app against a real local home and a real hosted home
+        env:
+          QD_APP_DIST: apps/quarterdeck/dist
+        run: python3 -B -m unittest -v apps/server/qd-web/tests/test_home_pair.py
+
   pr-title:
     name: pr-title
     if: github.event_name == 'pull_request'

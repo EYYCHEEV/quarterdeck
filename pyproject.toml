@@ -7,6 +7,7 @@ include = [
   "tools/ci/check_static.py",
   "apps/server/qd-local/**/*.py",
   "apps/server/qd-local/qd-local",
+  "apps/server/media_store/**/*.py",
 ]
 
 [tool.ruff.lint]
@@ -47,7 +48,7 @@ known-first-party = ["chaos", "property_cases", "qd_cli", "support"]
 python_version = "3.11"
 strict = true
 warn_unreachable = true
-mypy_path = "packages/qd-cli:apps/server/qd-local:apps/server/qd-local/tests"
+mypy_path = "packages/qd-cli:apps/server/qd-local:apps/server/qd-local/tests:apps/server"
 explicit_package_bases = true
 
 [tool.vulture]

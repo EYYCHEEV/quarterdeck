@@ -27,6 +27,7 @@
     ["POST", "/captain/api/chat/{seat_id}/send"],
     ["POST", "/captain/api/chat/{seat_id}/forward"],
     ["GET", "/captain/media/{sha256}"],
+    ["POST", "/captain/media"],
     ["GET", "/captain/events"]
   ],
   "requests": {
@@ -37,6 +38,7 @@
     "send": {"required": ["text", "clientId", "csrf"], "optional": ["quote", "attachments", "forwardedFrom"]},
     "forward": {"required": ["fromSeatId", "messageId", "clientId", "csrf"], "optional": []}
   },
+  "upload": {"csrfHeader": "X-Csrf-Token", "body": "raw", "maxBytes": 20971520, "attachmentsPerMessage": 8},
   "shapes": {
     "meta": ["mode", "auth", "oneWayPolicy", "machines", "features", "preferences", "csrf"],
     "machine": ["machineUid", "label", "machineState", "heardAt", "ledgers"],
@@ -48,7 +50,10 @@
     "project": ["project", "counts", "lanes"],
     "projectCounts": ["active", "waiting", "stalled", "done"],
     "queueEntry": ["cardId", "kind", "sort", "askId", "ledgerId", "actionable"],
-    "fleetCard": ["id", "answerState", "epoch", "rev", "offerHash", "origin", "title", "door", "effect", "whatChanged", "options", "proof", "risk", "sort", "ledgerState", "answer"],
+    "fleetCard": ["id", "answerState", "epoch", "rev", "offerHash", "origin", "title", "door", "effect", "whatChanged", "options", "proof", "risk", "sort", "ledgerState", "asOf", "answer"],
+    "seatCard": {"required": ["id", "answerState", "seatId", "sentAt", "sort", "title", "body", "options"], "optional": ["rev"]},
+    "seatCards": ["cards", "csrf"],
+    "upload": ["sha256", "mime", "size", "csrf"],
     "origin": ["askId", "commander", "commanderHome", "fleet", "ledgerId", "machineLabel", "machineUid", "rawCardId"],
     "proof": ["kind", "label", "sha256", "bytes", "verified", "available"],
     "answer": ["requestKey", "commandKind", "answerState", "detail", "at"],

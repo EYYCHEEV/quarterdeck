@@ -11,7 +11,7 @@ from fleetdesk import ASK, FLEET_CARD, SEAT_CARD, FleetDesk
 from localbundle import Bundle
 from localchat import ChatDesk
 from localevents import EventFeed
-from localmedia import BlobStore
+from localmedia import BlobStore, MediaRefusedError
 from localstore import LocalStore
 from localwire import FEATURES, SEAT_ID, THEMES, Json, RefusedError
 
@@ -33,6 +33,9 @@ THREAD = ("GET", "/captain/api/chat/{seat_id}")
 SEND = ("POST", "/captain/api/chat/{seat_id}/send")
 FORWARD = ("POST", "/captain/api/chat/{seat_id}/forward")
 MEDIA = ("GET", "/captain/media/{sha256}")
+UPLOAD = ("POST", "/captain/media")
+CSRF_HEADER = "x-csrf-token"
+CAPTAIN_REALM = "captain"
 EVENTS = ("GET", "/captain/events")
 ROUTES = (
     META,
@@ -48,6 +51,7 @@ ROUTES = (
     SEND,
     FORWARD,
     MEDIA,
+    UPLOAD,
     EVENTS,
 )
 NONE: frozenset[str] = frozenset()
@@ -272,6 +276,8 @@ class LocalApp:
             raise RefusedError(401, "session")
         if request.method == "HEAD" and route == EVENTS:
             raise RefusedError(405, "method_not_allowed")
+        if route == UPLOAD:
+            return self._upload(request, session, query)
         asked = _query(query, QUERIES.get(route, NONE))
         body: Json = {}
         if route in BODIES:
@@ -293,6 +299,25 @@ class LocalApp:
         response = _json(200, {"csrf": session.csrf})
         response.headers.append(("Set-Cookie", localguard.session_cookie(session)))
         return response
+
+    def _upload(self, request: Request, session: localguard.Session, query: str) -> Response:
+        headers = request.headers
+        offered = localguard.header_values(headers, CSRF_HEADER)
+        if len(offered) != 1 or not localguard.Sessions.csrf_ok(session, offered[0]):
+            raise RefusedError(403, "forbidden")
+        lengths = localguard.header_values(headers, "content-length")
+        if query or localguard.header_values(headers, "transfer-encoding"):
+            raise RefusedError(400, "bad_request")
+        if len(lengths) != 1 or LENGTH.fullmatch(lengths[0]) is None:
+            raise RefusedError(400, "bad_request")
+        try:
+            blob = self._blobs.ingest(request.read, int(lengths[0]), CAPTAIN_REALM, clean=True)
+        except MediaRefusedError as refused:
+            if refused.code == "too_large":
+                raise RefusedError(413, "too_large") from None
+            raise RefusedError(400, "bad_request") from None
+        reply = {"sha256": blob.sha256, "mime": blob.mime, "size": blob.size_bytes, "csrf": session.csrf}
+        return _json(200, reply)
 
     def _static(self, request: Request, bundle: Bundle, path: str) -> Response:
         entry = bundle.find(path)

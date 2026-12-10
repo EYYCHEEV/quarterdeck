@@ -160,6 +160,7 @@ class FleetDesk:
             "risk": card["risk"],
             "sort": ask_view["sort"],
             "ledgerState": ask_view["ledgerState"],
+            "asOf": iso(self._clock()),
             "answer": answer,
         }
 

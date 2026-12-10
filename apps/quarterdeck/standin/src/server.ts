@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, resolve, sep } from "node:path";
 
 import { EXAMPLE_MEDIA, EXAMPLE_VIDEO_SHA, type World } from "@quarterdeck/client-runtime";
-import type { MachineState, QdEvent, Theme } from "@quarterdeck/contracts";
+import { type Attachment, kindOfMime, type MachineState, type QdEvent, type Theme } from "@quarterdeck/contracts";
 
 import { CSRF, fleetsToWire, messageToWire, metaToWire, seatCardsToWire, seatToWire, threadToWire } from "./wire.ts";
 
@@ -23,6 +23,13 @@ interface Blob {
 const PROOF_POLICY =
   "sandbox; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'";
 const BODY_LIMIT = 1024 * 1024;
+const MEDIA_LIMIT = 20 * 1024 * 1024;
+const ATTACHMENTS_MAX = 8;
+const MAGIC: ReadonlyArray<readonly [string, string]> = [
+  ["89504e47", "image/png"],
+  ["ffd8ff", "image/jpeg"],
+  ["47494638", "image/gif"],
+];
 const KEEPALIVE_MS = 20_000;
 const TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -134,7 +141,7 @@ const sendMedia = (request: IncomingMessage, response: ServerResponse, blob: Blo
 };
 
 export const createStandin = (options: StandinOptions): Server => {
-  const media = loadMedia(options.mediaDir);
+  const media = new Map(loadMedia(options.mediaDir));
   const dist = options.dist === null ? null : resolve(options.dist);
   const sinks = new Set<(name: string, data: unknown) => void>();
   let world = options.makeWorld();
@@ -271,6 +278,40 @@ export const createStandin = (options: StandinOptions): Server => {
     return reply("unknown", {});
   };
 
+  const upload = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    if (request.headers["x-csrf-token"] !== CSRF) return json(response, 403, { error: "forbidden" });
+    const parts: Array<Buffer> = [];
+    let size = 0;
+    for await (const part of request) {
+      const chunk = part as Buffer;
+      size += chunk.byteLength;
+      if (size > MEDIA_LIMIT) return json(response, 413, { error: "too_large" });
+      parts.push(chunk);
+    }
+    if (size === 0) return json(response, 400, { error: "bad_request" });
+    const bytes = Buffer.concat(parts);
+    const head = bytes.subarray(0, 4).toString("hex");
+    const mime = MAGIC.find(([magic]) => head.startsWith(magic))?.[1] ?? "application/octet-stream";
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    media.set(sha256, { bytes, mime });
+    return json(response, 200, { sha256, mime, size, csrf: CSRF });
+  };
+
+  const attached = (raw: unknown): ReadonlyArray<Attachment> | null => {
+    const items = raw === undefined ? [] : raw;
+    if (!Array.isArray(items) || items.length > ATTACHMENTS_MAX) return null;
+    const kept: Array<Attachment> = [];
+    for (const item of items as ReadonlyArray<Readonly<Record<string, unknown>> | null>) {
+      const sha256 = word(item?.sha256);
+      const name = word(item?.name);
+      const blob = media.get(sha256);
+      if (blob === undefined || blob.mime !== item?.mime || blob.bytes.byteLength !== item.size) return null;
+      if (name === "" || name.length > 200 || /[/\\]/.test(name)) return null;
+      kept.push({ kind: kindOfMime(blob.mime), sha256, name, mime: blob.mime, bytes: blob.bytes.byteLength });
+    }
+    return kept;
+  };
+
   const send = (seatId: string, body: Readonly<Record<string, unknown>>, response: ServerResponse): void => {
     const raw = body.quote;
     let quote = null;
@@ -289,10 +330,13 @@ export const createStandin = (options: StandinOptions): Server => {
       quote = { messageId: source.id, seatId, author: "", text: quoted, start: -1, end: -1, prefix: "", suffix: "" };
     }
     const text = word(body.text);
-    if (text === "" || !/^[A-Za-z0-9_-]{1,80}$/.test(word(body.clientId))) {
+    const attachments = attached(body.attachments);
+    if (attachments === null) return json(response, 422, { error: "attachment" });
+    if ((text === "" && attachments.length === 0) || !/^[A-Za-z0-9_-]{1,80}$/.test(word(body.clientId))) {
       return json(response, 400, { error: "bad_request" });
     }
-    const message = world.send(seatId, { clientId: word(body.clientId), text, quote: card === null ? quote : null, cardRef: card });
+    const draft = { clientId: word(body.clientId), text, quote: card === null ? quote : null, cardRef: card, attachments };
+    const message = world.send(seatId, draft);
     if (message === null) return json(response, 404, { error: "not_found" });
     return json(response, 200, { ...messageToWire(message, world.find), csrf: CSRF });
   };
@@ -331,6 +375,7 @@ export const createStandin = (options: StandinOptions): Server => {
     }
 
     if (method !== "POST" && method !== "PUT") return json(response, 405, { error: "method_not_allowed" });
+    if (method === "POST" && path === "/captain/media") return upload(request, response);
     const kind = word(request.headers["content-type"]).split(";")[0]?.trim().toLowerCase();
     const body = kind === "application/json" ? await readBody(request) : null;
     if (body === null) return json(response, 400, { error: "bad_request" });

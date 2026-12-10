@@ -192,6 +192,33 @@ describe("the stand-in server", () => {
     expect((await get(`/captain/media/${"0".repeat(64)}`)).status).toBe(404);
   });
 
+  it("takes a picture from the real client, serves it back, and carries it on a quoted send", async () => {
+    const client = createHttpClient({
+      fetch: (path, init) => fetch(`${base}${path}`, init),
+      online: () => true,
+      onOnline: () => () => undefined,
+      later: () => () => undefined,
+      bootstrap: null,
+    });
+    await client.meta();
+    const png = Buffer.from("89504e470d0a1a0a", "hex");
+    const picture = await client.upload(new Blob([png]), "shot.png");
+    expect(picture).toMatchObject({ kind: "image", mime: "image/png", bytes: 8, name: "shot.png" });
+    const served = await get(`/captain/media/${picture.sha256}`);
+    expect(Buffer.from(await served.arrayBuffer()).equals(png)).toBe(true);
+    const source = (await client.thread("alba")).messages.find((message) => message.text.length > 5);
+    if (source === undefined) throw new Error("the seed has no message to quote");
+    const text = source.text.slice(0, 5);
+    const quote = { messageId: source.id, seatId: "alba", author: "Alba", text, start: 0, end: 5, prefix: "", suffix: "" };
+    const sent = await client.send("alba", { clientId: "k-pic", text: "", quote, cardRef: null, attachments: [picture] });
+    expect(sent.attachments).toEqual([picture]);
+    expect(sent.quotes[0]).toMatchObject({ messageId: source.id, text });
+    const absent = { ...picture, sha256: "0".repeat(64) };
+    const refused = client.send("alba", { clientId: "k-gone", text: "", quote: null, cardRef: null, attachments: [absent] });
+    await expect(refused).rejects.toThrow(/422/);
+    expect((await fetch(`${base}/captain/media`, { method: "POST", body: png })).status).toBe(403);
+  });
+
   it("keeps every fixture file's recorded sha256 and size true", async () => {
     for (const item of Object.values(EXAMPLE_MEDIA)) {
       const response = await get(`/captain/media/${item.sha256}`);

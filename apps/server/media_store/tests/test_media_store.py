@@ -545,6 +545,12 @@ class CatalogPolicyTests(unittest.TestCase):
             self.catalog.request_fetch(LEDGER, other, "request-3")
         self.assertEqual(reused.exception.code, "request_key_reused")
 
+    def test_a_manifest_that_records_one_proof_twice_keeps_the_later_record(self) -> None:
+        first = backends.ManifestEntry(self.sha256, len(self.proof), "screenshot")
+        again = backends.ManifestEntry(self.sha256, len(self.proof), "screenshot, retaken")
+        self.catalog.sync_manifest(LEDGER, [first, again])
+        self.assertEqual(self.catalog.manifest(LEDGER), [again])
+
     def test_sharing_grants_another_realm_and_revoking_removes_it(self) -> None:
         self.catalog.set_auto_upload(LEDGER, True)
         self.upload()
@@ -816,6 +822,38 @@ class HttpAdapterTests(unittest.TestCase):
         self.assertEqual((head.status, head.headers["content-length"], head.body), (200, str(len(self.video)), b""))
         ticket = json.loads(call(self.port, token, "GET", f"/captain/media/{self.sha256}/ticket").body)
         self.assertEqual((ticket["sha256"], ticket["size_bytes"]), (self.sha256, len(self.video)))
+
+    def test_head_answers_from_the_catalog_without_opening_the_file(self) -> None:
+        token = self.tokens[REALM_A]
+        path = f"/captain/media/{self.sha256}"
+        shutil.rmtree(self.root / "media" / "blobs")
+        self.assertEqual(call(self.port, token, "GET", path).status, 503)
+        head = call(self.port, token, "HEAD", path)
+        self.assertEqual((head.status, head.body), (200, b""))
+        self.assertEqual(
+            (head.headers["content-length"], head.headers["content-type"], head.headers["content-disposition"]),
+            (str(len(self.video)), "video/webm", "inline"),
+        )
+        saved = call(self.port, token, "HEAD", f"{path}?download=1")
+        self.assertTrue(saved.headers["content-disposition"].startswith("attachment; filename="))
+
+    def test_head_of_a_remote_object_is_not_redirected(self) -> None:
+        presigner = sigv4.S3Presigner(
+            sigv4.Credentials("qdtest-offline", secrets.token_hex(20)),
+            sigv4.Endpoint("https", "objects.example.test", "auto"),
+            BUCKET,
+        )
+        remote = backends.S3PresignedMediaBackend(self.catalog, presigner, self.disk)
+        port, tokens = start_site(self, remote, self.catalog)
+        clip = sample_media.webm(50_000, 12)
+        remote.begin_upload(backends.UploadIntent(REALM_B, digest(clip), len(clip), "video/webm"))
+        remote.complete_upload(REALM_B, digest(clip))
+        path = f"/captain/media/{digest(clip)}"
+        self.assertEqual(call(port, tokens[REALM_B], "GET", path).status, 307)
+        head = call(port, tokens[REALM_B], "HEAD", path)
+        self.assertEqual((head.status, head.headers["content-length"]), (200, str(len(clip))))
+        self.assertEqual(head.headers["content-type"], "video/webm")
+        self.assertNotIn("location", head.headers)
 
     def test_other_realm_cannot_tell_a_foreign_blob_from_a_missing_one(self) -> None:
         token = self.tokens[REALM_B]
@@ -1126,6 +1164,18 @@ class S3BackendZeroEgressTests(unittest.TestCase):
         self.backend.complete_upload(realm, self.sha256)
         self.assertEqual(self.catalog.fetch_state("request-4"), "stored")
         self.assertEqual(self.catalog.proof_status(LEDGER, self.sha256).state, "available")
+
+    def test_a_second_fetch_request_for_a_stored_proof_is_settled_too(self) -> None:
+        self.catalog.sync_manifest(LEDGER, [backends.ManifestEntry(self.sha256, len(self.video), "clip")])
+        realm = backends.fleet_realm(LEDGER)
+        for request_key, mime in (("request-8", "video/webm"), ("request-9", "video/mp4")):
+            self.catalog.request_fetch(LEDGER, self.sha256, request_key)
+            wanted = backends.FleetUpload(LEDGER, request_key)
+            self.backend.begin_upload(backends.UploadIntent(realm, self.sha256, len(self.video), mime, wanted))
+            self.backend.complete_upload(realm, self.sha256)
+            self.assertEqual(self.catalog.fetch_state(request_key), "stored")
+        held = self.backend.head(realm, self.sha256)
+        self.assertEqual(None if held is None else held.mime, "video/webm")
 
     def test_shared_remote_object_points_at_the_source_copy(self) -> None:
         self.plan(REALM_A)

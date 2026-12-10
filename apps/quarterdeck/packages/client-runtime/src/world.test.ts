@@ -17,7 +17,7 @@ const make = (seed: "example" | "bench" = "example") => {
   });
   return { world, timers };
 };
-const draft = (clientId: string, text: string) => ({ clientId, text, quote: null, cardRef: null });
+const draft = (clientId: string, text: string) => ({ clientId, text, quote: null, cardRef: null, attachments: [] });
 const cardOf = (world: ReturnType<typeof make>["world"], id: string) => {
   const card = world.fleets().cards.find((item) => item.id === id);
   if (card === undefined) throw new Error(`no card ${id}`);

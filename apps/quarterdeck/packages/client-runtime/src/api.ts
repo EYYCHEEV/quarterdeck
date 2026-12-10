@@ -1,6 +1,7 @@
 import {
   type AnswerOutcome,
   type AnswerRequest,
+  type Attachment,
   answerFromWire,
   type Card,
   csrfFromWire,
@@ -13,12 +14,14 @@ import {
   type Meta,
   metaFromWire,
   type QdEvent,
+  refusalFromWire,
   type Seat,
   seatsFromWire,
   stepUpFromWire,
   type Theme,
   threadFromWire,
   type ThreadPage,
+  uploadFromWire,
 } from "@quarterdeck/contracts";
 
 export interface QdClient {
@@ -26,6 +29,7 @@ export interface QdClient {
   readonly chats: () => Promise<ReadonlyArray<Seat>>;
   readonly thread: (seatId: string, before?: string) => Promise<ThreadPage>;
   readonly send: (seatId: string, draft: Draft) => Promise<Message>;
+  readonly upload: (file: Blob, name: string) => Promise<Attachment>;
   readonly forward: (targetSeatId: string, request: ForwardRequest) => Promise<Message>;
   readonly fleets: () => Promise<Fleets>;
   readonly answer: (card: Card, request: AnswerRequest) => Promise<AnswerOutcome>;
@@ -114,6 +118,8 @@ export const quoteAsText = (quote: string, text: string): string =>
     .map((line) => `> ${line}`)
     .join("\n")}\n\n${text}`;
 
+type Body = Readonly<Record<string, unknown>> | Blob;
+
 interface Reply {
   readonly status: number;
   readonly ok: boolean;
@@ -157,32 +163,27 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
 
   const read = async (path: string): Promise<unknown> => {
     const response = await get(path);
-    if (response.status === 401) throw new SessionNeeded();
+    if (response.status === 401 || response.status === 403) throw new SessionNeeded();
     if (!response.ok) throw new Error(`GET ${path} answered ${response.status}`);
     const value = await jsonOf(response);
     adopt(value);
     return value;
   };
 
-  const attempt = async (
-    method: "POST" | "PUT",
-    path: string,
-    body: Readonly<Record<string, unknown>>,
-    keepalive: boolean,
-  ): Promise<Reply> => {
+  const attempt = async (method: "POST" | "PUT", path: string, body: Body, keepalive: boolean): Promise<Reply> => {
     const used = csrf;
     const spend = (): void => {
       if (used !== null && csrf === used) csrfSpent = true;
     };
+    const framed =
+      body instanceof Blob
+        ? { headers: { Accept: "application/json", ...(used === null ? {} : { "X-Csrf-Token": used }) }, body }
+        : {
+            headers: { Accept: "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify(used === null ? body : { ...body, csrf: used }),
+          };
     const response = await deps
-      .fetch(path, {
-        method,
-        credentials: "same-origin",
-        redirect: "manual",
-        keepalive,
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify(used === null ? body : { ...body, csrf: used }),
-      })
+      .fetch(path, { method, credentials: "same-origin", redirect: "manual", keepalive, ...framed })
       .catch((error: unknown) => {
         spend();
         throw error;
@@ -192,26 +193,17 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
     return { status: response.status, ok: response.ok, value, stepUp: stepUpOf(response) };
   };
 
-  const exchange = async (
-    method: "POST" | "PUT",
-    path: string,
-    body: Readonly<Record<string, unknown>>,
-    keepalive: boolean,
-  ): Promise<Reply> => {
+  const exchange = async (method: "POST" | "PUT", path: string, body: Body, keepalive: boolean): Promise<Reply> => {
     if (csrfSpent) await read(META_PATH).catch(() => undefined);
     const used = csrf;
     const first = await attempt(method, path, body, keepalive);
-    if (first.status !== 401 || used === null) return first;
+    const refused = first.status === 401 || (first.status === 403 && refusalFromWire(first.value) === "forbidden");
+    if (!refused || used === null) return first;
     if (csrf === used) await read(META_PATH).catch(() => undefined);
     return csrf === used ? first : attempt(method, path, body, keepalive);
   };
 
-  const write = (
-    method: "POST" | "PUT",
-    path: string,
-    body: Readonly<Record<string, unknown>>,
-    keepalive = false,
-  ): Promise<Reply> => {
+  const write = (method: "POST" | "PUT", path: string, body: Body, keepalive = false): Promise<Reply> => {
     const reply = writes.then(() => exchange(method, path, body, keepalive));
     writes = reply.catch(() => undefined);
     return reply;
@@ -326,7 +318,13 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
       return page;
     },
     send: async (seatId, draft) => {
-      const plain = { text: draft.text, clientId: draft.clientId };
+      const files = draft.attachments.map((item) => ({
+        sha256: item.sha256,
+        mime: item.mime,
+        size: item.bytes,
+        name: item.name,
+      }));
+      const plain = { text: draft.text, clientId: draft.clientId, ...(files.length === 0 ? {} : { attachments: files }) };
       if (draft.quote === null) {
         const body = draft.cardRef === null ? plain : { ...plain, quote: draft.cardRef };
         return sent(await write("POST", `${seatPath(seatId)}/send`, body), seatId);
@@ -336,6 +334,12 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
       if (first.status !== 422) return sent(first, seatId);
       const inline = { ...plain, text: quoteAsText(draft.quote.text, draft.text) };
       return sent(await write("POST", `${seatPath(seatId)}/send`, inline), seatId);
+    },
+    upload: async (file, name) => {
+      const reply = await write("POST", "/captain/media", file);
+      const made = reply.ok ? uploadFromWire(reply.value, name) : null;
+      if (made === null) throw new Error(`the upload answered ${reply.status}`);
+      return made;
     },
     forward: async (targetSeatId, request) =>
       sent(await write("POST", `${seatPath(targetSeatId)}/forward`, { ...request }), targetSeatId),

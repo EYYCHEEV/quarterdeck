@@ -76,6 +76,9 @@ class Service:
             raise cards.CardRefusedError("card is unknown")
         return dict(CARD_BODY, card={"id": card_id})
 
+    def seat_cards(self) -> list[dict[str, Any]]:
+        return []
+
     def answer(self, card_id: str, rev: int, pick: str, note: str, **_unused: datetime) -> dict[str, Any]:
         self.answers.append((card_id, rev, pick, note))
         return {"message": f"Got it: {card_id} {pick} at 10:00 AM ET", "stale": False, "rev": rev}
@@ -594,6 +597,16 @@ class LiveEventTests(unittest.TestCase):
         updates = live.LiveUpdates(service)
         updates.check_once()
         self.assertEqual(updates._encoded, b'{"cards":{"plainMail":[],"projects":[]},"chats":[]}')
+
+    def test_a_quiet_stream_sends_a_keepalive_comment_and_then_the_next_change(self) -> None:
+        service = self.Service()
+        updates = live.LiveUpdates(service)
+        updates.check_once()
+        stream = updates.events(after=1, keepalive=0.01)
+        self.assertEqual(next(stream), ": keepalive\n\n")
+        service.payload = {"projects": [1], "plainMail": []}
+        updates.check_once()
+        self.assertTrue(next(stream).startswith("id: 2\nevent: refresh\n"))
 
 
 class EtagRuleTests(unittest.TestCase):

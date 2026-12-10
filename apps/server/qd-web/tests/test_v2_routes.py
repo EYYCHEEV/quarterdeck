@@ -65,6 +65,7 @@ class RouteCase(unittest.TestCase):
             self.store,
             self.media,
             self.hub,
+            backend=support.v2_media.backend_from({}, self.store.catalog, self.root),
             addressed=lambda seat, message: (seat, message) in self.known,
             clock=self.clock,
         )
@@ -570,6 +571,7 @@ class CaptainCommandTests(RouteCase):
             "text/plain; charset=utf-8",
             20,
             f"fleet:{LEDGER}",
+            self.media.path(support.PROOF),
             request_key="req-0005",
         )
         again = dict(wanted, requestKey="req-0006")
@@ -775,6 +777,8 @@ class ContractTests(RouteCase):
                 allowed = self.captain.allowed(path) or self.bots.allowed(path)
                 if allowed is not None:
                     self.assertIn(method, allowed.split(", "))
+                elif path == "/captain/media":
+                    self.assertEqual(method, "POST")
                 elif path.startswith("/captain/media/") or path in legacy:
                     self.assertEqual(method, "GET")
                 else:

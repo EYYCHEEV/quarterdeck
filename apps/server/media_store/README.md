@@ -39,6 +39,10 @@ This is a prototype measured against MinIO. Cloudflare R2 is a recommendation, n
   `400 bad_content_length`.
 - HTML is served only by `qd-web`, with `X-Content-Type-Options: nosniff` and the inert scripts-off
   `Content-Security-Policy`. Anything that is not an image, a video, HTML or plain text is an attachment.
+- `HEAD` is answered from the catalog with the stored type and length. It never redirects and never reaches the store.
+- A proof named twice in one manifest keeps one `proof_manifest` row, the last one. A repeated upload plan replaces the request key held for the object, also when the new plan has none.
+
+`qd-web` ships `backends.py`, `sigv4.py` and `exif_clean.py`, keeps the `MediaCatalog` tables in its own `state.db`, and picks the backend at start from `QD_MEDIA_BACKEND` (see `apps/server/qd-web/README.md`).
 
 ## How the two backends differ
 

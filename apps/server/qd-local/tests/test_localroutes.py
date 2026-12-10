@@ -8,6 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from localbundle import Bundle, BundleRefusedError
+from localguard import SESSION_COOKIE
+from media_rules import MAX_MEDIA_BYTES
 
 import support
 
@@ -173,6 +175,54 @@ class PathTest(RouteCase):
         self.assertEqual(head.header("Content-Length"), str(len(got.body)))
 
 
+class UploadTest(RouteCase):
+    def _post(self, data: bytes, **changed: str) -> support.Reply:
+        sent = {
+            "Host": support.HOST,
+            "Origin": support.ORIGIN,
+            "Sec-Fetch-Site": "same-origin",
+            "Cookie": f"{SESSION_COOKIE}={self.home.cookie}",
+            "Content-Length": str(len(data)),
+            "X-Csrf-Token": self.home.csrf,
+            **changed,
+        }
+        return self.home.raw("POST", sent.pop("target", "/captain/media"), list(sent.items()), data)
+
+    def test_a_picture_is_cleaned_kept_and_sent_beside_a_quote(self) -> None:
+        reply = self._post(support.png())
+        kept = reply.json
+        self.assertEqual((reply.status, sorted(kept)), (200, sorted(support.contract()["shapes"]["upload"])))
+        self.assertEqual((kept["mime"], kept["csrf"]), ("image/png", self.home.csrf))
+        stored = self.home.call("GET", f"/captain/media/{kept['sha256']}").content()
+        self.assertEqual((hashlib.sha256(stored).hexdigest(), len(stored)), (kept["sha256"], kept["size"]))
+        self.assertNotIn(b"example.test", stored)
+        source = self.home.say("bot-a", "the suite is green", "c1")
+        picture = {"sha256": kept["sha256"], "mime": kept["mime"], "size": kept["size"], "name": "shot.png"}
+        quote = {"id": source["id"], "text": "the suite"}
+        sent = self.home.say("bot-a", "", "c2", quote=quote, attachments=[picture])
+        self.assertEqual(sent["attachments"], [picture])
+        self.assertEqual((sent["quote"]["id"], sent["quote"]["text"]), (source["id"], "the suite"))
+        self.assertTrue(self.home.store.has_grant(kept["sha256"], "captain"))
+
+    def test_an_upload_needs_the_csrf_header_a_session_and_a_body_within_the_limit(self) -> None:
+        refusals = (
+            ({"X-Csrf-Token": "0" * 32}, 403, "forbidden"),
+            ({"target": "/captain/media?seat=bot-a"}, 400, "bad_request"),
+            ({"Content-Length": "0"}, 400, "bad_request"),
+            ({"Content-Length": "9"}, 400, "bad_request"),
+            ({"Transfer-Encoding": "chunked"}, 400, "bad_request"),
+            ({"Content-Length": str(MAX_MEDIA_BYTES + 1)}, 413, "too_large"),
+            ({"Sec-Fetch-Site": "cross-site"}, 403, "forbidden"),
+            ({"Cookie": ""}, 401, "session"),
+        )
+        for changed, status, code in refusals:
+            with self.subTest(changed=changed):
+                reply = self._post(b"x", **changed)
+                self.assertEqual((reply.status, reply.json), (status, {"error": code}))
+        self.assertIsNone(self.home.store.blob(hashlib.sha256(b"x").hexdigest()))
+        self.assertEqual(self.home.call("GET", "/captain/media").status, 405)
+
+
 class BundleTest(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -184,6 +234,7 @@ class BundleTest(unittest.TestCase):
         (self.site / "chunk-ABCD1234.js").write_bytes(b"export {};")
         (self.site / "assets").mkdir()
         (self.site / "assets" / "app.css").write_bytes(b"body{}")
+        (self.site / "assets" / "index-B-Xnnwyu.js").write_bytes(b"export {};")
         (self.site / ".env").write_bytes(b"hidden")
         (self.site / "notes.sh").write_bytes(b"hidden")
         (self.site / "captain").mkdir()
@@ -209,8 +260,10 @@ class BundleTest(unittest.TestCase):
         self.assertEqual((script.status, script.body), (200, b"start = () => 1;"))
         self.assertEqual(script.header("Cache-Control"), "no-cache")
         self.assertEqual(script.header("Content-Type"), "text/javascript; charset=utf-8")
-        chunk = self.home.call("GET", "/chunk-ABCD1234.js")
+        chunk = self.home.call("GET", "/assets/index-B-Xnnwyu.js")
         self.assertIn("immutable", chunk.header("Cache-Control") or "")
+        loose = self.home.call("GET", "/chunk-ABCD1234.js")
+        self.assertEqual(loose.header("Cache-Control"), "no-cache")
         style = self.home.call("GET", "/assets/app.css")
         self.assertEqual((style.status, style.body), (200, b"body{}"))
         tag = script.header("ETag") or ""

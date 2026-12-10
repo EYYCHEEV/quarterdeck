@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl
 import v2_live
 import v2_media
 import v2_store
+from media_store import backends
 
 JSON_LIMIT = 1024 * 1024
 RECEIPT_PATH = "/bot/chat/receipt"
@@ -14,13 +15,16 @@ SNAPSHOT_PATH = "/bot/fleet/snapshot"
 COMMANDS_PATH = "/bot/fleet/commands"
 ANSWER_PATH = "/bot/fleet/answer-receipt"
 MEDIA_PATH = "/bot/media"
+PLAN_PATH = "/bot/media/plan"
 MEDIA_ITEM = re.compile(r"/bot/media/([0-9a-f]{64})")
+MEDIA_COMPLETE = re.compile(r"/bot/media/([0-9a-f]{64})/complete")
 ROUTES = {
     RECEIPT_PATH: "POST",
     SNAPSHOT_PATH: "POST",
     COMMANDS_PATH: "GET",
     ANSWER_PATH: "POST",
     MEDIA_PATH: "POST",
+    PLAN_PATH: "POST",
 }
 RECEIPT_FORMAT = "chat-receipt/1"
 RECEIPT_KEYS = frozenset({"at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"})
@@ -39,6 +43,7 @@ ANSWER_KEYS = frozenset(
     }
 )
 UPLOAD_QUERY = frozenset({"request_key", "ledger_id"})
+PLAN_KEYS = frozenset({"sha256", "size", "mime"})
 BEARER = re.compile(r"Bearer ([\x21-\x7e]{1,200})")
 
 
@@ -78,6 +83,24 @@ def json_object(headers: Mapping[str, str], body: bytes) -> dict[str, object]:
     return document
 
 
+def upload_fields(query: str) -> dict[str, str]:
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query))
+    except ValueError:
+        raise bad_request() from None
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise bad_request()
+    return fields
+
+
+def named_upload(document: Mapping[str, object], wanted: frozenset[str]) -> dict[str, str]:
+    fields = {name: value for name, value in document.items() if name in UPLOAD_QUERY}
+    if set(document) - UPLOAD_QUERY != wanted or not all(isinstance(value, str) for value in fields.values()):
+        raise bad_request()
+    return {name: str(value) for name, value in fields.items()}
+
+
 class BotRoutes:
     def __init__(
         self,
@@ -85,12 +108,14 @@ class BotRoutes:
         media: v2_media.MediaFiles,
         hub: v2_live.CommandHub,
         *,
+        backend: backends.MediaBackend,
         addressed: Callable[[str, str], bool],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
         self.media = media
         self.hub = hub
+        self.backend = backend
         self._addressed = addressed
         self._clock = clock
 
@@ -102,6 +127,8 @@ class BotRoutes:
     def allowed(path: str) -> str | None:
         if MEDIA_ITEM.fullmatch(path) is not None:
             return "HEAD"
+        if MEDIA_COMPLETE.fullmatch(path) is not None:
+            return "POST"
         return ROUTES.get(path)
 
     def credential(self, headers: Mapping[str, str]) -> v2_store.Credential:
@@ -124,7 +151,7 @@ class BotRoutes:
     def _realms(self, credential: v2_store.Credential) -> list[str]:
         if credential.machine_uid is not None:
             ledgers = self.store.machine_ledgers(credential.machine_uid)
-            return [f"fleet:{ledger_id}" for ledger_id in ledgers]
+            return [backends.fleet_realm(ledger_id) for ledger_id in ledgers]
         return [] if credential.realm is None else [credential.realm]
 
     def _receipt(self, credential: v2_store.Credential, document: dict[str, object]) -> v2_live.Reply:
@@ -176,19 +203,52 @@ class BotRoutes:
         return v2_live.Reply(200, {"ok": True, "answerState": receipt.answer_state})
 
     def _head(self, credential: v2_store.Credential, sha256: str) -> v2_live.Reply:
-        blob = self.store.blob(sha256)
-        realms = self._realms(credential)
-        if blob is None or not any(self.store.granted(sha256, realm) for realm in realms):
-            raise not_found()
+        for realm in self._realms(credential):
+            held = self.backend.head(realm, sha256)
+            if held is not None:
+                return v2_live.Reply(
+                    200,
+                    None,
+                    (
+                        ("Content-Type", held.mime),
+                        ("Content-Length", str(held.size_bytes)),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ),
+                )
+        raise not_found()
+
+    def _plan(self, credential: v2_store.Credential, document: dict[str, object]) -> v2_live.Reply:
+        target = self._upload_target(credential, named_upload(document, PLAN_KEYS))
+        sha256, size, mime = document["sha256"], document["size"], document["mime"]
+        if not isinstance(sha256, str) or not v2_store.is_int(size) or not isinstance(mime, str):
+            raise bad_request()
+        ledger_id = backends.fleet_ledger(target.realm)
+        if ledger_id is not None and target.request_key is None:
+            return v2_live.Reply(200, {"mode": "direct", "url": None, "headers": {}, "expiresIn": 0})
+        fleet = None
+        try:
+            if ledger_id is not None and target.request_key is not None:
+                self._pinned(target, sha256)
+                self.store.catalog.request_fetch(ledger_id, sha256, target.request_key)
+                fleet = backends.FleetUpload(ledger_id, target.request_key)
+            intent = backends.UploadIntent(target.realm, sha256, v2_store.as_int(size), mime, fleet)
+            plan = self.backend.begin_upload(intent)
+        except backends.MediaError as refused:
+            raise v2_live.RouteRefusedError(refused.status, refused.code) from None
         return v2_live.Reply(
             200,
-            None,
-            (
-                ("Content-Type", blob.mime),
-                ("Content-Length", str(blob.size_bytes)),
-                ("X-Content-Type-Options", "nosniff"),
-            ),
+            {"mode": plan.mode, "url": plan.url, "headers": dict(plan.headers), "expiresIn": plan.expires_in_s},
         )
+
+    def _complete(self, credential: v2_store.Credential, sha256: str, document: dict[str, object]) -> v2_live.Reply:
+        target = self._upload_target(credential, named_upload(document, frozenset()))
+        self._pinned(target, sha256)
+        try:
+            held = self.backend.complete_upload(target.realm, sha256)
+        except backends.MediaError as refused:
+            raise v2_live.RouteRefusedError(refused.status, refused.code) from None
+        settled = self.store.blob_arrived(sha256, target.request_key)
+        return self._stored(held.sha256, held.mime, held.size_bytes, target.realm, settled)
 
     def handle(
         self,
@@ -199,6 +259,7 @@ class BotRoutes:
     ) -> v2_live.Reply:
         try:
             item = MEDIA_ITEM.fullmatch(path)
+            completed = MEDIA_COMPLETE.fullmatch(path)
             allowed = self.allowed(path)
             if allowed is None or path in (COMMANDS_PATH, MEDIA_PATH):
                 raise not_found()
@@ -208,6 +269,10 @@ class BotRoutes:
             if item is not None:
                 return self._head(credential, item.group(1))
             document = json_object(headers, body)
+            if completed is not None:
+                return self._complete(credential, completed.group(1), document)
+            if path == PLAN_PATH:
+                return self._plan(credential, document)
             if path == RECEIPT_PATH:
                 return self._receipt(credential, document)
             if path == SNAPSHOT_PATH:
@@ -216,20 +281,13 @@ class BotRoutes:
         except v2_live.RouteRefusedError as refused:
             return refused.reply()
 
-    def _upload_target(
-        self, credential: v2_store.Credential, query: str
-    ) -> tuple[str, bool, v2_store.Pending | None, str | None]:
-        try:
-            pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query))
-        except ValueError:
-            raise bad_request() from None
-        fields = dict(pairs)
-        if len(fields) != len(pairs) or not set(fields) <= UPLOAD_QUERY:
+    def _upload_target(self, credential: v2_store.Credential, fields: Mapping[str, str]) -> v2_media.Target:
+        if not set(fields) <= UPLOAD_QUERY:
             raise bad_request()
         if credential.kind in v2_store.SEAT_KINDS:
             if fields or credential.realm is None:
                 raise bad_request()
-            return credential.realm, True, None, None
+            return v2_media.Target(credential.realm, True, None, None)
         machine_uid = self._machine(credential)
         request_key = fields.get("request_key")
         ledger_id = fields.get("ledger_id")
@@ -240,7 +298,8 @@ class BotRoutes:
             if pending is not None:
                 if pending.machine_uid != machine_uid or pending.command_kind != v2_store.FETCH_KIND:
                     raise forbidden()
-                return f"fleet:{pending.ledger_id}", False, pending, request_key
+                wanted = pending.payload.get("proof_sha256")
+                return v2_media.Target(backends.fleet_realm(pending.ledger_id), False, request_key, wanted)
             receipt = self.store.receipt(request_key)
             if (
                 receipt is None
@@ -248,10 +307,56 @@ class BotRoutes:
                 or self.store.owner(receipt.ledger_id) != machine_uid
             ):
                 raise forbidden()
-            return f"fleet:{receipt.ledger_id}", False, None, request_key
+            wanted = receipt.detail.get("sha256")
+            return v2_media.Target(backends.fleet_realm(receipt.ledger_id), False, request_key, wanted)
         if ledger_id is None or self.store.owner(ledger_id) != machine_uid:
             raise forbidden()
-        return f"fleet:{ledger_id}", False, None, None
+        return v2_media.Target(backends.fleet_realm(ledger_id), False, None, None)
+
+    @staticmethod
+    def _pinned(target: v2_media.Target, sha256: str) -> None:
+        if target.request_key is not None and target.wanted != sha256:
+            raise v2_live.RouteRefusedError(422, "proof_mismatch")
+
+    @staticmethod
+    def _stored(
+        sha256: str,
+        mime: str,
+        size: int,
+        realm: str,
+        settled: v2_store.Receipt | None,
+    ) -> v2_live.Reply:
+        payload: dict[str, object] = {"sha256": sha256, "mime": mime, "size": size, "realm": realm}
+        if settled is not None:
+            payload["answerState"] = settled.answer_state
+        return v2_live.Reply(200, payload)
+
+    def keep(
+        self,
+        reader: v2_media.ByteReader,
+        length: int,
+        target: v2_media.Target,
+    ) -> v2_live.Reply:
+        try:
+            received = self.media.receive(reader, length, clean=target.clean)
+        except v2_media.MediaTooLargeError:
+            raise v2_live.RouteRefusedError(413, "too_large") from None
+        except v2_media.MediaRefusedError:
+            raise bad_request() from None
+        try:
+            self._pinned(target, received.sha256)
+        except v2_live.RouteRefusedError:
+            self.media.discard(received.path)
+            raise
+        settled = self.store.put_blob(
+            received.sha256,
+            received.mime,
+            received.size,
+            target.realm,
+            self.media.commit(received),
+            request_key=target.request_key,
+        )
+        return self._stored(received.sha256, received.mime, received.size, target.realm, settled)
 
     def upload(
         self,
@@ -262,37 +367,7 @@ class BotRoutes:
     ) -> v2_live.Reply:
         try:
             credential = self.credential(headers)
-            realm, clean, pending, request_key = self._upload_target(credential, query)
-            try:
-                received = self.media.receive(reader, length, clean=clean)
-            except v2_media.MediaTooLargeError:
-                raise v2_live.RouteRefusedError(413, "too_large") from None
-            except v2_media.MediaRefusedError:
-                raise bad_request() from None
-            wanted = None if pending is None else pending.payload.get("proof_sha256")
-            if request_key is not None and pending is None:
-                receipt = self.store.receipt(request_key)
-                wanted = None if receipt is None else receipt.detail.get("sha256")
-            if request_key is not None and wanted != received.sha256:
-                self.media.discard(received.path)
-                raise v2_live.RouteRefusedError(422, "proof_mismatch")
-            self.media.commit(received)
-            settled = self.store.put_blob(
-                received.sha256,
-                received.mime,
-                received.size,
-                realm,
-                request_key=request_key,
-            )
-            payload: dict[str, object] = {
-                "sha256": received.sha256,
-                "mime": received.mime,
-                "size": received.size,
-                "realm": realm,
-            }
-            if settled is not None:
-                payload["answerState"] = settled.answer_state
-            return v2_live.Reply(200, payload)
+            return self.keep(reader, length, self._upload_target(credential, upload_fields(query)))
         except v2_live.RouteRefusedError as refused:
             return refused.reply()
 

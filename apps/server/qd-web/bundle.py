@@ -34,7 +34,7 @@ TYPES = {
     ".txt": "text/plain; charset=utf-8",
 }
 FILE_PATH = re.compile(r"/[A-Za-z0-9._~@+=-]+(?:/[A-Za-z0-9._~@+=-]+)*")
-HASHED_CHUNK = re.compile(r"/chunk-[A-Z0-9]{8}\.js")
+HASHED_CHUNK = re.compile(r"/assets/[A-Za-z0-9._~@+=-]*-[A-Za-z0-9_-]{8}\.[a-z0-9]+")
 SEGMENT = r"[A-Za-z0-9._~%-]{1,128}"
 APP_PATH = re.compile(
     rf"/|/queue|/queue/{SEGMENT}|/lanes/{SEGMENT}|/projects|/projects/{SEGMENT}"
@@ -58,7 +58,7 @@ class Entry:
     etag: str | None
 
 
-def _policy(page: bytes) -> str:
+def _policy(page: bytes, media_origin: str | None) -> str:
     hashes: list[str] = []
     for attributes, body in INLINE_SCRIPT.findall(page):
         if SOURCE_ATTRIBUTE.search(attributes):
@@ -67,7 +67,13 @@ def _policy(page: bytes) -> str:
         if digest not in hashes:
             hashes.append(digest)
     scripts = "" if not hashes else "script-src 'self' " + " ".join(hashes) + "; "
-    return "default-src 'self'; " + scripts + POLICY_TAIL
+    media = ""
+    if media_origin is not None:
+        media = (
+            f"img-src 'self' {media_origin}; media-src 'self' {media_origin}; "
+            f"connect-src 'self' {media_origin}; "
+        )
+    return "default-src 'self'; " + scripts + media + POLICY_TAIL
 
 
 def _offered(request: approval_app.Request) -> set[str]:
@@ -108,6 +114,7 @@ class Bundle:
         max_files: int = MAX_FILES,
         max_file_bytes: int = MAX_FILE_BYTES,
         max_total_bytes: int = MAX_TOTAL_BYTES,
+        media_origin: str | None = None,
     ) -> Bundle:
         if not isinstance(root, str) or not root.startswith("/") or "\0" in root:
             raise BundleRefusedError("bundle folder is invalid")
@@ -166,7 +173,7 @@ class Bundle:
         page = entries.get("/index.html")
         if page is None:
             raise BundleRefusedError("bundle has no index.html")
-        return cls(entries, page, _policy(page.body), tuple(sorted(skipped)))
+        return cls(entries, page, _policy(page.body, media_origin), tuple(sorted(skipped)))
 
     def _find(self, path: str) -> Entry | None:
         entry = self._entries.get(path)

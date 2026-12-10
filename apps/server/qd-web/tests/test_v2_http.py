@@ -32,6 +32,15 @@ LEDGER = support.LEDGER
 COOKIE = {"Cookie": "__Host-qd-approval=session-one"}
 JSON = {"Content-Type": "application/json"}
 ANSWER_PATH = f"/captain/cards/{support.CARD_ID}/answer"
+UPLOAD = dict(COOKIE, **{"X-Csrf-Token": "t"})
+OBJECT_STORE = "https://r2.example.test"
+STORAGE = {
+    "QD_MEDIA_BACKEND": "s3",
+    "QD_R2_ENDPOINT": OBJECT_STORE,
+    "QD_R2_BUCKET": "qd-media",
+    "QD_R2_ACCESS_KEY_ID": "example-key-id",
+    "QD_R2_SECRET_ACCESS_KEY": "example-secret-key",
+}
 
 
 def iso(moment: float) -> str:
@@ -42,14 +51,14 @@ def zulu(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def local_home() -> Any:
+def local_home(**options: Any) -> Any:
     server_root = support.lane_paths.SERVER
     if server_root is None:
         raise unittest.SkipTest("qd-local is not in the lane tree")
     kept = list(sys.path)
     sys.path.insert(0, str(Path(server_root) / "qd-local" / "tests"))
     try:
-        return importlib.import_module("support").Home()
+        return importlib.import_module("support").Home(**options)
     finally:
         sys.path[:] = kept
 
@@ -87,6 +96,7 @@ class HostedCase(unittest.TestCase):
     signing = True
 
     bots: tuple[str, ...] = ("bot-b", "bot-c")
+    storage: tuple[tuple[str, str], ...] = ()
 
     def new_gate(self) -> Any:
         return Gate(self.clock)
@@ -94,23 +104,27 @@ class HostedCase(unittest.TestCase):
     def new_mail(self) -> Any:
         return r3.R3Mail()
 
-    def setUp(self) -> None:
-        self.root = support.folder(self)
-        self.clock = support.Clock(float(int(time.time())))
+    def new_site(self) -> Path:
         site = self.root / "site"
         site.mkdir()
         for name, data in chat.FILES.items():
             (site / name).write_bytes(data)
+        return site
+
+    def setUp(self) -> None:
+        self.root = support.folder(self)
+        self.clock = support.Clock(float(int(time.time())))
+        site = self.new_site()
         self.bots_path = self.root / "chat-bots.json"
         chat.write_bots(self.bots_path, self.bots, at=int(self.clock.now))
         self.mail = self.new_mail()
         self.gate = self.new_gate()
-        self.environment: dict[str, str] = {}
+        self.environment: dict[str, str] = dict(self.storage)
         if self.signing:
             path = self.root / "signing"
             path.write_bytes(support.SEED.hex().encode() + b"\n")
             os.chmod(path, 0o400)
-            self.environment = {v2_http.SIGNING_KEY_FILE: str(path)}
+            self.environment[v2_http.SIGNING_KEY_FILE] = str(path)
         self.config = server.RuntimeConfig(
             8080,
             "https://jmap.invalid/session",
@@ -1162,6 +1176,118 @@ class FleetQuoteTests(HostedCase):
                 self.assertEqual(reply, (422, {"error": "quote"}))
         self.assertEqual(self.mail.send_calls, [])
         self.assertEqual(self.shown(), [])
+
+
+class CaptainUploadTests(HostedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enrol_seats()
+        self.serve()
+
+    def post(self, data: bytes | None, headers: dict[str, str] = UPLOAD, path: str = "/captain/media") -> Any:
+        status, _, raw = self.call("POST", path, data, headers)
+        return status, json.loads(raw)
+
+    def test_a_picture_is_cleaned_kept_for_the_captain_and_sent_beside_a_quote(self) -> None:
+        status, kept = self.post(support.JPEG)
+        self.assertEqual((status, sorted(kept)), (200, ["csrf", "mime", "sha256", "size"]))
+        self.assertEqual((kept["mime"], kept["csrf"]), ("image/jpeg", "csrf-next"))
+        self.assertEqual(self.gate.posts, [("POST", "/captain/media")])
+        status, _, stored = self.call("GET", f"/captain/media/{kept['sha256']}", None, COOKIE)
+        self.assertEqual((status, hashlib.sha256(stored).hexdigest(), len(stored)), (200, kept["sha256"], kept["size"]))
+        self.assertNotIn(b"LOCATION", stored)
+        self.assertTrue(self.store.granted(kept["sha256"], "captain"))
+        self.assertFalse(self.store.granted(kept["sha256"], "seat:bot-b"))
+        source = self.say("bot-b", "bot-b", "the suite is green", "b1@example.test")
+        picture = {"sha256": kept["sha256"], "mime": kept["mime"], "size": kept["size"], "name": "shot.jpg"}
+        body = {
+            "text": "",
+            "clientId": "client-1",
+            "csrf": "t",
+            "quote": {"id": source, "text": "the suite"},
+            "attachments": [picture],
+        }
+        status, sent = self.handle("POST", "/captain/api/chat/bot-b/send", body)
+        self.assertEqual((status, sent["attachments"]), (200, [picture]))
+        self.assertEqual((sent["quote"]["id"], sent["quote"]["text"]), (source, "the suite"))
+        self.assertEqual(self.thread()["messages"][-1]["quote"], sent["quote"])
+        seat = support.bearer_headers(self.seats["bot-b"])
+        self.assertEqual(self.call("HEAD", f"/bot/media/{kept['sha256']}", None, seat)[0], 200)
+        other = support.bearer_headers(self.seats["bot-c"])
+        self.assertEqual(self.call("HEAD", f"/bot/media/{kept['sha256']}", None, other)[0], 404)
+
+    def test_an_upload_needs_the_csrf_header_a_session_and_a_body_within_the_limit(self) -> None:
+        self.assertEqual(self.post(b"x", COOKIE), (400, {"error": "bad_request"}))
+        self.assertEqual(self.post(b"x", path="/captain/media?seat=bot-b"), (400, {"error": "bad_request"}))
+        self.assertEqual(self.post(b""), (400, {"error": "bad_request"}))
+        large = dict(UPLOAD, **{"Content-Length": str(support.media_rules.MAX_MEDIA_BYTES + 1)})
+        self.assertEqual(self.post(None, large), (413, {"error": "too_large"}))
+        status, headers, _ = self.call("GET", "/captain/media", None, COOKIE)
+        self.assertEqual((status, headers["Allow"]), (405, "POST"))
+        self.assertIsNone(self.store.blob(hashlib.sha256(b"x").hexdigest()))
+        self.gate.refuse = application.AuthenticationRequiredError("sign in")
+        self.assertEqual(self.post(b"x"), (401, {"error": "session"}))
+
+
+class RemoteMediaTests(HostedCase):
+    storage = tuple(STORAGE.items())
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enrol_seats()
+        self.serve()
+
+    def test_a_planned_upload_is_completed_and_the_captain_is_sent_to_the_object_store(self) -> None:
+        data = b"\x89PNG\r\n\x1a\npicture"
+        sha256 = hashlib.sha256(data).hexdigest()
+        seat = self.seats["bot-b"]
+        wanted = {"sha256": sha256, "size": len(data), "mime": "image/png"}
+        status, plan = self.bot(seat, "POST", "/bot/media/plan", wanted)
+        self.assertEqual((status, plan["mode"]), (200, "presigned"))
+        self.assertTrue(plan["url"].startswith(OBJECT_STORE + "/qd-media/"))
+        self.assertNotIn(STORAGE["QD_R2_SECRET_ACCESS_KEY"], json.dumps(plan))
+        path = f"/captain/media/{sha256}"
+        self.assertEqual(self.call("GET", path, None, COOKIE)[0], 404)
+        self.assertEqual(self.bot(self.seats["bot-c"], "POST", f"/bot/media/{sha256}/complete", {})[0], 403)
+        status, done = self.bot(seat, "POST", f"/bot/media/{sha256}/complete", {})
+        self.assertEqual((status, done["sha256"], done["realm"]), (200, sha256, "seat:bot-b"))
+        status, headers, body = self.call("GET", path, None, COOKIE)
+        self.assertEqual((status, body), (307, b""))
+        self.assertTrue(headers["Location"].startswith(OBJECT_STORE + "/qd-media/"))
+        self.assertIn("X-Amz-Signature=", headers["Location"])
+        status, headers, body = self.call("HEAD", path, None, COOKIE)
+        shown = (status, headers["Content-Length"], headers["Content-Type"], body)
+        self.assertEqual(shown, (200, str(len(data)), "image/png", b""))
+        self.assertNotIn("Location", headers)
+        self.assertEqual(self.call("HEAD", f"/bot/media/{sha256}", None, support.bearer_headers(seat))[0], 200)
+
+    def test_a_small_text_file_still_goes_through_the_server(self) -> None:
+        seat = self.seats["bot-b"]
+        wanted = {"sha256": "c" * 64, "size": 16, "mime": "text/plain"}
+        status, plan = self.bot(seat, "POST", "/bot/media/plan", wanted)
+        self.assertEqual((status, plan), (200, {"mode": "direct", "url": None, "headers": {}, "expiresIn": 0}))
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        status, _, body = self.call("GET", f"/captain/media/{held['sha256']}", None, COOKIE)
+        self.assertEqual((status, body), (200, b"notes from bot-b\n"))
+
+
+class StorageSettingTests(unittest.TestCase):
+    def test_disk_is_the_default_and_s3_needs_every_setting(self) -> None:
+        media = support.v2_media
+        self.assertIsNone(media.presigner_from({}))
+        self.assertIsNone(media.remote_origin({"QD_MEDIA_BACKEND": "disk"}))
+        self.assertEqual(media.remote_origin(STORAGE), OBJECT_STORE)
+        public = dict(STORAGE, QD_R2_PUBLIC_ENDPOINT="https://media.example.test")
+        self.assertEqual(media.remote_origin(public), "https://media.example.test")
+        broken = [
+            {"QD_MEDIA_BACKEND": "tape"},
+            dict(STORAGE, QD_R2_ENDPOINT="r2.example.test"),
+            dict(STORAGE, QD_R2_ENDPOINT=OBJECT_STORE + "/bucket"),
+            *({name: value for name, value in STORAGE.items() if name != missing} for missing in list(STORAGE)[1:]),
+        ]
+        for settings in broken:
+            with self.subTest(settings=sorted(settings)), self.assertRaises(media.MediaConfigError):
+                media.presigner_from(settings)
 
 
 if __name__ == "__main__":
