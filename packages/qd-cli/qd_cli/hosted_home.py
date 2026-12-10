@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import json
+import os
 import pathlib
 import re
 import urllib.parse
@@ -20,6 +21,7 @@ from qd_cli.home import (
 )
 from qd_cli.httpwire import LINK_ERRORS, HttpBody, HttpCall, Secret, check_origin, http_call, origin_of, read_secret
 from qd_cli.media import blob_size, read_chunks
+from qd_cli.seat_dir import DIR_MODE, FILE_MODE, SeatDir, fsync_dir
 from qd_cli.seat_socket import SeatSocketHome
 from qd_cli.sockline import reject_constant
 from qd_cli.wire import CLIENT_ID, KIND_CARD, KIND_MAIL_ACK, WireConfigError, card_of, hosted_card, hosted_chat
@@ -116,14 +118,38 @@ class BotRoutes:
         return StoredMedia(sha256=sha256, mime=mime, size_bytes=size)
 
 
+class RefusedCopies:
+    def __init__(self, directory: pathlib.Path) -> None:
+        self.directory = directory
+
+    def _marker(self, mail_id: str, email_id: str) -> pathlib.Path:
+        return self.directory / hashlib.sha256(f"{mail_id}\0{email_id}".encode()).hexdigest()
+
+    def add(self, mail_id: str, email_id: str) -> None:
+        self.directory.mkdir(mode=DIR_MODE, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        os.close(os.open(self._marker(mail_id, email_id), flags, FILE_MODE))
+        fsync_dir(self.directory)
+        fsync_dir(self.directory.parent)
+
+    def holds(self, mail_id: str, email_id: str) -> bool:
+        return self._marker(mail_id, email_id).exists()
+
+    def drop(self, mail_id: str, email_id: str) -> None:
+        self._marker(mail_id, email_id).unlink(missing_ok=True)
+
+
 class JmapMail:
-    def __init__(self, session_url: str, key: Secret, captain: str, call: HttpCall = http_call) -> None:
+    def __init__(
+        self, session_url: str, key: Secret, captain: str, refused: RefusedCopies, call: HttpCall = http_call
+    ) -> None:
         check_origin(session_url)
         if ACCOUNT_NAME.fullmatch(captain) is None and ADDRESS.fullmatch(captain) is None:
             raise WireConfigError(f"{CAPTAIN_ENV} must be the Captain's account name or mail address")
         self.session_url = session_url
         self.key = key
         self.captain = captain
+        self.refused = refused
         self.call = call
         self.api_url = ""
         self.account = ""
@@ -211,14 +237,17 @@ class JmapMail:
             raise HomeStoreError("the mail server's answer does not hold the kept message")
         return str(kept[0].get(WORDS_PROPERTY, "")).strip() == words
 
-    def _unsend(self, email_id: object) -> None:
+    def _unsend(self, mail_id: str, stranded: list[str]) -> None:
+        if not stranded:
+            return
         drafts, sent = self.boxes["drafts"], self.boxes["sent"]
         back = {f"mailboxIds/{sent}": None, f"mailboxIds/{drafts}": True, "keywords/$draft": True}
-        updated: object = None
-        if isinstance(email_id, str):
-            [moved] = self._calls(("Email/set", {"update": {email_id: back}}))
-            updated = moved.get("updated")
-        if not isinstance(updated, dict) or email_id not in updated:
+        [moved] = self._calls(("Email/set", {"update": dict.fromkeys(stranded, back)}))
+        updated = moved.get("updated")
+        taken = [email_id for email_id in stranded if isinstance(updated, dict) and email_id in updated]
+        for email_id in taken:
+            self.refused.drop(mail_id, email_id)
+        if len(taken) < len(stranded):
             raise HomeStoreError(
                 "the mail server refused the recipient, and the refused copy could not be moved out of Sent"
             )
@@ -229,8 +258,11 @@ class JmapMail:
         mail_id = message_id(self.bot, key, self.domain)
         words = words_digest(recipient, subject, body)
         kept = self._find("sent", mail_id)
-        if kept:
-            if not self._same_words(kept[0], words):
+        stranded = [email_id for email_id in kept if self.refused.holds(mail_id, email_id)]
+        self._unsend(mail_id, stranded)
+        delivered = [email_id for email_id in kept if email_id not in stranded]
+        if delivered:
+            if not self._same_words(delivered[0], words):
                 raise HomeRefusedError(
                     "the mail server already holds a different message under this id; that message is kept"
                 )
@@ -265,7 +297,10 @@ class JmapMail:
             failure = HomeRefusedError if reason in REFUSED_DRAFTS else HomeStoreError
             raise failure(f"the mail server did not accept the message for delivery: {reason}")
         if created.get("undoStatus") != UNDO_PENDING:
-            self._unsend((member(made, "created", "m") or {}).get("id"))
+            email_id = (member(made, "created", "m") or {}).get("id")
+            if isinstance(email_id, str):
+                self.refused.add(mail_id, email_id)
+                self._unsend(mail_id, [email_id])
             raise HomeStoreError(
                 f"the mail server refused the recipient {recipient} and queued nothing; check {CAPTAIN_ENV}"
             )
@@ -328,12 +363,13 @@ def required(env: Mapping[str, str], name: str, needed_by: str) -> str:
     return configured
 
 
-def rich_home_from(env: Mapping[str, str], seat_id: str) -> RichHome | None:
+def rich_home_from(env: Mapping[str, str], seat: SeatDir) -> RichHome | None:
     url = env.get(HOME_URL_ENV, "")
     if url:
         token = read_secret(pathlib.Path(required(env, TOKEN_FILE_ENV, HOME_URL_ENV)))
         session = required(env, JMAP_URL_ENV, HOME_URL_ENV)
         key = read_secret(pathlib.Path(required(env, JMAP_KEY_FILE_ENV, JMAP_URL_ENV)))
-        return HostedHome(BotRoutes(url, token), JmapMail(session, key, required(env, CAPTAIN_ENV, JMAP_URL_ENV)))
+        captain = required(env, CAPTAIN_ENV, JMAP_URL_ENV)
+        return HostedHome(BotRoutes(url, token), JmapMail(session, key, captain, RefusedCopies(seat.unsent)))
     sock = env.get(HOME_SOCK_ENV, "")
-    return SeatSocketHome(pathlib.Path(sock), seat_id) if sock else None
+    return SeatSocketHome(pathlib.Path(sock), seat.seat_id) if sock else None

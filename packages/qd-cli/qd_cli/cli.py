@@ -68,7 +68,7 @@ def home_of(args: argparse.Namespace, seat: SeatDir) -> HomeStore:
     if any(os.environ.get(name, "") for name in RICH_HOME_ENVS):
         from qd_cli.hosted_home import rich_home_from
 
-        return rich_home_from(os.environ, seat.seat_id) or home_from(os.environ, None)
+        return rich_home_from(os.environ, seat) or home_from(os.environ, None)
     return home_from(os.environ, None)
 
 
@@ -262,6 +262,7 @@ def cmd_card(args: argparse.Namespace) -> int:
         pick=args.pick,
         pick_why=args.pick_why,
         project=args.project,
+        lane=args.lane,
         about=args.about,
         context=args.context,
         categories=tuple(args.category),
@@ -402,6 +403,7 @@ def add_card_command(commands: "argparse._SubParsersAction[argparse.ArgumentPars
     )
     card.add_argument("--title", required=True, help="the ask in one line")
     card.add_argument("--project", required=True, help="the plain project name")
+    card.add_argument("--lane", default="", help="the lane inside the project; default the seat id")
     card.add_argument("--about", required=True, help="one line saying what the project is")
     card.add_argument("--context", required=True, help="where it stands, in 1 to 3 lines")
     card.add_argument("--option", action="append", default=[], metavar="TEXT", help="two to four, lettered A to D")

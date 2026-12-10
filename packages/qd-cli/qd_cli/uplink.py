@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import hashlib
 import http.client
 import json
@@ -109,6 +110,7 @@ OUTCOME_SERVER_REFUSED = "server_refused"
 OUTCOME_UNRECOGNIZED = "unrecognized_reply"
 OUTCOME_FLEET_FAULT = "fleet_fault"
 OUTCOME_PROOF_REFUSED = "proof_refused"
+OUTCOME_QUEUED = "queued"
 LINK_CONNECTED = "connected"
 LINK_DOWN = "down"
 
@@ -162,6 +164,7 @@ class Fleet:
     error: str = ""
     delay: float = 0.0
     retry_at: float = 0.0
+    settling: bool = False
 
     def defer(self, now: float) -> None:
         self.delay = min(BACKOFF_MAX_SECONDS, max(BACKOFF_MIN_SECONDS, self.delay * 2))
@@ -467,6 +470,26 @@ def answer_receipt(command: Command, reply: Mapping[str, object], recorded_at_un
     }
 
 
+class Lane:
+    def __init__(self, lost_link: Callable[[LinkDownError], None]) -> None:
+        self.jobs: queue.SimpleQueue[Callable[[], object] | None] = queue.SimpleQueue()
+        self.lost_link = lost_link
+        self.open = True
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        self.thread.start()
+
+    def work(self) -> None:
+        while (job := self.jobs.get()) is not None and self.open:
+            try:
+                job()
+            except LinkDownError as down:
+                self.lost_link(down)
+
+    def close(self) -> None:
+        self.open = False
+        self.jobs.put(None)
+
+
 class Uplink:
     def __init__(
         self,
@@ -492,6 +515,9 @@ class Uplink:
         self.serial = 0
         self.backoff = BACKOFF_MIN_SECONDS
         self.status_written: tuple[str, int] = ("", 0)
+        self.events: queue.Queue[tuple[int, object]] = queue.Queue()
+        self.lanes: dict[str, Lane] | None = None
+        self.guard = threading.Lock()
 
     def rotate(self) -> None:
         self.session_nonce = self.nonce()
@@ -553,6 +579,10 @@ class Uplink:
             except CommandRejectedError as rejected:
                 self.count(rejected.reason)
                 continue
+            self.keep_fence(fleet, command)
+
+    def keep_fence(self, fleet: Fleet, command: Command) -> None:
+        with self.guard:
             if all(command.request_key != queued.request_key for queued in fleet.fences):
                 fleet.fences.append(command)
 
@@ -564,7 +594,8 @@ class Uplink:
                 return False
             except ServerRefusedError:
                 self.count(OUTCOME_SERVER_REFUSED)
-            fleet.fences.remove(command)
+            with self.guard:
+                fleet.fences.remove(command)
         return True
 
     def push_snapshot(self, fleet: Fleet) -> None:
@@ -585,21 +616,41 @@ class Uplink:
         self.adopt_fences(fleet, ack)
 
     def push_fences(self, fleet: Fleet) -> None:
-        if not fleet.fences or self.clock() < fleet.retry_at:
-            return
-        if self.settle_fences(fleet):
+        try:
+            settled = self.settle_fences(fleet)
+        finally:
+            fleet.settling = False
+        if settled:
             fleet.recover()
         else:
             fleet.defer(self.clock())
 
+    def attempt(self, step: Callable[[Fleet], None], fleet: Fleet) -> None:
+        try:
+            step(fleet)
+        except FLEET_FAULTS as fault:
+            fleet.pushed, fleet.refused = None, f"the fleet could not be synced ({type(fault).__name__})"
+            fleet.defer(self.clock())
+
+    def spread(self, fleet: Fleet, job: Callable[[], str | None]) -> str | None:
+        if self.lanes is None:
+            return job()
+        lane = self.lanes.get(fleet.name)
+        if lane is None:
+            lane = self.lanes[fleet.name] = Lane(self.lost_link)
+        lane.jobs.put(job)
+        return None
+
+    def lost_link(self, down: LinkDownError) -> None:
+        self.events.put((self.serial, down))
+
     def push(self) -> None:
-        for step in (self.push_snapshot, self.push_fences):
-            for fleet in self.fleets.values():
-                try:
-                    step(fleet)
-                except FLEET_FAULTS as fault:
-                    fleet.pushed, fleet.refused = None, f"the fleet could not be synced ({type(fault).__name__})"
-                    fleet.defer(self.clock())
+        for fleet in self.fleets.values():
+            self.attempt(self.push_snapshot, fleet)
+        for fleet in self.fleets.values():
+            if fleet.fences and not fleet.settling and self.clock() >= fleet.retry_at:
+                fleet.settling = True
+                self.spread(fleet, functools.partial(self.attempt, self.push_fences, fleet))
 
     def fleet_of(self, ledger_id: str) -> Fleet:
         for fleet in self.fleets.values():
@@ -649,7 +700,24 @@ class Uplink:
         return OUTCOME_UPLOADED
 
     def count(self, outcome: str) -> None:
-        self.outcomes[outcome] = self.outcomes.get(outcome, 0) + 1
+        with self.guard:
+            self.outcomes[outcome] = self.outcomes.get(outcome, 0) + 1
+
+    def execute(self, fleet: Fleet, command: Command, note: str) -> str:
+        try:
+            outcome = HANDLERS[command.kind](self, fleet, command, note)
+        except CommandRejectedError as rejected:
+            outcome = rejected.reason
+        except ServerRefusedError:
+            outcome = OUTCOME_SERVER_REFUSED
+        except SocketDownError:
+            outcome = OUTCOME_SOCKET_DOWN
+            if command.kind == FENCE:
+                self.keep_fence(fleet, command)
+        except FLEET_FAULTS:
+            outcome = OUTCOME_FLEET_FAULT
+        self.count(outcome)
+        return outcome
 
     def handle(self, raw: object) -> str:
         envelope, note = unwrap(raw)
@@ -659,20 +727,7 @@ class Uplink:
         except CommandRejectedError as rejected:
             self.count(rejected.reason)
             return rejected.reason
-        try:
-            outcome = HANDLERS[command.kind](self, fleet, command, note)
-        except CommandRejectedError as rejected:
-            outcome = rejected.reason
-        except ServerRefusedError:
-            outcome = OUTCOME_SERVER_REFUSED
-        except SocketDownError:
-            outcome = OUTCOME_SOCKET_DOWN
-            if command.kind == FENCE and all(command.request_key != queued.request_key for queued in fleet.fences):
-                fleet.fences.append(command)
-        except FLEET_FAULTS:
-            outcome = OUTCOME_FLEET_FAULT
-        self.count(outcome)
-        return outcome
+        return self.spread(fleet, lambda: self.execute(fleet, command, note)) or OUTCOME_QUEUED
 
     def status(self) -> dict[str, object]:
         fleets = []
@@ -691,13 +746,15 @@ class Uplink:
                     "synced": fleet.pushed == current and not fleet.error and not fleet.refused and not fleet.fences,
                 }
             )
+        with self.guard:
+            outcomes = dict(sorted(self.outcomes.items()))
         return {
             "fleets": fleets,
             "format": STATUS_FORMAT,
             "link": self.link,
             "link_error": self.link_error,
             "machine_uid": self.config.machine_uid,
-            "outcomes": dict(sorted(self.outcomes.items())),
+            "outcomes": outcomes,
             "pid": os.getpid(),
         }
 
@@ -722,50 +779,60 @@ class Uplink:
         fsync_dir(directory)
         self.status_written = (body, now // STATUS_EVERY_SECONDS)
 
-    def attach(self, events: "queue.Queue[tuple[int, object]]") -> CommandStream:
+    def attach(self) -> CommandStream:
         self.serial += 1
         stream = self.server.open_commands()
-        threading.Thread(target=pump, args=(stream, self.serial, events), daemon=True).start()
+        threading.Thread(target=pump, args=(stream, self.serial, self.events), daemon=True).start()
         self.link, self.link_error, self.backoff = LINK_CONNECTED, "", BACKOFF_MIN_SECONDS
         return stream
 
-    def drain(self, events: "queue.Queue[tuple[int, object]]", stop: threading.Event) -> None:
+    def drain(self, stop: threading.Event) -> None:
         deadline = time.monotonic() + self.config.tick_seconds
         while not stop.is_set():
             try:
-                serial, raw = events.get(timeout=max(0.0, deadline - time.monotonic()))
+                serial, raw = self.events.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
                 return
             if serial != self.serial:
                 continue
+            if isinstance(raw, LinkDownError):
+                raise raw
             if raw is STREAM_CLOSED:
                 raise LinkDownError("the command stream closed")
             self.handle(raw)
 
     def session(self, stop: threading.Event) -> None:
         self.rotate()
-        events: queue.Queue[tuple[int, object]] = queue.Queue()
-        stream = self.attach(events)
+        stream = self.attach()
         try:
             while not stop.is_set():
                 if self.scan():
                     stream.close()
-                    stream = self.attach(events)
+                    stream = self.attach()
                 self.push()
                 self.publish_status()
-                self.drain(events, stop)
+                self.drain(stop)
         finally:
             stream.close()
 
     def run(self, stop: threading.Event) -> None:
-        while not stop.is_set():
-            try:
-                self.session(stop)
-            except LinkDownError as down:
-                self.link, self.link_error = LINK_DOWN, str(down)
-                self.publish_status()
-                stop.wait(self.backoff)
-                self.backoff = min(self.backoff * 2, BACKOFF_MAX_SECONDS)
+        lanes: dict[str, Lane] = {}
+        self.lanes = lanes
+        try:
+            while not stop.is_set():
+                try:
+                    self.session(stop)
+                except LinkDownError as down:
+                    self.link, self.link_error = LINK_DOWN, str(down)
+                    self.publish_status()
+                    stop.wait(self.backoff)
+                    self.backoff = min(self.backoff * 2, BACKOFF_MAX_SECONDS)
+        finally:
+            self.lanes = None
+            for lane in lanes.values():
+                lane.close()
+            for lane in lanes.values():
+                lane.thread.join()
         self.link = LINK_DOWN
         self.publish_status()
 

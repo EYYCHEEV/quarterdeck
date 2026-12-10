@@ -32,6 +32,7 @@ class FlushResult:
     refusals: tuple[tuple[str, str], ...]
     pending: int
     reachable: bool
+    settled: bool
 
     @property
     def refused(self) -> tuple[str, ...]:
@@ -190,10 +191,16 @@ def flush(seat: SeatDir, journal: Journal, home: HomeStore) -> FlushResult:
             down.append(str(error))
             raise
 
-    flush_outbox(seat, journal, send)
+    complete = flush_outbox(seat, journal, send)
     drained = Drained(reachable=not down)
     if drained.reachable and isinstance(home, RichHome):
         drained = drain(seat, journal, home)
     with seat.mutex():
         pending = tidy(seat) + len(seat.list_outbox().items)
-    return FlushResult(sent=drained.sent, refusals=drained.refusals, pending=pending, reachable=drained.reachable)
+    return FlushResult(
+        sent=drained.sent,
+        refusals=drained.refusals,
+        pending=pending,
+        reachable=drained.reachable,
+        settled=complete and drained.settled,
+    )

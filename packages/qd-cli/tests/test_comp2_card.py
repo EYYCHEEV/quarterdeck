@@ -37,6 +37,7 @@ SAMPLE_CARD = {
     "context": CONTEXT,
     "door": "two-way",
     "id": "bot-a-7",
+    "lane": SEAT,
     "options": [
         {"label": "A. Ship it now", "pick": True},
         {"label": "B. Hold it for review", "pick": False},
@@ -132,6 +133,17 @@ class CardShapeTest(CardCase):
         self.assertEqual(self.sent_card(), {**SAMPLE_CARD, "note": note.rstrip()})
         self.ask(note="  \n", number=8)
         self.assertNotIn("note", self.sent_card())
+
+    def test_the_lane_is_the_seat_unless_one_is_named(self) -> None:
+        self.ask(lane=" Launch ")
+        self.assertEqual(self.sent_card()["lane"], "Launch")
+        self.ask(lane="  ", number=8)
+        self.assertEqual(self.sent_card()["lane"], SEAT)
+
+    def test_a_card_names_everything_the_captains_card_list_files_it_under(self) -> None:
+        self.ask()
+        filed_under = [self.sent_card().get(field) for field in ("id", "project", "lane", "title")]
+        self.assertEqual(filed_under, ["bot-a-7", "Door service", SEAT, TITLE])
 
     def test_two_to_four_options_are_lettered_in_order_with_exactly_one_pick(self) -> None:
         for count, pick in ((2, "B"), (3, "C"), (4, "D")):
@@ -281,6 +293,7 @@ class CardRuleTest(CardCase):
             "wide title": ({"title": "\U0001f600" * 36}, "the title is longer than 70 characters"),
             "empty project": ({"project": ""}, f"the project {ONE_LINE}"),
             "two-line project": ({"project": "Door\nservice"}, f"the project {ONE_LINE}"),
+            "two-line lane": ({"lane": "Launch\nReview"}, f"the lane {ONE_LINE}"),
             "empty about": ({"about": " "}, f"the about {ONE_LINE}"),
             "two-line about": ({"about": "The door.\nThe shop."}, f"the about {ONE_LINE}"),
             "long about": ({"about": "x" * 201}, "the about line is longer than 200 characters"),
@@ -314,7 +327,7 @@ class CardRuleTest(CardCase):
 
     def test_hidden_or_direction_changing_characters_never_reach_the_captain(self) -> None:
         for mark in MARKS:
-            for field in ("title", "project", "about", "context", "pick_why", "note"):
+            for field in ("title", "project", "lane", "about", "context", "pick_why", "note"):
                 with self.subTest(mark=ascii(mark), field=field):
                     self.assertNotEqual(self.refusal(**{field: f"Ship the{mark}door fix"}), "")
             with self.subTest(mark=ascii(mark), field="options"):
@@ -354,7 +367,7 @@ class CardCheckerTest(CardCase):
             "encoded run": "Zq7" * 14,
         }
         for name, sample in samples.items():
-            for field in ("title", "project", "about", "context", "pick_why", "note"):
+            for field in ("title", "project", "lane", "about", "context", "pick_why", "note"):
                 with self.subTest(name=name, field=field):
                     self.assertIn(GUARDED, self.refusal(**{field: f"Use {sample} here"}))
             with self.subTest(name=name, field="options"):
@@ -523,11 +536,16 @@ class CardDeliveryTest(CardCase):
 
 class CardCommandTest(CardCase):
     def test_a_card_the_home_accepts_exits_zero_with_its_id(self) -> None:
-        ran = self.qd("card", *COMMAND, "The fix passed 99 of 99 tests.")
+        ran = self.qd("card", *COMMAND, "--lane", "Launch", "The fix passed 99 of 99 tests.")
         self.assertEqual((ran.code, ran.out), (0, {"card_id": "bot-a-7", "flushed": True}))
         self.assertEqual(
             self.sent_card(),
-            {**SAMPLE_CARD, "note": "The fix passed 99 of 99 tests.", "options": SAMPLE_CARD["options"][:2]},
+            {
+                **SAMPLE_CARD,
+                "lane": "Launch",
+                "note": "The fix passed 99 of 99 tests.",
+                "options": SAMPLE_CARD["options"][:2],
+            },
         )
 
     def test_a_card_the_home_refuses_exits_two_and_prints_no_id(self) -> None:

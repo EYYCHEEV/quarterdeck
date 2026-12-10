@@ -49,7 +49,7 @@ from qd_cli.card_cmd import CardRequest, create_card
 from qd_cli.contracts import canonical_json
 from qd_cli.envelope import chat_envelope, envelope_from, receipt_envelope, reply_envelope
 from qd_cli.home import HomeDeferredError, HomeRefusedError, HomeStoreError, RichHome, StoredMedia
-from qd_cli.hosted_home import BotRoutes, HostedHome, JmapMail, judge, rich_home_from
+from qd_cli.hosted_home import BotRoutes, HostedHome, JmapMail, RefusedCopies, judge, rich_home_from
 from qd_cli.httpwire import Secret, check_origin, read_secret
 from qd_cli.journal import ANSWER, REPLY
 from qd_cli.procinfo import process_start_time, system_table
@@ -170,6 +170,7 @@ def card_item(card_id: str = "bot-a-7") -> Json:
         "context": CARD_CONTEXT,
         "door": "two-way",
         "id": card_id,
+        "lane": SEAT,
         "options": [{"label": "A. Ship it now", "pick": True}, {"label": "B. Wait for the review", "pick": False}],
         "pick_why": CARD_WHY,
         "project": "Workstation",
@@ -549,7 +550,7 @@ class HttpWireTest(WireCase):
             with self.subTest(url=url):
                 self.assertEqual(check_origin(url).hostname, host)
                 self.assertEqual(BotRoutes(url + "/", secret).base_url, url)
-                self.assertEqual(JmapMail(url, secret, "captain").session_url, url)
+                self.assertEqual(JmapMail(url, secret, "captain", RefusedCopies(self.seat.unsent)).session_url, url)
         refused = (
             "http://example.test",
             "http://127.0.0.1.example.test",
@@ -570,7 +571,7 @@ class HttpWireTest(WireCase):
                 with self.assertRaises(WireConfigError):
                     BotRoutes(url, secret)
                 with self.assertRaises(WireConfigError):
-                    JmapMail(url, secret, "captain")
+                    JmapMail(url, secret, "captain", RefusedCopies(self.seat.unsent))
 
 
 class BotRoutesTest(WireCase):
@@ -644,13 +645,15 @@ class BotRoutesTest(WireCase):
             self.assertIs(type(failure.exception), HomeStoreError)
 
 
-class JmapMailTest(unittest.TestCase):
+class JmapMailTest(WireCase):
     def setUp(self) -> None:
+        super().setUp()
         self.jmap = FakeJmap()
         self.mail = self.mail_to("captain")
 
     def mail_to(self, captain: str, jmap: FakeJmap | None = None) -> JmapMail:
-        return JmapMail(SESSION_URL, Secret(MAIL_KEY), captain, jmap or self.jmap)
+        refused = RefusedCopies(self.seat.unsent)
+        return JmapMail(SESSION_URL, Secret(MAIL_KEY), captain, refused, jmap or self.jmap)
 
     def stays_queued(self, item: Json | None = None) -> None:
         with self.assertRaises(HomeStoreError) as failure:
@@ -726,7 +729,23 @@ class JmapMailTest(unittest.TestCase):
         self.jmap.undo_status = "final"
         self.jmap.frozen = True
         self.stays_queued()
-        self.assertEqual(self.jmap.delivered, [])
+        self.stays_queued()
+        self.assertEqual((self.jmap.delivered, self.jmap.made), ([], 1))
+
+    def test_a_refused_copy_stranded_in_sent_is_taken_back_and_never_counts_as_delivered(self) -> None:
+        for fault in ("notUpdated", "HTTP 503", "dropped"):
+            with self.subTest(fault=fault):
+                jmap = FakeJmap(mailboxes=())
+                jmap.take_back_faults = [fault]
+                for stranded in (["made-1"], []):
+                    with self.assertRaises(HomeStoreError) as failure:
+                        self.mail_to("captain", jmap).chat(stored_reply())
+                    self.assertNotIsInstance(failure.exception, HomeRefusedError)
+                    self.assertEqual((jmap.delivered, jmap.held_in("sent")), ([], stranded))
+                jmap.mailboxes = {"captain"}
+                self.mail_to("captain", jmap).chat(stored_reply())
+                self.mail_to("captain", jmap).chat(stored_reply())
+                self.assertEqual((jmap.subjects(), jmap.held_in("sent"), jmap.made), (["CHAT: bot-a"], ["made-3"], 3))
 
     def test_server_trouble_is_transient_and_only_a_bad_message_is_permanent(self) -> None:
         for method in ("Identity/get", "Mailbox/get", "Email/query", "Email/set", "EmailSubmission/set"):
@@ -780,6 +799,7 @@ class JmapMailTest(unittest.TestCase):
                 "context": CARD_CONTEXT,
                 "door": "two-way",
                 "id": "bot-a-7",
+                "lane": "bot-a",
                 "options": [
                     {"label": "A. Ship it now", "pick": True},
                     {"label": "B. Wait for the review", "pick": False},
@@ -882,11 +902,11 @@ class SelectionTest(WireCase):
         }
 
     def test_the_home_url_selects_hosted_the_socket_selects_local_and_neither_selects_nothing(self) -> None:
-        self.assertIsNone(rich_home_from({"HOME": str(self.tmp), "QD_HOME_DIR": str(self.tmp)}, SEAT))
-        local = rich_home_from({"QD_HOME_SOCK": str(self.tmp / "seat.sock")}, SEAT)
+        self.assertIsNone(rich_home_from({"HOME": str(self.tmp), "QD_HOME_DIR": str(self.tmp)}, self.seat))
+        local = rich_home_from({"QD_HOME_SOCK": str(self.tmp / "seat.sock")}, self.seat)
         assert isinstance(local, SeatSocketHome)
         self.assertEqual((local.path, local.seat_id), (self.tmp / "seat.sock", SEAT))
-        hosted = rich_home_from({**self.hosted_env(), "QD_HOME_SOCK": str(self.tmp / "seat.sock")}, SEAT)
+        hosted = rich_home_from({**self.hosted_env(), "QD_HOME_SOCK": str(self.tmp / "seat.sock")}, self.seat)
         self.assertIsInstance(hosted, HostedHome)
         self.assertIsInstance(hosted, RichHome)
 
@@ -897,17 +917,17 @@ class SelectionTest(WireCase):
                 if value is not None:
                     env[name] = value
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(WireConfigError, name):
-                    rich_home_from(env, SEAT)
+                    rich_home_from(env, self.seat)
         for captain in MALFORMED_CAPTAINS:
             with self.subTest(captain=captain), self.assertRaisesRegex(WireConfigError, "QD_CAPTAIN"):
-                rich_home_from({**self.hosted_env(), "QD_CAPTAIN": captain}, SEAT)
+                rich_home_from({**self.hosted_env(), "QD_CAPTAIN": captain}, self.seat)
         for name in ("QD_HOME_URL", "QD_JMAP_SESSION_URL"):
             with self.subTest(plain_http=name), self.assertRaises(WireConfigError):
-                rich_home_from({**self.hosted_env(), name: "http://example.test/jmap/session"}, SEAT)
+                rich_home_from({**self.hosted_env(), name: "http://example.test/jmap/session"}, self.seat)
         for name in ("QD_BOT_TOKEN_FILE", "QD_JMAP_KEY_FILE"):
             loose = str(self.file("loose.key", b"value-for-tests\n", 0o644))
             with self.subTest(loose=name), self.assertRaises(WireConfigError) as failure:
-                rich_home_from({**self.hosted_env(), name: loose}, SEAT)
+                rich_home_from({**self.hosted_env(), name: loose}, self.seat)
             self.assertNotIn("value-for-tests", str(failure.exception))
 
 
@@ -1272,6 +1292,35 @@ class CliHostedTest(CliCase):
             (self.queued_ids(), self.journaled(ANSWER), self.ok("owed")), ([], [["m1", "c1"]], {"owed": []})
         )
 
+    def test_a_refused_copy_left_in_sent_never_settles_the_reply(self) -> None:
+        self.chat("m1")
+        self.env["QD_CAPTAIN"] = "nobody"
+        self.jmap.take_back_faults = ["HTTP 503"]
+        argv = ("reply", "On it.", "--to", "m1", "--client-id", "c1")
+        self.assertFalse(self.ok(*argv)["flushed"])
+        self.assertEqual(self.jmap.held_in("sent"), ["made-1"])
+        self.assertFalse(self.ok(*argv)["flushed"])
+        self.assertEqual((self.jmap.delivered, self.jmap.held_in("sent")), ([], []))
+        self.assertEqual(
+            (self.queued_ids(), self.journaled(ANSWER), self.ok("owed")), (["reply-c1"], [], {"owed": ["m1"]})
+        )
+        self.env["QD_CAPTAIN"] = "captain"
+        self.assertEqual(self.ok("inbox")["outbox"]["sent"], ["reply-c1"])
+        self.assertEqual([mail["to"] for mail in self.jmap.delivered], [[{"email": f"captain@{DOMAIN}"}]])
+        self.assertEqual(
+            (self.queued_ids(), self.journaled(ANSWER), self.ok("owed")), ([], [["m1", "c1"]], {"owed": []})
+        )
+
+    def test_a_hosted_card_names_the_lane_the_captains_card_list_files_it_under(self) -> None:
+        self.assertTrue(self.ok(*card_argv())["flushed"])
+        self.assertEqual(self.jmap.words()["lane"], SEAT)
+        self.assertTrue(self.ok(*card_argv(number="8"), "--lane", "Launch")["flushed"])
+        words = self.jmap.words()
+        self.assertEqual(
+            [words[field] for field in ("id", "project", "lane", "title")],
+            ["bot-a-8", "Workstation", "Launch", CARD_TITLE],
+        )
+
     def test_a_missing_or_malformed_captain_is_refused_before_anything_is_kept_or_sent(self) -> None:
         self.chat("m1")
         for captain in ("", *MALFORMED_CAPTAINS):
@@ -1385,6 +1434,7 @@ class CliHostedTest(CliCase):
                 "context": context,
                 "door": "one-way",
                 "id": "bot-a-12",
+                "lane": "bot-a",
                 "note": "The longer story.",
                 "options": [
                     {"label": "A. Ship it now", "pick": False},

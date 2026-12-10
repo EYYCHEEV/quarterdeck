@@ -20,12 +20,13 @@ One directory per seat, `~/.quarterdeck/seats/<seat_id>/` by default, mode `0700
 | `grace` | Present during a planned restart |
 | `arm_failed` | Present when the agent was asked to start the waiter and did not |
 
-Two more folders appear beside these the first time a seat talks to a home store that can refuse a send (the local seat socket or the hosted store). They are not part of `seat-dir/1`, and nothing but `qd` reads them:
+More folders appear beside these the first time a seat talks to a home store that can refuse a send (the local seat socket or the hosted store). They are not part of `seat-dir/1`, and nothing but `qd` reads them:
 
 | Entry | What it holds |
 |---|---|
 | `queue/` | Replies with quotes or attachments, cards and mail acknowledgements that wait for the home store, plus the attachment bytes as `<sha256>.blob` |
 | `refused/` | Items the home store refused for good. A refused reply answers nothing: the Captain message stays owed |
+| `unsent/` | Hosted store only: one empty marker per mail copy the mail server took into Sent and then refused to deliver. A marked copy never counts as delivered; the next send moves it out of Sent and mails the reply again |
 
 A reply in `queue/` writes its `reply` and `answer` journal lines only when the home store accepts it. A reply saved with no such home store goes to `outbox/` and is journaled at once, as before.
 
@@ -62,8 +63,8 @@ The home store is picked in this order: `--home-dir` or `QD_HOME_DIR`, then `QD_
 | `qd owed` | Lists Captain messages that still have no reply |
 | `qd inbox [--tier A\|B\|C]` | Lists what still waits and sends what is queued. Tiers `B` and `C` also pull new Captain messages and queue their `delivered` receipts |
 | `qd ack <mail-id>` | Marks one bot-to-bot mail handled in the hosted store |
-| `qd card --title … --option … --option … --pick A …` | Asks the Captain a lettered question as a `card/1` card with the id `<seat>-<n>` |
-| `qd uplink run` | Sends each fleet's `fleet-1.json` to the hosted store and passes the Captain's signed answers to that fleet's `sfleet` socket. `QD_UPLINK_SERVER`, `QD_UPLINK_TOKEN_FILE`, `QD_MACHINE_UID`, `QD_UPLINK_STATE_DIR` and `SFLEET_HOME` stand in for its flags |
+| `qd card --title … --option … --option … --pick A …` | Asks the Captain a lettered question as a `card/1` card with the id `<seat>-<n>`. `--lane` names the lane the card is filed under inside its project; without it the lane is the seat id |
+| `qd uplink run` | Sends each fleet's `fleet-1.json` to the hosted store and passes the Captain's signed answers to that fleet's `sfleet` socket. Each fleet's answers run in the order they arrived on that fleet's own thread, so a fleet whose socket hangs delays no other fleet. `QD_UPLINK_SERVER`, `QD_UPLINK_TOKEN_FILE`, `QD_MACHINE_UID`, `QD_UPLINK_STATE_DIR` and `SFLEET_HOME` stand in for its flags |
 | `qd uplink status` | Prints the running uplink's last status; exits `1` when none runs |
 | `qd contracts verify` | Checks the contract files against `SHA256SUMS` and their golden vectors |
 

@@ -344,7 +344,7 @@ class SessionTest(UplinkCase):
                     {"command": self.resolve("rk-3"), "note": ""},
                 ):
                     self.server.streams[0].items.put(raw)
-            return self.server.receipt_seen.is_set()
+            return sum(self.uplink.status()["outcomes"].values()) >= 3
 
         self.run_until(feed)
         self.assertEqual(self.server.receipt_states(), [("rk-3", "applied")])
@@ -1597,6 +1597,103 @@ class FleetSocketTest(UplinkCase):
         self.assertLess(time.monotonic() - started, 2.0)
         release.set()
         self.assertEqual(self.uplink.handle(self.resolve("rk-2", self.doc_b)), "applied")
+
+
+class LaneTest(UplinkCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+
+    def stop_the_main_fleet(self) -> None:
+        def stopped(_request: dict[str, object]) -> bytes:
+            self.release.wait(60)
+            return b""
+
+        self.uplink.sockets = sockline.call
+        for root, answer in ((self.root_a, stopped), (self.root_b, writer)):
+            self.addCleanup(LineSocketServer(root / "s.sock", answer).close)
+
+    def healthy_receipt_after(self, stuck: int) -> float:
+        frames = [{"command": self.resolve(f"rk-stuck-{number}"), "note": ""} for number in range(stuck)]
+        frames.append({"command": self.resolve("rk-healthy", self.doc_b), "note": ""})
+        stop = threading.Event()
+        worker = threading.Thread(target=self.uplink.run, args=(stop,), daemon=True)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10.0
+            while len(self.server.snapshot_events()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            started = time.monotonic()
+            for frame in frames:
+                self.server.streams[0].items.put(frame)
+            self.assertTrue(self.server.receipt_seen.wait(10.0))
+            elapsed = time.monotonic() - started
+            self.assertEqual(self.server.receipt_states(), [("rk-healthy", "applied")])
+            self.assertNotIn("socket_down", self.uplink.status()["outcomes"])
+        finally:
+            self.release.set()
+            stop.set()
+            worker.join(10.0)
+        self.assertFalse(worker.is_alive())
+        return elapsed
+
+    def test_one_answer_for_a_stopped_fleet_never_delays_its_healthy_sibling(self) -> None:
+        self.stop_the_main_fleet()
+        self.assertLess(self.healthy_receipt_after(stuck=1), 1.0)
+
+    def test_seven_answers_for_a_stopped_fleet_never_delay_its_healthy_sibling(self) -> None:
+        self.stop_the_main_fleet()
+        self.assertLess(self.healthy_receipt_after(stuck=7), 1.5)
+
+    def test_a_fence_waiting_on_a_stopped_fleet_never_delays_its_healthy_sibling(self) -> None:
+        self.stop_the_main_fleet()
+        self.server.fences = {LEDGER_A: [self.fence("rk-old")]}
+        self.assertLess(self.healthy_receipt_after(stuck=0), 1.0)
+        self.assertEqual(self.fleets()["main"]["pending_fences"], 1)
+
+    def test_answers_for_one_ledger_run_in_the_order_they_arrived(self) -> None:
+        fed: list[bool] = []
+
+        def feed() -> bool:
+            if self.server.streams and len(self.server.snapshot_events()) >= 2 and not fed:
+                fed.append(True)
+                for number in range(6):
+                    for label, document in (("a", self.doc_a), ("b", self.doc_b)):
+                        command = self.resolve(f"rk-{label}{number}", document)
+                        self.server.streams[0].items.put({"command": command, "note": ""})
+            return len(self.server.receipts) >= 12
+
+        self.run_until(feed)
+        for label, fleet in (("a", "main"), ("b", "side")):
+            keys = [f"rk-{label}{number}" for number in range(6)]
+            self.assertEqual([key for key, _ in self.server.receipt_states() if key in keys], keys)
+            self.assertEqual([call["request_key"] for name, call in self.sockets.calls if name == fleet], keys)
+
+    def test_a_link_lost_while_a_lane_reports_restarts_the_session(self) -> None:
+        lost: list[object] = []
+        fed: list[bool] = []
+        report = self.server.post_answer_receipt
+
+        def lose_once(receipt: Mapping[str, object]) -> None:
+            if not lost:
+                lost.append(receipt["request_key"])
+                raise LinkDownError("the server is not reachable")
+            report(receipt)
+
+        def feed() -> bool:
+            if self.server.streams and len(self.server.snapshot_events()) >= 2 and not fed:
+                fed.append(True)
+                self.server.streams[0].items.put({"command": self.resolve("rk-1"), "note": ""})
+            return len(self.server.nonces()) >= 2
+
+        with (
+            mock.patch.object(self.server, "post_answer_receipt", lose_once),
+            mock.patch.object(uplink, "BACKOFF_MIN_SECONDS", 0.01),
+        ):
+            self.uplink.backoff = 0.01
+            self.run_until(feed)
+        self.assertEqual((lost, self.server.receipts), (["rk-1"], []))
 
 
 class ConfidentialityTest(UplinkCase):

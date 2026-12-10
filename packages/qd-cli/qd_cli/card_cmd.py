@@ -73,6 +73,7 @@ class CardRequest:
     about: str
     context: str
     categories: tuple[str, ...]
+    lane: str = ""
     door: str = DOOR_TWO_WAY
     note: str = ""
     client_id: str | None = None
@@ -133,7 +134,7 @@ def card_id_for(seat_id: str, client_id: str, number: int | None) -> str:
     return card_id
 
 
-def build_card(card_id: str, request: CardRequest) -> dict[str, object]:
+def build_card(card_id: str, request: CardRequest, lane: str) -> dict[str, object]:
     options = [
         {"label": f"{letter}. {' '.join(text.split())}", "pick": letter == request.pick}
         for letter, text in zip(LETTERS, request.options, strict=False)
@@ -144,6 +145,7 @@ def build_card(card_id: str, request: CardRequest) -> dict[str, object]:
         "context": request.context.strip(),
         "door": request.door,
         "id": card_id,
+        "lane": lane,
         "options": options,
         "pick_why": request.pick_why.strip(),
         "project": request.project.strip(),
@@ -157,9 +159,10 @@ def build_card(card_id: str, request: CardRequest) -> dict[str, object]:
 def text_problems(request: CardRequest, card: dict[str, object]) -> list[str]:
     title, about, context = str(card["title"]), str(card["about"]), str(card["context"])
     project, pick_why, note = str(card["project"]), str(card["pick_why"]), str(card.get("note", ""))
+    lane = str(card["lane"])
     labels = [f"{letter}. {' '.join(text.split())}" for letter, text in zip(LETTERS, request.options, strict=False)]
     problems = []
-    for name, text in (("title", title), ("project", project), ("about", about)):
+    for name, text in (("title", title), ("project", project), ("lane", lane), ("about", about)):
         if not text or "\n" in text or "\r" in text:
             problems.append(f"the {name} must be one non-empty line")
     if units(title) > TITLE_UNITS:
@@ -175,11 +178,11 @@ def text_problems(request: CardRequest, card: dict[str, object]) -> list[str]:
     if widest_note_picture(note) > NOTE_ART_COLUMNS:
         problems.append(f"a picture in the note is wider than {NOTE_ART_COLUMNS} columns")
     face = [title, about, context, pick_why, *labels]
-    if any(unsafe_marks(text) for text in (title, project, about, *labels)) or any(
+    if any(unsafe_marks(text) for text in (title, project, lane, about, *labels)) or any(
         unsafe_marks(text, multiline=True) for text in (context, pick_why, note)
     ):
         problems.append("the card holds hidden, control or direction-changing characters")
-    if any(guarded(text) for text in (*face, project, note)):
+    if any(guarded(text) for text in (*face, project, lane, note)):
         problems.append("the card holds text that looks like an address or a key")
     if any(LONG_DASH.search(text) for text in face):
         problems.append("the card face holds a long dash; use a comma or a full stop")
@@ -215,7 +218,7 @@ def create_card(seat: SeatDir, journal: Journal, home: RichHome, request: CardRe
     if CLIENT_ID.fullmatch(client_id) is None:
         raise CardError(CLIENT_ID_RULE)
     card_id = card_id_for(seat.seat_id, client_id, request.number)
-    card = build_card(card_id, request)
+    card = build_card(card_id, request, request.lane.strip() or seat.seat_id)
     problems = card_problems(request, card)
     if problems:
         raise CardError("; ".join(problems))

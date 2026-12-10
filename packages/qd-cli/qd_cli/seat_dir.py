@@ -210,6 +210,7 @@ class SeatDir:
         self.outbox = path / "outbox"
         self.queue = path / "queue"
         self.refused = path / "refused"
+        self.unsent = path / "unsent"
         self.journal_path = path / "journal"
         self.lock_path = path / LOCK_NAME
         self._mutex_depth = 0

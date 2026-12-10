@@ -31,14 +31,16 @@ from comp2_support import (
 import chaos
 from qd_cli import media
 from qd_cli.delivery import flush_outbox
-from qd_cli.envelope import KIND_REPLY, reply_digest
+from qd_cli.envelope import KIND_REPLY, STATE_READ, receipt_envelope, reply_digest
 from qd_cli.fsutil import sha256_hex
 from qd_cli.home import StoredMedia
 from qd_cli.journal import ANSWER, DONE, READ, REPLY
+from qd_cli.procinfo import Owner
 from qd_cli.reply import mark_read
 from qd_cli.reply_cmd import MAX_ENVELOPE_BYTES, ReplyError, ReplyRequest, ReplyResult, mermaid_problems, reply
 from qd_cli.seat_dir import SeatDir, SeatError
 from qd_cli.sendq import FlushResult, flush
+from qd_cli.waiter import Arm, Waiter
 from qd_cli.wire import MAX_ANSWERS, MAX_ATTACHMENTS, MAX_BODY_CHARS, MAX_NAME_CHARS, MAX_QUOTE_CHARS
 
 DIGEST = reply_digest("On it.", SEAT)
@@ -1085,6 +1087,39 @@ class MermaidTest(unittest.TestCase):
             ):
                 with self.subTest(word=word, body=body):
                     self.assertEqual(mermaid_problems(body), [f"mermaid block 1 uses a {HANDLER}"])
+
+
+class WaiterQueueTest(ReplyCase):
+    def armed(self) -> Waiter:
+        world = self.world
+        world.home = self.home
+        world.seat.bump_gen()
+        world.seat.write_owner(Owner(world.runtime_pid, world.runtime_start, "agy"))
+        self.addCleanup(world.release_waiters)
+        waiter = world.waiter()
+        self.assertIs(waiter.acquire(), Arm.ARMED)
+        return waiter
+
+    def test_a_receipt_the_home_sets_aside_never_holds_back_a_queued_reply(self) -> None:
+        waiter = self.armed()
+        self.offered(chat("m1"))
+        self.queue_while_down("c1", to=("m1",))
+        self.seat.publish_outbox(receipt_envelope(STATE_READ, "m9", SEAT, 1, NOW))
+        self.home.deferring = {"receipt-read-m9"}
+        waiter.pump_home(self.world.clock.now)
+        self.assertEqual(self.home.calls, ["send:reply-c1"])
+        self.assertEqual((self.queued(), self.owed(), self.lines(ANSWER)), ([], [], ["answer 1 m1 c1"]))
+        self.assertEqual([item["id"] for item in self.outbox()], ["receipt-read-m9"])
+
+    def test_the_bytes_of_a_reply_the_home_refuses_are_dropped_by_the_waiter(self) -> None:
+        waiter = self.armed()
+        self.offered(chat("m1"))
+        self.home.down = True
+        self.send(ReplyRequest(body="See the file.", client_id="c1", attachments=(self.attachment("shot.png", PNG),)))
+        self.home.down = False
+        self.home.refusing = {KIND_REPLY}
+        waiter.pump_home(self.world.clock.now)
+        self.assertEqual((self.names(self.seat.queue), self.refused_ids(), self.owed()), ([], ["reply-c1"], ["m1"]))
 
 
 class ReplyCommandTest(ReplyCase):

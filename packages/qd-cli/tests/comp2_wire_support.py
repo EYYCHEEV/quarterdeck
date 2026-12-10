@@ -398,6 +398,7 @@ class FakeJmap:
         self.submission_refusal: str | None = None
         self.undo_status: object = None
         self.frozen = False
+        self.take_back_faults: list[str] = []
         self.lost: set[str] = set()
         self.swapped: dict[str, object] = {}
         self.raw: bytes | None = None
@@ -421,11 +422,27 @@ class FakeJmap:
             return 200, self.raw
         assert isinstance(body, bytes)
         calls = json.loads(body)["methodCalls"]
+        fault = self.take_back_faults.pop(0) if self.take_back_faults and self.takes_back(calls) else ""
+        if fault == "HTTP 503":
+            return 503, b""
+        if fault == "dropped":
+            raise ConnectionResetError("the link dropped before the copy was taken back")
+        if fault == "notUpdated":
+            [[name, args, tag]] = calls
+            refused = {email_id: {"type": "serverFail"} for email_id in args["update"]}
+            return 200, json.dumps({"methodResponses": [[name, {"notUpdated": refused}, tag]]}).encode("utf-8")
         answers = [self.respond(name, args, tag) for name, args, tag in calls]
         if self.lost.intersection(name for name, _, _ in calls):
             self.lost.clear()
             raise ConnectionResetError("the answer was lost on the way back")
         return 200, json.dumps({"methodResponses": answers}).encode("utf-8")
+
+    @staticmethod
+    def takes_back(calls: list[list[Any]]) -> bool:
+        return any(
+            name == "Email/set" and any("keywords/$draft" in patch for patch in args.get("update", {}).values())
+            for name, args, _ in calls
+        )
 
     def respond(self, name: str, args: Json, tag: str) -> list[object]:
         if name in self.method_errors:
