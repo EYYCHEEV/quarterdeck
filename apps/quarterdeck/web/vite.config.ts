@@ -19,7 +19,21 @@ function pinnedChrome(): string {
 const browserProject = () => ({
   extends: true,
   optimizeDeps: {
-    include: ["zustand", "zustand/vanilla", "vite-plus/test/browser"],
+    include: [
+      "react",
+      "react-dom",
+      "react-dom/client",
+      "react/jsx-runtime",
+      "react/jsx-dev-runtime",
+      "react/compiler-runtime",
+      "@effect/atom-react",
+      "@tanstack/react-router",
+      "effect/reactivity/Atom",
+      "effect/reactivity/AtomRegistry",
+      "zustand",
+      "zustand/vanilla",
+      "vite-plus/test/browser",
+    ],
   },
   test: {
     name: "browser",

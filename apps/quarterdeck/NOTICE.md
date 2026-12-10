@@ -9,7 +9,9 @@ No T3 Code file is copied whole. The files below were written by reading the T3 
 | `vite.config.ts`, `web/vite.config.ts` | `vite.config.ts`, `apps/web/vite.config.ts` | Test projects, the browser test project, the build plugins. |
 | `tools/t3-versions.txt` | `pnpm-lock.yaml` | Every package name, version and sha512 in it, one a line. `tools/check-versions.mjs list` makes it. Its first line names the commit and the sha256 of the lockfile it was made from. |
 
-The look comes from the locked design pack fdp-sys-2, not from T3 Code. The files `web/src/styles/tokens.css` and `web/src/styles/app.css` and the fonts under `web/fonts/` are copied from that pack.
+The look comes from the locked design pack fdp-sys-2, not from T3 Code. `web/src/styles/tokens.css` keeps that pack's tokens and adds the Warm-Paper light set beside them. The fonts under `web/fonts/` are copied from that pack. `web/src/styles/app.css` is written for this app on those tokens.
+
+No code from T3 Code or from Infinitary is in `packages/`, `standin/` or `web/src/`. The chat, docket, and stand-in code there was written for this app.
 
 ## Fonts
 

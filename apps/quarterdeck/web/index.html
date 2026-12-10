@@ -3,7 +3,28 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#05090d" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <title>Quarterdeck</title>
+    <script>
+      (function () {
+        var key = "quarterdeck.theme.v1";
+        var known = function (value) {
+          return value === "light" || value === "dark" || value === "system" ? value : null;
+        };
+        var theme = "system";
+        try {
+          theme = known(localStorage.getItem(key)) || "system";
+        } catch (error) {
+          theme = "system";
+        }
+        var light =
+          theme === "light" || (theme === "system" && matchMedia("(prefers-color-scheme: light)").matches);
+        document.documentElement.dataset.look = light ? "light" : "dark";
+        var tint = document.querySelector('meta[name="theme-color"]');
+        if (tint !== null) tint.setAttribute("content", light ? "#f7f4ed" : "#05090d");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
