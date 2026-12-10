@@ -1,17 +1,25 @@
-import type { ClipboardEvent } from "react";
+import { enterAction, hasOpenFence } from "@quarterdeck/client-runtime";
+import type { Quote } from "@quarterdeck/contracts";
+import type { ClipboardEvent, FormEvent, KeyboardEvent } from "react";
 
 import { type DraftStore, useDraft } from "../../stores/draftStore.ts";
 
 export const LONG_PASTE_CHARS = 20_000;
 
+const NO_QUOTES: ReadonlyArray<Quote> = [];
+
 interface ComposerProps {
   readonly chatId: string;
   readonly chatName: string;
   readonly drafts: DraftStore;
+  readonly quotes?: ReadonlyArray<Quote>;
+  readonly onDropQuote?: (index: number) => void;
+  readonly onSend?: (text: string) => boolean;
 }
 
 export function Composer(props: ComposerProps) {
   const text = useDraft(props.drafts, props.chatId);
+  const quotes = props.quotes ?? NO_QUOTES;
   const catchLongPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
     const pasted = event.clipboardData.getData("text/plain");
     if (pasted.length <= LONG_PASTE_CHARS) return;
@@ -24,17 +32,70 @@ export function Composer(props: ComposerProps) {
     if (caret === box.value.length) box.scrollTop = box.scrollHeight;
     props.drafts.setDraft(props.chatId, box.value);
   };
+  const send = (): void => {
+    if (props.onSend?.(text) === true) props.drafts.setDraft(props.chatId, "");
+  };
+  const onSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    send();
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.key !== "Enter" || props.onSend === undefined) return;
+    const box = event.currentTarget;
+    const action = enterAction({
+      shift: event.shiftKey,
+      alt: event.altKey,
+      mod: event.ctrlKey || event.metaKey,
+      composing: event.nativeEvent.isComposing || event.keyCode === 229,
+      repeat: event.repeat,
+      openFence: box.value.length < LONG_PASTE_CHARS && hasOpenFence(box.value.slice(0, box.selectionStart)),
+    });
+    if (action === "newline") return;
+    event.preventDefault();
+    if (action === "send") send();
+  };
   return (
-    <form className="composer" onSubmit={(event) => event.preventDefault()}>
+    <form className="composer" onSubmit={onSubmit}>
       <div className="composer-box">
-        <textarea
-          className="tx-input w-full"
-          aria-label={`Message ${props.chatName}`}
-          rows={3}
-          value={text}
-          onChange={(event) => props.drafts.setDraft(props.chatId, event.target.value)}
-          onPaste={catchLongPaste}
-        />
+        {quotes.length === 0 ? null : (
+          <div className="qd-chips">
+            {quotes.map((quote, index) => (
+              <div key={`${quote.messageId}:${quote.start}:${quote.end}`} className="qd-chip" data-testid="quote-chip">
+                <p>
+                  <b>{quote.author}</b> {quote.text}
+                </p>
+                <button
+                  type="button"
+                  className="qd-icon"
+                  aria-label={`Remove quote from ${quote.author}`}
+                  data-testid="quote-chip-remove"
+                  onClick={() => props.onDropQuote?.(index)}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="composer-row">
+          <textarea
+            className="tx-input w-full"
+            data-testid="composer-input"
+            aria-label={`Message ${props.chatName}`}
+            placeholder={`Message ${props.chatName}`}
+            rows={2}
+            enterKeyHint="send"
+            value={text}
+            onChange={(event) => props.drafts.setDraft(props.chatId, event.target.value)}
+            onPaste={catchLongPaste}
+            onKeyDown={onKeyDown}
+          />
+          {props.onSend === undefined ? null : (
+            <button type="submit" className="qd-key qd-key-lit" data-testid="composer-send" aria-label="Send message">
+              Send
+            </button>
+          )}
+        </div>
       </div>
     </form>
   );
