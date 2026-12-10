@@ -4,7 +4,7 @@ import html
 import re
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -41,7 +41,7 @@ class Message:
     attachments: list[str] = field(default_factory=list)
     answers: list[str] = field(default_factory=list)
     forged_sender: bool = False
-    provenance: dict[str, JSON] | None = None
+    forwarded_from: dict[str, JSON] | None = None
 
 
 @dataclass
@@ -258,7 +258,7 @@ def message_json(message: Message) -> dict[str, JSON]:
         "attachments": vc.jlist(message.attachments),
         "answers": vc.jlist(message.answers),
         "forgedSender": message.forged_sender,
-        "provenance": message.provenance,
+        "forwardedFrom": message.forwarded_from,
     }
 
 
@@ -291,6 +291,7 @@ class ReferenceTarget:
             "card_rotate": self._card_rotate,
             "media_put": self._media_put,
             "media_get": self._media_get,
+            "media_probe": self._media_probe,
             "settings_get": self._settings_get,
             "settings_put": self._settings_put,
             "clock_advance": self._clock_advance,
@@ -660,14 +661,23 @@ class ReferenceTarget:
             raise RefusalError(404, "unknown_ledger")
         return ledger
 
-    def _card(self, card_id: str) -> CardRef:
+    def _open_asks(self) -> Iterator[tuple[str, int, dict[str, JSON]]]:
         for ledger_id, binding in self._bindings.items():
             epoch = vc.as_int(binding.installed.get("epoch"))
             for ask in vc.as_list(binding.installed.get("asks")):
-                raw = vc.as_str(vc.dig(ask, "card", "raw_card_id"))
-                if vc.global_card_id(ledger_id, epoch, raw) == card_id:
-                    return CardRef(ledger_id, vc.as_dict(ask))
+                yield ledger_id, epoch, vc.as_dict(ask)
+
+    def _card(self, card_id: str) -> CardRef:
+        for ledger_id, epoch, ask in self._open_asks():
+            if vc.global_card_id(ledger_id, epoch, vc.as_str(vc.dig(ask, "card", "raw_card_id"))) == card_id:
+                return CardRef(ledger_id, ask)
         raise RefusalError(404, "unknown_card")
+
+    def _ask(self, ask_key: str) -> CardRef:
+        for ledger_id, epoch, ask in self._open_asks():
+            if vc.global_ask_key(ledger_id, epoch, vc.as_str(ask.get("id"))) == ask_key:
+                return CardRef(ledger_id, ask)
+        raise RefusalError(404, "unknown_ask")
 
     def _meta(self, op: Op) -> Reply:
         self._captain(op)
@@ -756,7 +766,7 @@ class ReferenceTarget:
             raise RefusalError(409, "proof_not_uploaded")
         ledger = self._ledgers[card.ledger_id]
         digest = vc.digest_of({"card": need_id(op, "card_id"), "sha256": sha, "note": note})
-        provenance: dict[str, JSON] = {
+        origin: dict[str, JSON] = {
             "ledgerId": ledger.ledger_id,
             "machineLabel": ledger.machine_uid,
             "fleet": ledger.fleet,
@@ -770,11 +780,13 @@ class ReferenceTarget:
         }
         draft = Message("", vc.CAPTAIN, note, client_id, False, self._clock, digest)
         draft.attachments = [sha]
-        draft.provenance = provenance
+        draft.forwarded_from = origin
         message, duplicate = self._store(seat, draft)
         self._grants.add((seat.realm, sha))
         self._deliver_backlog(seat)
-        return Reply(200, "sent", {"msg_id": message.msg_id, "duplicate": duplicate, "provenance": message.provenance})
+        return Reply(
+            200, "sent", {"msg_id": message.msg_id, "duplicate": duplicate, "forwardedFrom": message.forwarded_from}
+        )
 
     def _find(self, seat: Seat, msg_id: str) -> Message | None:
         return next((message for message in seat.messages if message.msg_id == msg_id), None)
@@ -945,9 +957,9 @@ class ReferenceTarget:
         self._ledger(op)
         request = self._dropped(op)
         verb = request.get("op")
-        if verb in vc.PRIVILEGED_VERBS:
+        if vc.is_privileged(verb):
             raise RefusalError(422, "rejected_privileged")
-        if verb not in vc.SPOOL_ALLOWLIST:
+        if not isinstance(verb, str) or verb not in vc.SPOOL_ALLOWLIST:
             raise RefusalError(422, "rejected_unknown")
         return Reply(200, "drained")
 
@@ -1079,7 +1091,7 @@ class ReferenceTarget:
             need_id(request, "ask_id")
             need_text(request, "text", vc.CHAT_LIMIT)
             return Reply(200, "noted")
-        if not isinstance(verb, str) or verb not in vc.PRIVILEGED_VERBS:
+        if not vc.is_privileged(verb):
             raise RefusalError(400, "unknown_verb")
         if actor not in vc.SOCK_ACTORS:
             raise RefusalError(403, "refused_actor")
@@ -1173,7 +1185,7 @@ class ReferenceTarget:
 
     def _web_rank(self, op: Op) -> Reply:
         self._captain(op)
-        card = self._card(need_id(op, "card_id"))
+        card = self._ask(need_id(op, "ask_key"))
         request_key = need_id(op, "request_key")
         rank = need_int(op, "captain_rank", 0, 9)
         ledger = self._writable(card.ledger_id)
@@ -1289,14 +1301,11 @@ class ReferenceTarget:
         return headers
 
     def _media_get(self, op: Op) -> Reply:
-        actor = vc.actor_of(op)
+        self._captain(op)
         sha = op.get("sha256")
         if not isinstance(sha, str) or vc.SHA_PATTERN.fullmatch(sha) is None:
             raise bad("sha256")
         realm = need_id(op, "realm")
-        seat = self._seats.get(actor)
-        if actor != vc.CAPTAIN and (seat is None or seat.realm != realm):
-            raise RefusalError(403, "forbidden")
         blob = self._blobs.get(sha)
         if blob is None or (realm, sha) not in self._grants:
             raise RefusalError(403, "not_granted")
@@ -1321,6 +1330,15 @@ class ReferenceTarget:
             "content_hex": data.hex() if len(data) <= vc.INLINE_LIMIT else None,
         }
         return Reply(status, code, body, headers)
+
+    def _media_probe(self, op: Op) -> Reply:
+        seat = self._seats.get(vc.actor_of(op))
+        if seat is None:
+            return Reply(403, vc.status_code(403))
+        sha = op.get("sha256")
+        held = isinstance(sha, str) and sha in self._blobs and (seat.realm, sha) in self._grants
+        status = 200 if held else 404
+        return Reply(status, vc.status_code(status))
 
     def _settings_get(self, op: Op) -> Reply:
         self._captain(op)
@@ -1511,7 +1529,7 @@ class ReferenceTarget:
             "quote": message.quote,
             "images": vc.jlist(images),
             "forged_pill": message.forged_sender,
-            "provenance": message.provenance,
+            "forwardedFrom": message.forwarded_from,
             "text": html.escape(message.text),
             "scripts": 0,
             "live_links": vc.jlist(vc.live_links(message.text)),
@@ -1560,7 +1578,13 @@ class ReferenceTarget:
         )
 
     def _ui_theme_controls(self, _device: Device, _op: Op) -> Reply:
-        controls: dict[str, JSON] = {"settings": vc.jlist(vc.THEMES), "main_ui_toggles": 0, "applied": self._theme}
+        controls: dict[str, JSON] = {
+            "settings": vc.jlist(vc.THEMES),
+            "main_ui_toggles": 0,
+            "standalone": [],
+            "views_scanned": vc.jlist(vc.MAIN_VIEWS),
+            "applied": self._theme,
+        }
         return Reply(200, "theme_controls", controls)
 
     def _proof(self, op: Op) -> Reply:
@@ -1580,6 +1604,7 @@ class ReferenceTarget:
                 "frame_requests": 0,
                 "effect_buttons_in_frame": 0,
                 "content_type": served.headers.get("content-type"),
+                "shell_csp": vc.SHELL_CSP,
             },
         )
 

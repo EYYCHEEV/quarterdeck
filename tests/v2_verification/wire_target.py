@@ -233,15 +233,14 @@ class WireTarget:
     def _http(self, route: Mapping[str, JSON], op: Op) -> Reply:
         actor = vc.actor_of(op)
         used = {"op", "actor"}
-        template = route.get("path")
-        if actor != vc.CAPTAIN and isinstance(route.get("bot_path"), str):
-            template = route.get("bot_path")
+        params = text_map(route.get("params"))
 
         def fill(match: re.Match[str]) -> str:
-            used.add(match.group(1))
-            return urllib.parse.quote(as_text(op.get(match.group(1))), safe="")
+            name = params.get(match.group(1), match.group(1))
+            used.add(name)
+            return urllib.parse.quote(as_text(op.get(name)), safe="", errors="surrogatepass")
 
-        path = PLACEHOLDER.sub(fill, vc.as_str(template))
+        path = PLACEHOLDER.sub(fill, vc.as_str(route.get("path")))
         query = {name: as_text(op[name]) for name in vc.strings(route.get("query")) if name in op}
         used.update(query)
         if query:
@@ -283,7 +282,7 @@ class WireTarget:
             return Reply(404, "no_command")
         body = vc.parse_object(data) or {}
         named = (body.get(name) for name in self._code_fields)
-        code = next((value for value in named if isinstance(value, str)), f"http_{status}")
+        code = next((value for value in named if isinstance(value, str)), vc.status_code(status))
         return Reply(status, code, body, headers)
 
     def _unix(self, op: Op) -> Reply:

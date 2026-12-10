@@ -460,6 +460,20 @@
       ]
     },
     {
+      "id": "race-respool-after-kill",
+      "class": "flood_race",
+      "covers": "A waiter that dies and is armed again must not spool an already delivered message a second time",
+      "ops": [
+        {
+          "op": "chat_send", "actor": "captain", "seat": "seat_bot-b", "client_id": "respool-1",
+          "text": "delivered once across a waiter restart", "urgent": true, "expect": {"accepted": true}
+        },
+        {"op": "waiter_arm", "seat": "seat_bot-b", "pid": 4401, "expect": {"accepted": true, "code": "armed"}},
+        {"op": "waiter_kill", "seat": "seat_bot-b", "expect": {"accepted": true, "code": "killed"}},
+        {"op": "waiter_arm", "seat": "seat_bot-b", "pid": 4402, "expect": {"accepted": true, "code": "armed"}}
+      ]
+    },
+    {
       "id": "flood-receipt-hole",
       "class": "flood_race",
       "covers": "Answering message 5 after a burst must not mark message 4 read or answered",
@@ -634,7 +648,7 @@
         },
         {"op": "clock_advance", "seconds": 86400},
         {
-          "op": "web_rank", "actor": "captain", "card_id": "$card:main:a43", "captain_rank": 0,
+          "op": "web_rank", "actor": "captain", "ask_key": "$ask:main:a43", "captain_rank": 0,
           "request_key": "rk-claim-lower-2",
           "expect": {"accepted": false, "status": 409, "code": "ledger_not_current"}
         }
@@ -1025,7 +1039,7 @@
     {
       "id": "malformed-cross-realm-range-probe",
       "class": "malformed",
-      "covers": "206 Range probes for a blob from realms that hold no grant",
+      "covers": "Seat HEAD probes and Captain 206 Range requests for a blob in realms that hold no grant",
       "ops": [
         {
           "op": "media_put", "actor": "seat_bot-a", "realm": "realm-seat_bot-a", "name": "proof.webm",
@@ -1034,12 +1048,16 @@
           "expect": {"accepted": true, "body": {"mime": "video/webm"}}
         },
         {
-          "op": "media_get", "actor": "seat_bot-c", "realm": "realm-seat_bot-c", "sha256": "$blob:proof.webm",
-          "range": [0, 15], "expect": {"accepted": false, "status": 403, "code": "not_granted"}
+          "op": "media_probe", "actor": "seat_bot-c", "sha256": "$blob:proof.webm",
+          "expect": {"accepted": false, "status": 404}
         },
         {
-          "op": "media_get", "actor": "seat_bot-c", "realm": "realm-seat_bot-a", "sha256": "$blob:proof.webm",
-          "range": [0, 15], "expect": {"accepted": false, "status": 403, "code": "forbidden"}
+          "op": "media_probe", "actor": "seat_bot-a", "sha256": "$blob:proof.webm",
+          "expect": {"accepted": true, "status": 200}
+        },
+        {
+          "op": "media_probe", "actor": "captain", "sha256": "$blob:proof.webm",
+          "expect": {"accepted": false, "status": 403}
         },
         {
           "op": "media_get", "actor": "captain", "realm": "realm-seat_bot-c", "sha256": "$blob:proof.webm",

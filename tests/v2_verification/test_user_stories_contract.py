@@ -9,7 +9,7 @@ from collections.abc import Callable
 import user_stories
 import verification_contract as vc
 from oracle import Session
-from reference_target import ReferenceTarget
+from reference_target import Device, Ledger, ReferenceTarget
 from verification_contract import JSON, Op, Reply
 
 RECEIPT_KEYS = {
@@ -41,6 +41,7 @@ NAMES = {
     11: "Inert scripts-off HTML proof and SHA-256 verified download",
 }
 Fault = Callable[[Op, Reply], Reply]
+CspEdit = Callable[[str], str]
 
 
 def with_body(reply: Reply, **changes: JSON) -> Reply:
@@ -63,7 +64,8 @@ def image_as_html(op: Op, reply: Reply) -> Reply:
 def client_written_provenance(op: Op, reply: Reply) -> Reply:
     if op.get("op") != "chat_forward" or not reply.accepted:
         return reply
-    return with_body(reply, provenance={**vc.as_dict(reply.body.get("provenance")), **vc.as_dict(op.get("provenance"))})
+    stamp = {**vc.as_dict(reply.body.get("forwardedFrom")), **vc.as_dict(op.get("forwardedFrom"))}
+    return with_body(reply, forwardedFrom=stamp)
 
 
 def copies_everything(op: Op, reply: Reply) -> Reply:
@@ -92,10 +94,26 @@ def forgets_theme_on_phone(op: Op, reply: Reply) -> Reply:
     return reply
 
 
+def header_theme_toggle(op: Op, reply: Reply) -> Reply:
+    if op.get("action") != "theme_controls" or op.get("device") != "tablet":
+        return reply
+    return with_body(reply, main_ui_toggles=1, standalone=["home: Toggle dark mode"])
+
+
+def scans_one_view(op: Op, reply: Reply) -> Reply:
+    return with_body(reply, views_scanned=["home"]) if op.get("action") == "theme_controls" else reply
+
+
 def keeps_tap_one_armed(op: Op, reply: Reply) -> Reply:
     if reply.code != "hold_superseded" or op.get("action") != "tap_primary":
         return reply
     return with_body(reply, docket={**vc.as_dict(reply.body.get("docket")), "armed": True})
+
+
+def loses_draft_on_conflict(op: Op, reply: Reply) -> Reply:
+    if reply.code != "hold_superseded" or op.get("action") != "tap_primary":
+        return reply
+    return with_body(reply, docket={**vc.as_dict(reply.body.get("docket")), "draft": ""})
 
 
 def splices_one_char(op: Op, reply: Reply) -> Reply:
@@ -111,19 +129,28 @@ def drops_proof_csp(op: Op, reply: Reply) -> Reply:
     return Reply(reply.status, reply.code, reply.body, kept)
 
 
-FAULTS: dict[int, tuple[Fault, str]] = {
-    1: (small_touch_targets, "phone_touch_targets_44px"),
-    2: (image_as_html, "image_served_as_png_nosniff"),
-    3: (client_written_provenance, "provenance_is_server_derived"),
-    4: (copies_everything, "copy_excludes_unselected"),
-    5: (chatty_wake_line, "wake_is_count_only"),
-    6: (banks_offline_approval, "server_refuses_ledger_not_current"),
-    7: (accepts_second_claim, "second_claim_flagged_claimed_twice"),
-    8: (forgets_theme_on_phone, "theme_follows_to_second_device"),
-    9: (keeps_tap_one_armed, "tap_one_disarmed"),
-    10: (splices_one_char, "zero_spliced_chars"),
-    11: (drops_proof_csp, "html_served_with_inert_csp"),
-}
+def proof_csp(edit: CspEdit) -> Fault:
+    def fault(op: Op, reply: Reply) -> Reply:
+        policy = reply.headers.get("content-security-policy")
+        if op.get("op") != "media_get" or policy is None:
+            return reply
+        return Reply(reply.status, reply.code, reply.body, {**reply.headers, "content-security-policy": edit(policy)})
+
+    return fault
+
+
+def scripts_on_and_ungranted_range(op: Op, reply: Reply) -> Reply:
+    if op.get("op") == "media_get" and reply.code == "not_granted" and op.get("range") is not None:
+        return Reply(206, "partial", {"bytes": 16}, {"content-range": "bytes 0-15/16"})
+    return proof_csp(lambda policy: policy.replace("script-src 'none'; ", ""))(op, reply)
+
+
+def proof_frame_calls_out(op: Op, reply: Reply) -> Reply:
+    return with_body(reply, frame_requests=1) if op.get("action") == "open_proof" else reply
+
+
+def shell_frames_anything(op: Op, reply: Reply) -> Reply:
+    return with_body(reply, shell_csp="default-src *") if op.get("action") == "open_proof" else reply
 
 
 class FaultyTarget(ReferenceTarget):
@@ -139,6 +166,90 @@ class FaultyTarget(ReferenceTarget):
         finally:
             self._depth -= 1
         return self._fault(op, reply) if self._depth == 0 else reply
+
+
+class OfflineTapBanks(ReferenceTarget):
+    _through_tap = False
+
+    def _writable(self, ledger_id: str) -> Ledger:
+        return self._ledgers[ledger_id] if self._through_tap else super()._writable(ledger_id)
+
+    def _ui_tap_primary(self, device: Device, op: Op) -> Reply:
+        card_id = vc.as_str(op.get("card_id"))
+        shown, chosen = device.rendered.get(card_id), device.chosen.get(card_id)
+        if shown is None or chosen is None:
+            return super()._ui_tap_primary(device, op)
+        answer: Op = {
+            "op": "web_answer",
+            "actor": vc.CAPTAIN,
+            "card_id": card_id,
+            "rev": shown.rev,
+            "offer_hash": shown.offer_hash,
+            "option_key": chosen,
+            "request_key": op.get("request_key"),
+        }
+        self._through_tap = True
+        try:
+            return self.apply(answer)
+        finally:
+            self._through_tap = False
+
+
+class NoPendingLedger(ReferenceTarget):
+    def observe(self) -> dict[str, JSON]:
+        seen = super().observe()
+        local = {name: value for name, value in vc.as_dict(seen.get("local")).items() if name != "pending"}
+        return {**seen, "local": local}
+
+
+def planted(fault: Fault) -> Callable[[], ReferenceTarget]:
+    return lambda: FaultyTarget(fault)
+
+
+FAULTS: tuple[tuple[int, str, Callable[[], ReferenceTarget], tuple[str, ...]], ...] = (
+    (1, "small touch targets", planted(small_touch_targets), ("phone_touch_targets_44px",)),
+    (2, "image served as html", planted(image_as_html), ("image_served_as_png_nosniff",)),
+    (3, "client written provenance", planted(client_written_provenance), ("provenance_is_server_derived",)),
+    (4, "copies everything", planted(copies_everything), ("copy_excludes_unselected",)),
+    (5, "chatty wake line", planted(chatty_wake_line), ("wake_is_count_only",)),
+    (6, "server banks offline", planted(banks_offline_approval), ("server_refuses_ledger_not_current",)),
+    (6, "offline primary tap after a choice", OfflineTapBanks, ("offline_primary_tap_refused", "no_approval_banked")),
+    (6, "no pending ledger to read", NoPendingLedger, ("no_approval_banked",)),
+    (7, "second claim accepted", planted(accepts_second_claim), ("second_claim_flagged_claimed_twice",)),
+    (8, "theme forgotten on phone", planted(forgets_theme_on_phone), ("theme_follows_to_second_device",)),
+    (8, "header theme toggle without testid", planted(header_theme_toggle), ("theme_toggle_only_in_settings",)),
+    (8, "only one view scanned", planted(scans_one_view), ("theme_toggle_only_in_settings",)),
+    (9, "tap one stays armed", planted(keeps_tap_one_armed), ("tap_one_disarmed",)),
+    (9, "draft lost on hold_superseded", planted(loses_draft_on_conflict), ("draft_preserved_on_conflict",)),
+    (10, "one spliced char", planted(splices_one_char), ("zero_spliced_chars",)),
+    (11, "no proof csp", planted(drops_proof_csp), ("html_served_with_inert_csp",)),
+    (
+        11,
+        "no script-src and an ungranted 206 range",
+        planted(scripts_on_and_ungranted_range),
+        ("html_served_with_inert_csp", "csp_names_script_src_none_and_sandbox", "ungranted_range_403"),
+    ),
+    (
+        11,
+        "no frame-ancestors",
+        planted(proof_csp(lambda policy: policy.replace("; frame-ancestors 'self'", ""))),
+        ("html_served_with_inert_csp",),
+    ),
+    (
+        11,
+        "img-src star",
+        planted(proof_csp(lambda policy: policy.replace("img-src data: blob:", "img-src *"))),
+        ("html_served_with_inert_csp",),
+    ),
+    (
+        11,
+        "style-src star",
+        planted(proof_csp(lambda policy: policy.replace("style-src 'unsafe-inline'", "style-src *"))),
+        ("html_served_with_inert_csp",),
+    ),
+    (11, "proof frame calls out", planted(proof_frame_calls_out), ("scripts_do_not_run_or_call_out",)),
+    (11, "shell frames any origin", planted(shell_frames_anything), ("app_shell_frames_only_self",)),
+)
 
 
 def without_screens(op: Op, reply: Reply) -> Reply:
@@ -199,11 +310,12 @@ class StoryContractTest(unittest.TestCase):
                 self.assertFalse(any(token in text for token in tokens))
 
     def test_each_story_fails_closed_when_its_assertion_is_violated(self) -> None:
-        for story_id, (fault, check) in FAULTS.items():
-            with self.subTest(story=story_id):
-                receipt = user_stories.run_story(self.story(story_id), FaultyTarget(fault), "local", self.evidence)
+        self.assertEqual({story_id for story_id, _, _, _ in FAULTS}, set(NAMES))
+        for story_id, name, build, checks in FAULTS:
+            with self.subTest(story=story_id, fault=name):
+                receipt = user_stories.run_story(self.story(story_id), build(), "local", self.evidence)
                 self.assertEqual(receipt["status"], "fail", receipt)
-                self.assertIn(check, vc.strings(receipt["failed_checks"]))
+                self.assertLessEqual(set(checks), set(vc.strings(receipt["failed_checks"])))
                 self.assertLess(vc.as_int(receipt["checks_passed"]), vc.as_int(receipt["checks_total"]))
 
     def test_the_shared_invariants_also_fail_a_story(self) -> None:

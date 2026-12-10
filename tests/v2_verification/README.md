@@ -27,7 +27,7 @@ python3 -B user_stories.py --mode local
 | File | What it does |
 |---|---|
 | `verification_contract.py` | Shared types, constants, digests and header checks. `SystemUnderTest` is the interface every target implements: `reset`, `apply`, `observe`, `close`. |
-| `fuzz_corpus.json` | Seed `20261210` and 53 seed cases in five classes: spoofed actor, flood and race, stale replay, malformed input, prompt injection. |
+| `fuzz_corpus.json` | Seed `20261210` and 54 seed cases in five classes: spoofed actor, flood and race, stale replay, malformed input, prompt injection. |
 | `agent_fuzzer.py` | Loads the corpus, makes 500 seeded mutations, runs every case, minimizes each failure and writes a regression test. |
 | `oracle.py` | The judge. It replays each step, decides whether the step should have been refused, and checks the invariants after every step. |
 | `reference_target.py` | An in-process model of the contract. It can plant three known bugs so that the fuzzer can prove it catches them. |
@@ -122,11 +122,25 @@ Add a `control_token` field when the target offers the control plane described b
 
 | Kind | Steps | Transport |
 |---|---|---|
-| `http` | `meta`, `fleets`, `chat_read`, `chat_send`, `chat_forward`, `web_answer`, `web_rank`, `settings_get`, `settings_put`, `media_get`, `media_put`, `snapshot_push`, `uplink_capture` | The production routes named in the map |
+| `http` | `meta`, `fleets`, `chat_read`, `chat_send`, `chat_forward`, `web_answer`, `web_rank`, `settings_get`, `settings_put`, `media_get`, `media_probe`, `media_put`, `snapshot_push`, `uplink_capture` | The production routes named in the map |
 | `unix` | `sock_call` | One JSON line on the fleet writer socket |
 | `cli` | `seat_reply` | The `qd reply` command |
 | `browser` | `ui` | The Playwright probe, when `--browser` is given |
 | `control` | `waiter_arm`, `waiter_kill`, `waiter_wake`, `runtime_turn`, `seat_spool_drop`, `fs_symlink`, `spool_drop`, `card_rotate`, `clock_advance`, `machine_link`, and `ui` when no browser is given | `POST /__verify/op` with the `control_token` |
+
+A route's `params` entry maps a name in its path to the step field that fills it, so `/captain/api/chat/{seat_id}/send` takes the `seat` of a `chat_send` step.
+The routes that differ by caller are separate steps:
+
+| Step | Route | Who |
+|---|---|---|
+| `settings_get`, `settings_put` | `GET` and `PUT /captain/api/preferences` | Captain |
+| `web_rank` | `POST /captain/asks/{ask_id}/rank`, where the id is `ledger:epoch:ask` | Captain |
+| `chat_read`, `chat_send`, `chat_forward` | `GET /captain/api/chat/{seat_id}`, `POST .../send`, `POST .../forward` | Captain |
+| `media_get` | `GET /captain/media/{sha256}`, with `Range` | Captain |
+| `media_probe` | `HEAD /bot/media/{sha256}` | A seat |
+
+A `media_probe` answer has no body. It is 200 when the seat's own realm holds the file and 404 otherwise, whether the file is absent or held by another realm. Its code is `http_` plus the status.
+A forwarded message carries its origin in `forwardedFrom`.
 
 The control steps change things a remote client cannot change: the clock, a machine link, a waiter process, files in a spool. A deployment under test has to offer the `/__verify` control plane for them, together with `/__verify/reset` and `/__verify/observe`. It must never be enabled in production.
 The stories and corpus assume the scenario fixture that `reset` installs: machines `devbox-s1` and `m3-max`, fleets `main` and `side`, asks `a42` and `a43`, and seats `seat_bot-a`, `seat_bot-b` and `seat_bot-c`.
@@ -134,13 +148,22 @@ Without a control token every control step is `unsupported`, so the stories that
 
 ## Browser path
 
-`--browser chromium` or `--browser webkit` makes `user_stories.py` perform the `ui` steps of stories 1, 2, 4, 8, 9 and 11 in a real browser. The probe measures the rendered page: column count, touch target size, composer font size, change bar width, iframe attributes, dialogs and requests from the proof frame, and the Web Crypto digest of a download.
+`--browser chromium` or `--browser webkit` makes `user_stories.py` perform the `ui` steps of stories 1, 2, 4, 6, 8, 9 and 11 in a real browser. The probe measures the rendered page: column count, touch target size, composer font size, change bar width, iframe attributes, the Web Crypto digest of a download, and whether a proof ran a script or called out.
 
 `ui_contract.json` names the routes, selectors and attributes the probe uses. Change that file, not the probe, when the app's markup differs.
-The probe finds Playwright in `apps/web/node_modules` after `npm ci --ignore-scripts`, or at the `package.json` named by `QD_PLAYWRIGHT`. `QD_CHROME` names the Chromium binary and `QD_NODE` the Node binary. Never run `npx playwright install`.
+The docket controls are `docket-option-A` to `docket-option-D`, `docket-submit` and `docket-more-input`. The chat controls are `msg-row`, `msg-action-reply`, `msg-action-copy`, `msg-action-forward`, `msg-action-select`, `bulk-copy`, `bulk-forward`, `bulk-clear`, `unread-pill`, `composer-input` and `composer-send`. The theme controls are `open-settings` and `theme-option-light`, `theme-option-dark` and `theme-option-system`.
+
+Story 8 runs at three sizes: 1440x900, 768x1024 and 390x844. At each size the probe opens every view in `main_views` and counts theme controls outside Settings. A control counts when its `data-testid` matches `theme_control.testids`, or when it is a button, switch or checkbox whose accessible name matches `theme_control.name`. A header button with only an `aria-label` is found this way. The probe then opens Settings with `open-settings` and reads the theme options.
+
+Story 11 uploads a proof whose script sets `window.__pwned`, marks the page with `data-pwned`, calls another host and carries a meta refresh. The probe counts a dialog, either mark, every request and navigation of the proof frame after its first load, and a page that left the proof screen. A request that the proof's own policy blocked is not counted. While the proof is open the probe aborts every request the frame makes to another origin, so a proof that calls out is counted and reaches nobody. It also reads the app page's `Content-Security-Policy`: frames must be limited to `'self'` by `frame-src`, or by `child-src` or `default-src` when `frame-src` is absent.
+
+Story 6 picks an option while the machine is online and only then takes it offline, so a disabled primary action is the offline guard at work and not an empty choice.
+
+The probe finds Playwright in `apps/web/node_modules` after `npm ci --ignore-scripts`, or at the `package.json` named by `QD_PLAYWRIGHT`. `QD_CHROME` names the Chromium binary, `QD_WEBKIT` the WebKit binary and `QD_NODE` the Node binary. Without a binary name Playwright looks in `PLAYWRIGHT_BROWSERS_PATH`. Never run `npx playwright install`.
 When Playwright or the browser is missing, each `ui` step is `unsupported` and the story is `blocked`.
 
-`test_browser_surface.py` always tests the probe protocol and the reference pages. Its real-browser test runs only when Playwright can be found.
+`test_browser_surface.py` always tests the probe protocol and the reference pages. Its real-browser tests run once per engine. The Chromium tests run when Playwright can be found. The WebKit tests also need `QD_WEBKIT` or a `PLAYWRIGHT_BROWSERS_PATH` folder.
+The reference server can plant three page faults for these tests: `header_theme_toggle`, `offline_submit_enabled` and `unsandboxed_proof`. Each one must fail its story in the browser.
 
 ## Limits
 
@@ -152,6 +175,7 @@ When Playwright or the browser is missing, each `ui` step is `unsupported` and t
 
 ```sh
 python3 -B tools/ci/no-comments
+python3 -B tools/ci/file-kinds
 uvx ruff==0.17.6 check tests/v2_verification
 uvx ruff==0.17.6 format --check tests/v2_verification
 uvx mypy==2.4.1 --strict tests/v2_verification

@@ -4,20 +4,19 @@
   "http": {
     "meta": {"method": "GET", "path": "/captain/api/meta"},
     "fleets": {"method": "GET", "path": "/captain/fleets"},
-    "chat_read": {"method": "GET", "path": "/captain/api/chat", "query": ["seat"]},
-    "chat_send": {"method": "POST", "path": "/captain/api/chat"},
-    "chat_forward": {"method": "POST", "path": "/captain/api/chat/forward"},
-    "web_answer": {"method": "POST", "path": "/captain/cards/{card_id}/answer"},
-    "web_rank": {"method": "POST", "path": "/captain/cards/{card_id}/rank"},
-    "settings_get": {"method": "GET", "path": "/captain/api/settings", "query": ["device"]},
-    "settings_put": {"method": "PUT", "path": "/captain/api/settings"},
-    "media_get": {
-      "method": "GET",
-      "path": "/captain/media/{sha256}",
-      "bot_path": "/bot/media/{sha256}",
-      "query": ["realm"],
-      "raw": true
+    "chat_read": {"method": "GET", "path": "/captain/api/chat/{seat_id}", "params": {"seat_id": "seat"}},
+    "chat_send": {"method": "POST", "path": "/captain/api/chat/{seat_id}/send", "params": {"seat_id": "seat"}},
+    "chat_forward": {
+      "method": "POST",
+      "path": "/captain/api/chat/{seat_id}/forward",
+      "params": {"seat_id": "to_seat"}
     },
+    "web_answer": {"method": "POST", "path": "/captain/cards/{card_id}/answer"},
+    "web_rank": {"method": "POST", "path": "/captain/asks/{ask_id}/rank", "params": {"ask_id": "ask_key"}},
+    "settings_get": {"method": "GET", "path": "/captain/api/preferences", "query": ["device"]},
+    "settings_put": {"method": "PUT", "path": "/captain/api/preferences"},
+    "media_get": {"method": "GET", "path": "/captain/media/{sha256}", "query": ["realm"], "raw": true},
+    "media_probe": {"method": "HEAD", "path": "/bot/media/{sha256}"},
     "media_put": {"method": "POST", "path": "/bot/media", "query": ["realm", "name"], "upload": true},
     "snapshot_push": {"method": "POST", "path": "/bot/fleet/snapshot"},
     "uplink_capture": {"method": "GET", "path": "/bot/fleet/commands", "query": ["request_key"], "stream": true}

@@ -10,18 +10,18 @@ import sys
 import tempfile
 import threading
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 import reference_pages as pages
 import verification_contract as vc
 from reference_target import ReferenceTarget
 from verification_contract import JSON, Op, Reply
-from wire_target import CHUNK, CONTROL_HEADER, WIRE_CONFIG_FORMAT, WIRE_MAP_PATH
+from wire_target import CHUNK, CONTROL_HEADER, WIRE_CONFIG_FORMAT, WIRE_MAP_PATH, text_map
 
 HERE = pathlib.Path(__file__).resolve().parent
 JSON_LIMIT = 2 * 1024 * 1024
 RANGE = re.compile(r"bytes=(\d{1,18})-(\d{1,18})")
-VERBS = ("GET", "POST", "PUT")
+VERBS = ("GET", "HEAD", "POST", "PUT")
 COOKIE_NAME = "qd_session"
 DEVICE_COOKIE = "qd_device"
 UI_PATH = "/captain/ui"
@@ -29,10 +29,12 @@ PAGE_HEADERS = {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+    "content-security-policy": vc.SHELL_CSP,
 }
 PAGES = (
     ("home", re.compile(r"/captain/?")),
+    ("projects", re.compile(r"/captain/projects")),
+    ("chats", re.compile(r"/captain/chats")),
     ("settings", re.compile(r"/captain/settings")),
     ("docket", re.compile(r"/captain/dockets/([^/]+)")),
     ("chat", re.compile(r"/captain/chats/([^/]+)")),
@@ -103,7 +105,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(Reply(413, "too_large"), False)
                 return
             op = {"declared_mime": self.headers.get("Content-Type"), "content_hex": data.hex()}
-        elif self.command != "GET":
+        elif self.command in ("POST", "PUT"):
             body = self._json(self._read(length, JSON_LIMIT))
             if body is None:
                 self._send(Reply(400, "bad_request", {"field": "body"}), False)
@@ -117,6 +119,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             edges = RANGE.fullmatch(span.strip())
             op["range"] = "invalid" if edges is None else [int(edges.group(1)), int(edges.group(2))]
         reply = harness.target.apply(op)
+        if route.get("raw") is True and "unsandboxed_proof" in harness.plants:
+            bare = {name: value for name, value in reply.headers.items() if name != "content-security-policy"}
+            reply = Reply(reply.status, reply.code, reply.body, bare)
         if route.get("stream") is True and reply.accepted:
             self._send_event(reply)
         else:
@@ -170,7 +175,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for name, value in {**headers, "content-length": str(len(data))}.items():
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _send_event(self, reply: Reply) -> None:
         self.send_response(200)
@@ -206,19 +212,20 @@ class SockHandler(socketserver.StreamRequestHandler):
 
 
 class ReferenceServer:
-    def __init__(self, target: ReferenceTarget, folder: pathlib.Path) -> None:
+    def __init__(self, target: ReferenceTarget, folder: pathlib.Path, plants: Iterable[str] = ()) -> None:
         self.target = target
+        self.plants = frozenset(plants)
+        if self.plants - pages.PLANTS:
+            raise ValueError(f"unknown planted page fault: {sorted(self.plants - pages.PLANTS)}")
         self.control_token = secrets.token_hex(16)
         self._folder = folder
         self._tokens = {actor: secrets.token_hex(16) for actor in self._actors()}
         loaded: JSON = json.loads(WIRE_MAP_PATH.read_text(encoding="utf-8"))
-        self._routes: list[tuple[str, dict[str, JSON], str, re.Pattern[str]]] = []
-        for kind, route in vc.as_dict(vc.as_dict(loaded).get("http")).items():
-            for name in ("path", "bot_path"):
-                template = vc.as_dict(route).get(name)
-                if isinstance(template, str):
-                    method = vc.as_str(vc.as_dict(route).get("method"))
-                    self._routes.append((kind, vc.as_dict(route), method, route_pattern(template)))
+        self._routes: list[tuple[str, dict[str, JSON], str, re.Pattern[str]]] = [
+            (kind, vc.as_dict(route), vc.as_str(vc.as_dict(route).get("method")), route_pattern(vc.as_str(path)))
+            for kind, route in vc.as_dict(vc.as_dict(loaded).get("http")).items()
+            if isinstance(path := vc.as_dict(route).get("path"), str)
+        ]
         self._http = VerifyHTTPServer(self)
         self._unix = VerifyUnixServer(self, str(folder / "s.sock"))
         self._threads = [
@@ -289,29 +296,34 @@ class ReferenceServer:
         name, hit = found
         device = self._captain_device(jar)
         if device is None:
-            return 401, pages.shell("Sign in", SIGN_IN, "system", "")
+            return 401, pages.shell("Sign in", SIGN_IN, "system", "", self.plants)
         values = [urllib.parse.unquote(value) for value in hit.groups()]
         saved = self.target.apply({"op": "settings_get", "actor": vc.CAPTAIN, "device": device})
         theme = vc.as_str(saved.body.get("theme"), "system")
         status, body = self._page_body(name, values, device, theme)
-        return status, pages.shell(name, body, theme, device)
+        return status, pages.shell(name, body, theme, device, self.plants)
 
     def _page_body(self, name: str, values: list[str], device: str, theme: str) -> tuple[int, str]:
         if name == "home":
             listed = self.target.apply({"op": "fleets", "actor": vc.CAPTAIN})
             return 200, pages.home_html(vc.as_list(listed.body.get("cards")))
+        if name == "projects":
+            listed = self.target.apply({"op": "fleets", "actor": vc.CAPTAIN})
+            return 200, pages.projects_html(vc.as_list(listed.body.get("ledgers")))
+        if name == "chats":
+            return 200, pages.chats_html(vc.SEATS)
         if name == "settings":
             return 200, pages.settings_html(theme)
         if name == "docket":
             docket = self._ui(device, {"action": "open_docket", "card_id": values[0]}).body.get("docket")
-            return (200, pages.docket_html(docket, "")) if isinstance(docket, dict) else (404, MISSING)
+            return (200, pages.docket_html(docket, "", self.plants)) if isinstance(docket, dict) else (404, MISSING)
         if name == "chat":
             thread = self.target.apply({"op": "chat_read", "actor": vc.CAPTAIN, "seat": values[0]})
             chat = self._ui(device, {"action": "open_chat", "seat": values[0]})
             if not (thread.accepted and chat.accepted):
                 return 404, MISSING
             return 200, pages.chat_html(thread.body, chat.body)
-        return 200, pages.proof_html(values[0], values[1])
+        return 200, pages.proof_html(values[0], values[1], self.plants)
 
     def interact(self, jar: dict[str, str], body: dict[str, JSON]) -> dict[str, JSON]:
         device = self._captain_device(jar)
@@ -325,15 +337,17 @@ class ReferenceServer:
         if reply.code == "applied":
             drawn = pages.settled_html("applied")
         elif isinstance(docket, dict) and body.get("quiet") is not True:
-            drawn = pages.docket_html(docket, "superseded" if reply.code == "hold_superseded" else "")
+            outcome = "superseded" if reply.code == "hold_superseded" else ""
+            drawn = pages.docket_html(docket, outcome, self.plants)
         return {"status": reply.status, "code": reply.code, "html": drawn}
 
     def match(self, method: str, path: str) -> tuple[str, dict[str, JSON], dict[str, JSON]] | None:
         for kind, route, verb, pattern in self._routes:
             found = pattern.fullmatch(path) if verb == method else None
             if found is not None:
+                aliases = text_map(route.get("params"))
                 params: dict[str, JSON] = {
-                    name: urllib.parse.unquote(value, errors="surrogatepass")
+                    aliases.get(name, name): urllib.parse.unquote(value, errors="surrogatepass")
                     for name, value in found.groupdict().items()
                 }
                 return kind, route, params

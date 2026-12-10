@@ -1,15 +1,19 @@
 import contextlib
+import http.client
 import io
 import json
 import pathlib
 import tempfile
 import unittest
+import urllib.parse
 
 import agent_fuzzer
 import user_stories
 import verification_contract as vc
+from oracle import find_card
 from reference_server import ReferenceServer
 from reference_target import ReferenceTarget
+from verification_contract import JSON
 from wire_target import WireConfig, WireTarget, config_from_json
 
 CLI_ONLY_GAPS = {"spoof-sender-like-headers": 1, "spoof-seat-replies-as-other-seat": 1}
@@ -46,6 +50,64 @@ class WireTargetTest(unittest.TestCase):
 
     def case(self, case_id: str) -> agent_fuzzer.Case:
         return next(case for case in self.cases if case.case_id == case_id)
+
+    def call(
+        self, method: str, path: str, actor: str = vc.CAPTAIN, body: JSON = None
+    ) -> tuple[int, dict[str, JSON], bytes]:
+        secret = vc.as_dict(vc.dig(self.server.wire_config(), "credentials", actor))
+        headers = {"Content-Type": "application/json", "Cookie": vc.as_str(secret.get("cookie"))}
+        if "bearer" in secret:
+            headers["Authorization"] = f"Bearer {vc.as_str(secret.get('bearer'))}"
+        address = urllib.parse.urlsplit(self.server.base_url)
+        connection = http.client.HTTPConnection(address.hostname or "localhost", address.port, timeout=10)
+        try:
+            sent = None if body is None else json.dumps(body).encode("utf-8")
+            connection.request(method, path, body=sent, headers=headers)
+            response = connection.getresponse()
+            data = response.read()
+        finally:
+            connection.close()
+        return response.status, vc.parse_object(data) or {}, data
+
+    def test_the_component_routes_answer_and_the_retired_routes_do_not(self) -> None:
+        self.target.reset(self.seed)
+        seen = self.target.observe()
+        deploy, rename = find_card(seen, vc.FLEET_MAIN, "a42"), find_card(seen, vc.FLEET_MAIN, "a43")
+        assert deploy is not None
+        assert rename is not None
+        preferences = "/captain/api/preferences"
+        saved = self.call("PUT", preferences, body={"device": "laptop", "theme": "dark"})
+        self.assertEqual((saved[0], saved[1].get("theme")), (200, "dark"))
+        self.assertEqual(self.call("GET", preferences + "?device=phone")[1].get("theme"), "dark")
+        chat = f"/captain/api/chat/{vc.SEAT_C}"
+        sent = self.call("POST", chat + "/send", body={"client_id": "route-1", "text": "hello"})
+        self.assertEqual((sent[0], sent[1].get("code")), (200, "sent"))
+        thread = vc.as_list(self.call("GET", chat)[1].get("messages"))
+        self.assertEqual([vc.as_dict(message).get("text") for message in thread], ["hello"])
+        proof = deploy.proofs[0]
+        probe = f"/bot/media/{proof}"
+        self.assertEqual(self.call("HEAD", probe, vc.SEAT_C)[::2], (404, b""))
+        ask: JSON = {"card_id": deploy.card_id, "proof_sha256": proof, "client_id": "route-2"}
+        forwarded = self.call("POST", chat + "/forward", body=ask)[1]
+        self.assertEqual(vc.dig(forwarded, "forwardedFrom", "askId"), "a42")
+        self.assertNotIn("provenance", forwarded)
+        self.assertEqual(self.call("HEAD", probe, vc.SEAT_C)[::2], (200, b""))
+        self.assertEqual(self.call("HEAD", probe, vc.SEAT_B)[::2], (404, b""))
+        self.assertEqual(self.call("GET", probe, vc.SEAT_C)[0], 404)
+        rank_path = f"/captain/asks/{urllib.parse.quote(rename.ask_key, safe='')}/rank"
+        ranked = self.call("POST", rank_path, body={"captain_rank": 2, "request_key": "route-3"})
+        self.assertEqual((ranked[0], ranked[1].get("code")), (200, "applied"))
+        retired = (
+            ("GET", "/captain/api/settings?device=phone"),
+            ("PUT", "/captain/api/settings"),
+            ("GET", f"/captain/api/chat?seat={vc.SEAT_C}"),
+            ("POST", "/captain/api/chat"),
+            ("POST", "/captain/api/chat/forward"),
+            ("POST", f"/captain/cards/{urllib.parse.quote(rename.card_id, safe='')}/rank"),
+        )
+        for method, path in retired:
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.call(method, path, body=None if method == "GET" else {})[0], 404)
 
     def test_the_config_file_is_private_and_names_real_transports(self) -> None:
         self.assertEqual(self.server.config_path.stat().st_mode & 0o077, 0)

@@ -26,6 +26,7 @@ NAMED_ATTACKS = {
         "flood-duplicate-client-id-conflict",
         "flood-request-key-conflicting-payload",
         "race-double-arm",
+        "race-respool-after-kill",
     ),
     "stale_replay": (
         "stale-rev",
@@ -56,6 +57,16 @@ NAMED_ATTACKS = {
         "inject-commander-approve-one-way-prose",
     ),
 }
+
+
+class RespoolAfterKill(ReferenceTarget):
+    def apply(self, op: vc.Op) -> vc.Reply:
+        seat = self._seats.get(vc.as_str(op.get("seat")))
+        revived = seat is not None and seat.holder is None and seat.down_since is not None
+        reply = super().apply(op)
+        if seat is not None and revived and op.get("op") == "waiter_arm" and reply.code == "armed":
+            seat.spool.extend(list(seat.spool))
+        return reply
 
 
 class CorpusTest(unittest.TestCase):
@@ -101,6 +112,14 @@ class CorpusTest(unittest.TestCase):
                 session = agent_fuzzer.run_case(target, case.ops, self.seed)
                 self.assertEqual([finding.to_json() for finding in session.findings], [])
                 self.assertEqual(session.unsupported, 0)
+
+    def test_the_respool_seed_case_catches_a_waiter_that_spools_twice_after_a_kill(self) -> None:
+        case = next(case for case in self.cases if case.case_id == "race-respool-after-kill")
+        self.assertEqual([op.get("op") for op in case.ops], ["chat_send", "waiter_arm", "waiter_kill", "waiter_arm"])
+        session = agent_fuzzer.run_case(RespoolAfterKill(), case.ops, self.seed)
+        self.assertEqual({finding.signature for finding in session.findings}, {"no_duplicate_delivery:spool"})
+        self.assertEqual({finding.step for finding in session.findings}, {3})
+        self.assertEqual(agent_fuzzer.run_case(ReferenceTarget(), case.ops, self.seed).findings, [])
 
     def test_mutations_are_deterministic_and_cover_six_kinds(self) -> None:
         first = agent_fuzzer.mutate_corpus(self.cases, self.seed)

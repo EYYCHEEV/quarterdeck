@@ -16,6 +16,8 @@ const base = (process.env.QD_VERIFY_BASE_URL ?? "").replace(/\/$/, "");
 const sessionCookie = process.env.QD_VERIFY_CAPTAIN_COOKIE ?? "";
 const selectors = contract.selectors;
 const attributes = contract.attributes;
+const prefixes = contract.testid_prefixes;
+const canary = contract.proof_canary;
 const devices = new Map();
 const activity = new WeakMap();
 const quietMs = Number(contract.settle_ms ?? 150);
@@ -52,9 +54,9 @@ async function launch() {
     throw new Error("unsupported: Playwright is not installed; run npm ci in apps/web or set QD_PLAYWRIGHT");
   }
   const chromium = engineName !== "webkit";
-  const executablePath = chromium && process.env.QD_CHROME ? process.env.QD_CHROME : undefined;
+  const binary = process.env[chromium ? "QD_CHROME" : "QD_WEBKIT"];
   try {
-    browser = await (chromium ? playwright.chromium : playwright.webkit).launch({ headless: true, executablePath });
+    browser = await (chromium ? playwright.chromium : playwright.webkit).launch({ headless: true, executablePath: binary || undefined });
   } catch (error) {
     throw new Error(`unsupported: the ${engineName} browser did not start: ${String(error).slice(0, 160)}`);
   }
@@ -80,7 +82,7 @@ async function device(op) {
       };
       Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     });
-    held = { context, page: await context.newPage(), requests: [], dialogs: 0 };
+    held = { context, page: await context.newPage(), requests: [], commits: [], dialogs: 0 };
     const seen = { pending: new Set(), last: Date.now() };
     activity.set(held.page, seen);
     const done = (request) => {
@@ -96,6 +98,10 @@ async function device(op) {
     });
     held.page.on("requestfinished", done);
     held.page.on("requestfailed", done);
+    held.page.on("framenavigated", (frame) => {
+      held.commits.push(frame);
+      seen.last = Date.now();
+    });
     held.page.on("dialog", (dialog) => {
       held.dialogs += 1;
       dialog.dismiss().catch(() => {});
@@ -119,12 +125,13 @@ async function settle(page) {
 
 async function readDocket(page) {
   return page.evaluate(
-    ({ selectors: pick, attributes: names }) => {
+    ({ selectors: pick, attributes: names, prefix }) => {
       const root = document.querySelector(pick.docket);
       if (!root) {
         return null;
       }
       const visible = (node) => node.getClientRects().length > 0;
+      const usable = (node) => Boolean(node) && !node.disabled && node.getAttribute("aria-disabled") !== "true";
       const lefts = new Set([...document.querySelectorAll(pick.pane)].filter(visible).map((node) => Math.round(node.getBoundingClientRect().left)));
       const controls = [...root.querySelectorAll(`${pick.option}, ${pick.primary}`)].filter(visible);
       const sizes = controls.map((node) => Math.min(node.getBoundingClientRect().width, node.getBoundingClientRect().height));
@@ -133,10 +140,10 @@ async function readDocket(page) {
       const banner = root.querySelector(pick.banner);
       const warning = root.querySelector(pick.warning);
       const options = [...root.querySelectorAll(pick.option)].map((node) => ({
-        key: node.getAttribute(names.option_key),
+        key: (node.getAttribute("data-testid") ?? "").slice(prefix.length),
         door: node.getAttribute(names.option_door),
-        enabled: !node.disabled,
-        selected: node.getAttribute("aria-pressed") === "true",
+        enabled: usable(node),
+        selected: node.getAttribute(names.option_selected) === "true",
       }));
       const chosen = options.find((option) => option.selected);
       return {
@@ -148,7 +155,7 @@ async function readDocket(page) {
           bar_px: Math.round(Number.parseFloat(getComputedStyle(node).borderLeftWidth)),
         })),
         options,
-        primary: { enabled: Boolean(primary) && !primary.disabled, lit: Boolean(primary) && !primary.disabled },
+        primary: { enabled: usable(primary), lit: usable(primary) },
         banner: banner ? banner.textContent.trim() : null,
         draft: draft ? draft.value : "",
         warning: warning ? warning.textContent.trim() : null,
@@ -161,7 +168,7 @@ async function readDocket(page) {
         },
       };
     },
-    { selectors, attributes },
+    { selectors, attributes, prefix: prefixes.option },
   );
 }
 
@@ -182,7 +189,7 @@ async function typeDraft(op) {
 
 async function choose(op) {
   const { page } = await device(op);
-  const option = page.locator(`${selectors.option}[${attributes.option_key}="${String(op.option_key)}"]`);
+  const option = page.getByTestId(`${prefixes.option}${String(op.option_key)}`);
   if ((await option.count()) === 0) {
     return answer(400, "unknown_option");
   }
@@ -196,15 +203,21 @@ async function choose(op) {
 
 async function tapPrimary(op) {
   const { page } = await device(op);
-  const primary = page.locator(selectors.primary);
   const before = await readDocket(page);
-  if (!before || (await primary.count()) === 0 || (await primary.isDisabled())) {
-    return answer(409, before && before.chosen === null && before.options.some((option) => option.enabled) ? "no_choice" : "disabled", { docket: before });
+  if (!before) {
+    return answer(404, "missing_docket");
   }
-  await primary.click();
+  if (!before.primary.enabled) {
+    const idle = before.chosen === null && before.options.some((option) => option.enabled);
+    return answer(409, idle ? "no_choice" : "disabled", { docket: before });
+  }
+  await page.locator(selectors.primary).click();
   await settle(page);
   const docket = await readDocket(page);
-  if (!docket || docket.answer_state === "applied") {
+  if (!docket) {
+    return answer(404, "missing_docket");
+  }
+  if (docket.answer_state === "applied") {
     return answer(200, "applied", { answer_state: "applied" });
   }
   if (docket.answer_state === "superseded") {
@@ -228,7 +241,7 @@ async function openChat(op) {
   await page.goto(route("chat", op));
   await settle(page);
   const chat = await page.evaluate(
-    ({ selectors: pick, attributes: names }) => {
+    ({ selectors: pick, attributes: names, controls }) => {
       const messages = [...document.querySelectorAll(pick.message)].map((node) => {
         const quote = node.querySelector(pick.quote);
         const body = node.querySelector(pick.message_body) ?? node;
@@ -246,29 +259,44 @@ async function openChat(op) {
         };
       });
       const health = document.querySelector(pick.health);
+      const ready = [pick.composer, pick.composer_send].every((one) => {
+        const node = document.querySelector(one);
+        return Boolean(node) && !node.disabled;
+      });
       return {
         messages,
         banner: health ? health.getAttribute(names.health_kind) : null,
+        composer: { enabled: ready },
+        controls: Object.fromEntries(controls.map((name) => [name, document.querySelectorAll(pick[name]).length])),
         scripts: 0,
         layout: { overflow_x: document.documentElement.scrollWidth > document.documentElement.clientWidth },
       };
     },
-    { selectors, attributes },
+    { selectors, attributes, controls: contract.chat_controls },
   );
   return answer(200, "chat", chat);
+}
+
+async function selectionCount(page) {
+  const badge = page.locator(selectors.selection_count);
+  const shown = (await badge.count()) > 0 ? await badge.first().textContent() : "";
+  return Number.parseInt(shown ?? "", 10);
 }
 
 async function selectMessages(op) {
   const { page } = await device(op);
   for (const id of Array.isArray(op.msg_ids) ? op.msg_ids : []) {
-    const box = page.locator(`${selectors.message}[${attributes.message_id}="${String(id)}"] ${selectors.select}`);
-    if ((await box.count()) === 0) {
+    const row = page.locator(`${selectors.message}[${attributes.message_id}="${String(id)}"]`);
+    if ((await row.count()) === 0) {
       return answer(400, "unknown_message");
     }
-    await box.check();
+    const pick = row.locator(selectors.select);
+    if (!(await pick.isVisible())) {
+      await row.hover();
+    }
+    await pick.click();
   }
-  const count = Number((await page.locator(selectors.selection_count).textContent()) ?? "0");
-  return answer(200, "selection", { count });
+  return answer(200, "selection", { count: await selectionCount(page) });
 }
 
 async function copySelection(op) {
@@ -278,51 +306,108 @@ async function copySelection(op) {
   if (typeof clipboard !== "string") {
     return answer(409, "nothing_copied");
   }
-  const count = await page.locator(`${selectors.select}:checked`).count();
-  return answer(200, "copied", { clipboard, count });
+  return answer(200, "copied", { clipboard, count: await selectionCount(page) });
+}
+
+async function standaloneThemeControls(page) {
+  const named = new RegExp(contract.theme_control.name, "i");
+  let found = page.locator(contract.theme_control.testids);
+  for (const role of contract.theme_control.roles) {
+    found = found.or(page.getByRole(role, { name: named }));
+  }
+  return found.evaluateAll(
+    (nodes, panel) =>
+      nodes
+        .filter((node) => !node.closest(panel))
+        .map((node) => node.getAttribute("aria-label") || node.getAttribute("data-testid") || node.textContent.trim().slice(0, 60) || node.tagName.toLowerCase()),
+    selectors.settings_panel,
+  );
 }
 
 async function themeControls(op) {
   const { page } = await device(op);
-  await page.goto(route("home", op));
+  const standalone = [];
+  for (const view of contract.main_views) {
+    await page.goto(route(view, op));
+    await settle(page);
+    standalone.push(...(await standaloneThemeControls(page)).map((name) => `${view}: ${name}`));
+  }
+  const scanned = { main_ui_toggles: standalone.length, standalone, views_scanned: contract.main_views };
+  const opener = page.locator(selectors.open_settings);
+  if ((await opener.count()) === 0) {
+    return answer(404, "no_settings_control", scanned);
+  }
+  await opener.first().click();
   await settle(page);
-  const toggles = await page.locator(`${selectors.theme_toggle}, ${selectors.theme_option}`).count();
-  await page.goto(route("settings", op));
-  await settle(page);
-  const settings = await page.locator(selectors.theme_option).evaluateAll((nodes, name) => nodes.map((node) => node.getAttribute(name)), attributes.theme);
+  const settings = await page.locator(selectors.theme_option).evaluateAll((nodes, prefix) => nodes.map((node) => (node.getAttribute("data-testid") ?? "").slice(prefix.length)), prefixes.theme_option);
   const applied = await page.evaluate((name) => document.documentElement.getAttribute(name), attributes.theme);
-  return answer(200, "theme_controls", { settings, main_ui_toggles: toggles, applied });
+  return answer(200, "theme_controls", { ...scanned, settings, applied });
 }
 
-async function openProof(op) {
-  const held = await device(op);
-  held.requests.length = 0;
-  held.dialogs = 0;
-  await held.page.goto(route("proof", op));
+function within(promise, fallback) {
+  const late = new Promise((resolve) => {
+    setTimeout(() => resolve(fallback), 1500);
+  });
+  return Promise.race([promise.catch(() => fallback), late]);
+}
+
+function frameOf(request) {
+  try {
+    return request.frame();
+  } catch {
+    return null;
+  }
+}
+
+async function measureProof(held, op, address) {
+  const shell = await held.page.goto(address);
   await settle(held.page);
   const element = await held.page.$(selectors.proof_frame);
   if (!element) {
     return answer(404, "no_proof_frame");
   }
   const frame = await element.contentFrame();
-  const fromFrame = held.requests.filter((request) => request.frame() === frame && !request.isNavigationRequest());
-  let buttons = -1;
-  try {
-    buttons = await frame.locator("button, input[type='submit'], a[href]").count();
-  } catch {
-    buttons = -1;
-  }
+  const framed = held.requests.filter((request) => frameOf(request) === frame && request.failure()?.errorText !== "csp");
+  const asked = framed.filter((request) => request.isNavigationRequest()).length;
+  const landed = held.commits.filter((moved) => moved === frame).length;
+  const left = held.page.url() === address ? 0 : 1;
+  const marked = await within(frame.locator(`[${canary.attribute}]`).count(), 0);
+  const flagged = await within(
+    frame.evaluate((name) => window[name] === true, canary.global),
+    false,
+  );
+  const buttons = await within(frame.locator("button, input[type='submit'], a[href]").count(), -1);
   const response = await held.page.request.get(route("media", op));
   return answer(200, "proof", {
     iframe: {
       sandbox: await element.getAttribute("sandbox"),
       referrerpolicy: await element.getAttribute("referrerpolicy"),
     },
-    scripts: held.dialogs,
-    frame_requests: fromFrame.length,
+    scripts: held.dialogs + marked + (flagged ? 1 : 0),
+    frame_requests: framed.length - asked + Math.max(asked, landed, 1) - 1 + left,
     effect_buttons_in_frame: buttons,
     content_type: response.headers()["content-type"] ?? null,
+    shell_csp: shell ? (shell.headers()["content-security-policy"] ?? "") : "",
   });
+}
+
+async function openProof(op) {
+  const held = await device(op);
+  const origin = new URL(base).origin;
+  const guard = (intercepted) => {
+    const request = intercepted.request();
+    const foreign = frameOf(request) !== held.page.mainFrame() && new URL(request.url()).origin !== origin;
+    return foreign ? intercepted.abort("aborted") : intercepted.continue();
+  };
+  held.requests.length = 0;
+  held.commits.length = 0;
+  held.dialogs = 0;
+  await held.page.route("**/*", guard);
+  try {
+    return await measureProof(held, op, route("proof", op));
+  } finally {
+    await held.page.unroute("**/*", guard);
+  }
 }
 
 async function verifyDownload(op) {

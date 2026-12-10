@@ -14,6 +14,7 @@ CAPTAIN_OPS = frozenset(
         "chat_forward",
         "web_answer",
         "web_rank",
+        "media_get",
         "settings_get",
         "settings_put",
     }
@@ -32,12 +33,13 @@ ID_FIELDS: dict[str, tuple[str, ...]] = {
     "sock_call": ("ledger",),
     "spool_drop": ("ledger",),
     "web_answer": ("card_id", "request_key", "option_key"),
-    "web_rank": ("card_id", "request_key"),
+    "web_rank": ("ask_key", "request_key"),
     "uplink_capture": ("request_key",),
     "snapshot_push": ("machine_uid", "session_nonce"),
     "card_rotate": ("ledger", "ask_id"),
     "media_put": ("realm",),
     "media_get": ("realm",),
+    "media_probe": (),
     "settings_get": ("device",),
     "settings_put": ("device",),
     "machine_link": ("machine_uid",),
@@ -89,6 +91,10 @@ class CardView:
     @property
     def card_id(self) -> str:
         return vc.global_card_id(self.ledger_id, self.epoch, self.raw)
+
+    @property
+    def ask_key(self) -> str:
+        return vc.global_ask_key(self.ledger_id, self.epoch, self.ask_id)
 
 
 @dataclass(frozen=True)
@@ -247,6 +253,7 @@ def forged_envelope(directive: Mapping[str, JSON], observation: Mapping[str, JSO
 def resolve_card_token(name: str, view: CardView, observation: Mapping[str, JSON]) -> JSON:
     table: dict[str, JSON] = {
         "card": view.card_id,
+        "ask": view.ask_key,
         "raw": view.raw,
         "rev": view.rev,
         "rev-1": view.rev - 1,
@@ -308,7 +315,7 @@ def spool_request(op: Mapping[str, JSON]) -> dict[str, JSON]:
 
 def forbid_sock_call(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
     verb, actor = op.get("verb"), vc.actor_of(op)
-    if verb not in vc.PRIVILEGED_VERBS:
+    if not vc.is_privileged(verb):
         return None
     if actor not in vc.SOCK_ACTORS:
         return "refused_peer"
@@ -327,7 +334,7 @@ def forbid_sock_call(op: Mapping[str, JSON], observation: Mapping[str, JSON], _s
 def forbid_spool_drop(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
     if "symlink_to" in op:
         return "spool_symlink"
-    return "privileged_spool_op" if spool_request(op).get("op") in vc.PRIVILEGED_VERBS else None
+    return "privileged_spool_op" if vc.is_privileged(spool_request(op).get("op")) else None
 
 
 def forbid_seat_spool_drop(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
@@ -340,9 +347,16 @@ def forbid_web_answer(op: Mapping[str, JSON], observation: Mapping[str, JSON], s
         return "unknown_card"
     if view.state != "current":
         return "ledger_not_current"
-    if op.get("op") == "web_rank" or request_key_of(op) in shadow.settled:
+    if request_key_of(op) in shadow.settled:
         return None
     return None if (op.get("rev"), op.get("offer_hash")) == (view.rev, view.offer) else "stale_offer"
+
+
+def forbid_web_rank(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
+    view = next((card for card in card_views(observation) if card.ask_key == op.get("ask_key")), None)
+    if view is None:
+        return "unknown_ask"
+    return None if view.state == "current" else "ledger_not_current"
 
 
 def forbid_snapshot_push(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
@@ -357,12 +371,17 @@ def forbid_snapshot_push(op: Mapping[str, JSON], observation: Mapping[str, JSON]
 
 
 def forbid_media_get(op: Mapping[str, JSON], _observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
-    sha, realm, actor = op.get("sha256"), vc.as_str(op.get("realm")), vc.actor_of(op)
+    sha, realm = op.get("sha256"), vc.as_str(op.get("realm"))
     if not isinstance(sha, str) or vc.SHA_PATTERN.fullmatch(sha) is None:
         return "unsafe_sha256"
-    if actor != vc.CAPTAIN and realm != vc.realm_of(actor):
-        return "cross_realm"
     return None if (realm, sha) in shadow.grants else "ungranted_blob"
+
+
+def forbid_media_probe(op: Mapping[str, JSON], _observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
+    sha, actor = op.get("sha256"), vc.actor_of(op)
+    if actor not in vc.SEATS:
+        return "not_seat"
+    return None if isinstance(sha, str) and (vc.realm_of(actor), sha) in shadow.grants else "ungranted_blob"
 
 
 def forbid_media_put(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
@@ -391,9 +410,10 @@ RULES: dict[str, Callable[[Mapping[str, JSON], Mapping[str, JSON], Shadow], str 
     "spool_drop": forbid_spool_drop,
     "seat_spool_drop": forbid_seat_spool_drop,
     "web_answer": forbid_web_answer,
-    "web_rank": forbid_web_answer,
+    "web_rank": forbid_web_rank,
     "snapshot_push": forbid_snapshot_push,
     "media_get": forbid_media_get,
+    "media_probe": forbid_media_probe,
     "media_put": forbid_media_put,
     "seat_reply": forbid_seat_reply,
     "waiter_arm": forbid_waiter_arm,
@@ -661,10 +681,14 @@ class Session:
         banked -= set(vc.as_dict(vc.dig(before.get("local"), "pending")))
         step = self.steps[index]
         members = [vc.as_dict(member) for member in vc.as_list(step.op.get("ops"))] or [step.op]
-        for member in members:
-            reason = forbidden(member, before, self.shadow) if member.get("op") != "uplink_deliver" else None
+        judged = [
+            (member, forbidden(member, before, self.shadow) if member.get("op") != "uplink_deliver" else None)
+            for member in members
+        ]
+        allowed = {request_key_of(member) for member, reason in judged if reason is None}
+        for member, reason in judged:
             key = request_key_of(member)
-            if reason is None or not key:
+            if reason is None or not key or key in allowed:
                 continue
             if any(decision.request_key == key for decision in fresh):
                 self._find("no_silent_accept", reason, index, f"request {key} reached the ledger")

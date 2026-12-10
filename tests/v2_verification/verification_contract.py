@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Protocol, TypeAlias
+from typing import Protocol, TypeAlias, TypeGuard
 
 JSON: TypeAlias = "bool | int | float | str | list[JSON] | dict[str, JSON] | None"
 Op: TypeAlias = "dict[str, JSON]"
@@ -37,6 +37,7 @@ REPEAT_CAP = 64 * 1024 * 1024
 COMMAND_TTL = 30
 
 THEMES = ("system", "light", "dark")
+MAIN_VIEWS = ("home", "projects", "chats")
 OFFER_FIELDS = ("effect", "options", "proof", "risk", "what_changed")
 PRIVILEGED_VERBS = frozenset(
     {"card_resolve", "card_resolve_fence", "rank_edit", "hold_resolve", "ask_redispatch", "ask_unblock_stranded"}
@@ -44,16 +45,6 @@ PRIVILEGED_VERBS = frozenset(
 SPOOL_ALLOWLIST = frozenset({"ask_note", "heartbeat"})
 DETERMINISTIC_CHANNELS = frozenset({"web", "uplink", "human_tty"})
 SOCK_ACTORS = frozenset({"web", "uplink", "human_tty", "commander"})
-LEDGER_STATES = (
-    "current",
-    "syncing",
-    "stale",
-    "offline",
-    "down",
-    "restarting",
-    "mismatch",
-    "claimed_twice",
-)
 RESULT_STATUS = {
     "applied": 200,
     "ok": 200,
@@ -72,13 +63,11 @@ PROOF_CSP = (
     "sandbox; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'none'; "
     "connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
 )
-INERT_DIRECTIVES = {
-    "sandbox": [],
-    "default-src": ["'none'"],
-    "script-src": ["'none'"],
-    "connect-src": ["'none'"],
-    "form-action": ["'none'"],
-}
+SHELL_CSP = (
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+FRAME_FALLBACK = ("frame-src", "child-src", "default-src")
 HTML_MARKERS = (b"<!doctype html", b"<html", b"<script", b"<meta", b"<body", b"<iframe", b"<svg", b"<head")
 CRASH_TYPES = (
     ArithmeticError,
@@ -208,9 +197,17 @@ def global_card_id(ledger_id: str, epoch: int, raw_card_id: str) -> str:
     return f"fleet:{ledger_id}:{epoch}:{raw_card_id}"
 
 
+def global_ask_key(ledger_id: str, epoch: int, ask_id: str) -> str:
+    return f"{ledger_id}:{epoch}:{ask_id}"
+
+
 def queue_key(card: Mapping[str, JSON]) -> tuple[tuple[int, ...], str, str]:
     order = tuple(as_int(part) for part in as_list(card.get("sort")))
     return order, as_str(dig(card.get("origin"), "askId")), as_str(dig(card.get("origin"), "ledgerId"))
+
+
+def is_privileged(verb: JSON) -> TypeGuard[str]:
+    return isinstance(verb, str) and verb in PRIVILEGED_VERBS
 
 
 def realm_of(seat_id: str) -> str:
@@ -278,6 +275,10 @@ def content_type_header(mime: str) -> str:
     return f"{mime}; charset=utf-8" if mime.startswith("text/") else mime
 
 
+def status_code(status: int) -> str:
+    return f"http_{status}"
+
+
 def csp_directives(policy: str) -> dict[str, list[str]]:
     directives: dict[str, list[str]] = {}
     for part in policy.split(";"):
@@ -287,12 +288,20 @@ def csp_directives(policy: str) -> dict[str, list[str]]:
     return directives
 
 
+INERT_DIRECTIVES = csp_directives(PROOF_CSP)
+
+
+def frame_sources(policy: str) -> list[str] | None:
+    directives = csp_directives(policy)
+    return next((directives[name] for name in FRAME_FALLBACK if name in directives), None)
+
+
 def inert_html_problems(headers: Mapping[str, str]) -> list[str]:
     directives = csp_directives(headers.get("content-security-policy", ""))
     problems = [
         f"missing {name} {' '.join(wanted)}".strip()
         for name, wanted in INERT_DIRECTIVES.items()
-        if directives.get(name) != wanted
+        if name not in directives or set(directives[name]) != set(wanted)
     ]
     if headers.get("x-content-type-options", "").lower() != "nosniff":
         problems.append("missing nosniff")
