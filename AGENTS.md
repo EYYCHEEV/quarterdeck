@@ -49,11 +49,69 @@ Web app, from `apps/web`: `npm ci --ignore-scripts`, then the one that fits your
 
 The browser checks need the pinned browser. Never run `npx playwright install`. See [docs/operations/CI.md](docs/operations/CI.md).
 
+Seat runtime and `qd` command (`packages/qd-cli/`, Python 3.11 or newer, standard library only at run time), from the repository root:
+
+```sh
+python3 -B -m unittest discover -s packages/qd-cli/tests -p 'test_*.py' -v
+uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py -v
+PATH="$PWD/packages/qd-cli/bin:$PATH" qd --version
+```
+
+The first line runs the unit tests, the Layer D attack cells (300 seeded schedules per cell) and the planted-bad-example tests for the static checks. The second line runs the Hypothesis property tests; without Hypothesis they skip. There is no build step: `packages/qd-cli/bin/qd` and `PYTHONPATH=packages/qd-cli python3 -m qd_cli` run the source as it is. `packages/qd-cli/tests/live_herdr_smoke.py` drives real agents in a scratch Herdr session; run its `--check` mode first, and never point it at a session you did not create.
+
+Wake extension (`omp-quarterdeck/`): `(cd omp-quarterdeck && bun test)`. It has no build step either.
+
+Static checks, from the repository root. Any failure exits non-zero:
+
+```sh
+python3 -B tools/ci/check_static.py --all
+tools/ci/install-hooks.sh
+```
+
+| Flag | What it runs |
+|---|---|
+| `--no-comments` | `python3 -B tools/ci/no-comments` |
+| `--lint` | `uvx ruff==0.17.6 check packages/qd-cli tools/ci/check_static.py` |
+| `--format` | `uvx ruff==0.17.6 format --check packages/qd-cli tools/ci/check_static.py` |
+| `--types` | `uvx mypy==2.4.1 --config-file pyproject.toml packages/qd-cli/qd_cli tools/ci/check_static.py` |
+| `--dead-code` | `uvx vulture==2.16 packages/qd-cli/qd_cli tools/ci/check_static.py --min-confidence 80` |
+| `--secrets` | `gitleaks detect --source . --no-git --config tools/ci/gitleaks.toml --redact --exit-code 1 --no-banner --verbose` |
+| `--contracts` | The sha256 sums and golden vectors in `apps/server/api/contracts-v1` |
+| `--omp` | `bun test` in `omp-quarterdeck` |
+| `--tlc` | Both TLC runs below. `--all` includes it only where the runner exists |
+
+`tools/ci/install-hooks.sh` turns on `.githooks/pre-commit`, which runs the first seven flags on every commit. Never silence a finding with `# noqa`, `# type: ignore` or a gitleaks allow marker; fix the code. After a contract file changes on purpose, regenerate `SHA256SUMS` with `(cd apps/server/api/contracts-v1 && LC_ALL=C sha256sum *.json > SHA256SUMS)` and say so in the pull request, because `seat-notice-1.json`, `seat-dir-1.json`, `fleet-1.json`, `card-resolve-1.json` and `queue-sort-vectors.json` are shared byte for byte with the `sfleet` repository.
+
+Formal model (`formal/`), from the repository root. The first run must exit `0` with no error. The second must exit non-zero on `Invariant OwedClearedOnlyWithDurableReply is violated`, which proves TLC catches the planted bug. TLC looks for the `.cfg` beside the `.tla`, so give its bare name; `-metadir /tmp/qd-tlc` keeps TLC's scratch files inside the container, which the runner needs under rootless Docker:
+
+```sh
+/data/poweruser/tools/tla/run-tlc formal/SpoolWaiterReceipts.tla -config SpoolWaiterReceipts.cfg -metadir /tmp/qd-tlc
+/data/poweruser/tools/tla/run-tlc formal/SpoolWaiterReceiptsBroken.tla -config SpoolWaiterReceiptsBroken.cfg -metadir /tmp/qd-tlc
+```
+
+Set `QD_TLC_RUNNER` to another TLC wrapper with the same arguments if that path does not exist. [formal/CODE_MAPPING.md](formal/CODE_MAPPING.md) maps each variable and action to its Python function. Change the model and the code in the same pull request.
+
+New app, from `apps/quarterdeck`: `npm ci --ignore-scripts`, then the one that fits your change:
+
+| Command | What it checks |
+|---|---|
+| `npm run check:versions` | The package versions against the pinned list |
+| `npm run typecheck` | Types |
+| `npm run lint` | The lint rules |
+| `npm run test:unit` | Unit tests |
+| `npm run build:a && npm run build:b && npm run check:builds` | Two builds that must match |
+| `npm run check:bundle` | The built bundle against the server |
+| `npm run test:browser` | The app in the pinned browser |
+
 ## Where things are
 
 - `apps/web/`: the web app. Its own README says more.
 - `signup/`, `mail/`, `golive/connect/`, `qd-client-wheel/`, `omp-quarterdeck/`: the bot tools.
-- `tools/ci/`: the pins and scripts that CI uses.
+- `packages/qd-cli/`: the Plane A seat runtime and the `qd` command (`qd_cli/`), the `agy` hook pack (`agent-hooks/agy/hooks.json`) and their tests.
+- `apps/server/api/contracts-v1/`: the versioned contract samples and their `SHA256SUMS`.
+- `formal/`: the TLA+ model of the spool, waiter and receipts, its broken variant, and the code mapping.
+- `tools/ci/`: the pins and scripts that CI uses, and `check_static.py`.
+- `.agents/skills/verify-quarterdeck/`: how an agent proves a change from a clean checkout.
 - `docs/operations/`: [LIFECYCLE.md](docs/operations/LIFECYCLE.md), [CI.md](docs/operations/CI.md), [RELEASES.md](docs/operations/RELEASES.md).
 - `docs/internals/`: [ENGINEERING.md](docs/internals/ENGINEERING.md) holds the engineering rules. The web app's architecture, data interface, tokens and UX rules are in the other files there.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) apply to agents too.

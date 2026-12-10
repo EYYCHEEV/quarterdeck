@@ -1,0 +1,41 @@
+# Message delivery through the spool and hooks
+
+A Captain chat message or a fleet notice reaches the agent as data injected by a hook, and is marked `read` (chat) or `done` (notice) only after the runtime's transcript shows the handoff.
+
+## Sub-features
+
+- Atomic publish into `spool/`; readers ignore dotfiles and deliver each `id` once.
+- `SessionStart` bumps `gen` and writes `owner`.
+- `PreInvocation` injects pending items, records `offer <gen> <turn_id> <inv_id> <msg_id>`, and redelivers after a failed handoff with `redelivery: n`.
+- `PostInvocation` and a zero-tool `Stop` confirm from the transcript: a `read` receipt file first, then the `read` line; `done` for a notice.
+- `Stop` with any reason other than `NO_TOOL_CALL` records `inv_failed` and confirms nothing.
+- A normal `Stop` with no waiter asks once for `qd seat arm`; the `Stop` that ends that forced continuation (`continuationActive` true or `executionNum` above `0`) writes `arm_failed` and asks no more.
+
+## How to get to it (user POV)
+
+The Captain sends a chat message, or `sfleet` publishes a notice file into the seat's `spool/`. The agent sees it at the start of its next invocation as a system message that begins `[qd offer gen=G inv=I count=N]`, followed by one JSON line per message.
+
+## Driving it with the `qd` command
+
+```sh
+qd seat hook SessionStart <<< '{}'
+qd seat enqueue --kind captain_chat --id m-1 --text "hello"
+qd seat hook PreInvocation <<< '{"invocationNum":0,"transcriptPath":"/tmp/t.jsonl"}'
+```
+
+Copy each `injectSteps[].systemMessage.systemMessage` into the transcript file as `{"type":"SYSTEM_MESSAGE","content":"<text>"}`, one JSON object per line, then:
+
+```sh
+qd seat hook PostInvocation <<< '{"invocationNum":0,"transcriptPath":"/tmp/t.jsonl"}'
+cat "$QD_SEAT_DIR/journal"
+ls "$QD_SEAT_DIR/outbox"
+```
+
+Proof: the journal has `offer 1 t1-1 t1-1-i0 m-1` and `read 1 m-1`, and `outbox/` holds one receipt whose `state` is `read`. To prove the failure path, skip the transcript step, send `Stop` with `"terminationReason":"USER_CANCELED"`, run `PreInvocation` again, and see `gen` go up by one, `"redelivery":1` in the injected line, and no `read` line for the old `gen`.
+
+## Gotchas
+
+- The hook finds the seat from `QD_SEAT_DIR` or `QD_SEAT`. Without either it prints `{}` and a line on standard error.
+- The hook finds the runtime from `QD_OWNER_PID` and `QD_OWNER_START`, or by walking up past `sh` and `bash`. Run from a different shell and the owner changes, which bumps `gen`. That is the resume rule, not a bug.
+- A message that fails three handoffs in a row stops being fenced; `qd seat status` lists it under `wake_unconfirmed`.
+- At most 32 messages are injected per invocation; the rest follow in the next one.
