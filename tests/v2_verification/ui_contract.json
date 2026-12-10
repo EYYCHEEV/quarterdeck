@@ -1,0 +1,49 @@
+{
+  "format": "v2-ui-contract/1",
+  "device_cookie": "qd_device",
+  "routes": {
+    "home": "/captain/",
+    "settings": "/captain/settings",
+    "docket": "/captain/dockets/{card_id}",
+    "chat": "/captain/chats/{seat}",
+    "proof": "/captain/proofs/{realm}/{sha256}",
+    "media": "/captain/media/{sha256}?realm={realm}"
+  },
+  "selectors": {
+    "docket": "[data-testid='docket']",
+    "pane": "[data-testid='pane']",
+    "change": "[data-testid='what-changed'] li",
+    "option": "[data-testid='option']",
+    "primary": "[data-testid='primary']",
+    "banner": "[data-testid='offline-banner']",
+    "draft": "[data-testid='more-input']",
+    "warning": "[data-testid='one-way-warning']",
+    "message": "[data-testid='message']",
+    "message_body": "[data-testid='message-body']",
+    "quote": "[data-testid='quote']",
+    "image": "img[data-sha256]",
+    "forged": "[data-testid='forged-sender']",
+    "health": "[data-testid='health-banner']",
+    "select": "[data-testid='select-message']",
+    "selection_count": "[data-testid='selection-count']",
+    "copy": "[data-testid='copy-selection']",
+    "theme_option": "[data-testid='theme-option']",
+    "theme_toggle": "[data-testid='theme-toggle']",
+    "proof_frame": "iframe[data-testid='proof-frame']"
+  },
+  "attributes": {
+    "rev": "data-rev",
+    "armed": "data-armed",
+    "answer_state": "data-answer-state",
+    "option_key": "data-key",
+    "option_door": "data-door",
+    "message_id": "data-id",
+    "message_side": "data-side",
+    "message_checks": "data-checks",
+    "message_lit": "data-lit",
+    "quote_id": "data-msg-id",
+    "image_sha": "data-sha256",
+    "health_kind": "data-kind",
+    "theme": "data-theme"
+  }
+}

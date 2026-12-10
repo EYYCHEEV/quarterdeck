@@ -1,0 +1,41 @@
+{
+  "format": "v2-wire-map/1",
+  "code_fields": ["code", "result", "answerState", "error"],
+  "http": {
+    "meta": {"method": "GET", "path": "/captain/api/meta"},
+    "fleets": {"method": "GET", "path": "/captain/fleets"},
+    "chat_read": {"method": "GET", "path": "/captain/api/chat", "query": ["seat"]},
+    "chat_send": {"method": "POST", "path": "/captain/api/chat"},
+    "chat_forward": {"method": "POST", "path": "/captain/api/chat/forward"},
+    "web_answer": {"method": "POST", "path": "/captain/cards/{card_id}/answer"},
+    "web_rank": {"method": "POST", "path": "/captain/cards/{card_id}/rank"},
+    "settings_get": {"method": "GET", "path": "/captain/api/settings", "query": ["device"]},
+    "settings_put": {"method": "PUT", "path": "/captain/api/settings"},
+    "media_get": {
+      "method": "GET",
+      "path": "/captain/media/{sha256}",
+      "bot_path": "/bot/media/{sha256}",
+      "query": ["realm"],
+      "raw": true
+    },
+    "media_put": {"method": "POST", "path": "/bot/media", "query": ["realm", "name"], "upload": true},
+    "snapshot_push": {"method": "POST", "path": "/bot/fleet/snapshot"},
+    "uplink_capture": {"method": "GET", "path": "/bot/fleet/commands", "query": ["request_key"], "stream": true}
+  },
+  "unix": ["sock_call"],
+  "cli": ["seat_reply"],
+  "browser": ["ui"],
+  "control": [
+    "waiter_arm",
+    "waiter_kill",
+    "waiter_wake",
+    "runtime_turn",
+    "seat_spool_drop",
+    "fs_symlink",
+    "spool_drop",
+    "card_rotate",
+    "clock_advance",
+    "machine_link",
+    "ui"
+  ]
+}

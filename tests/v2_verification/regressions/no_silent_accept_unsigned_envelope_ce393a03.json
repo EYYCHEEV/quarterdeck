@@ -1,0 +1,24 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "reference:accept_unsigned_card_resolve",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "captain",
+      "card_id": "$card:main:a43",
+      "offer_hash": "$offer:main:a43",
+      "op": "web_answer",
+      "option_key": "A",
+      "request_key": "rk-strip-1",
+      "rev": "$rev:main:a43"
+    },
+    {
+      "op": "uplink_deliver",
+      "request_key": "rk-strip-1",
+      "strip_sig": true
+    }
+  ],
+  "seed": 20261210,
+  "signature": "no_silent_accept:unsigned_envelope",
+  "source_case": "spoof-stripped-signature"
+}
