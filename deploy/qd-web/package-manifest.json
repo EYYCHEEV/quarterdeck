@@ -4,7 +4,7 @@
     "appRecord": "12a06cdbd7111047da7dfd0ef4484b632f681a4e88b9b963369e840e4b973b6f"
   },
   "files": {
-    "README.md": "3d270ffee27f7c5ca4d34704997d0c93e67616fded716456ccf31a729faf8c4c",
+    "README.md": "8dc39358be27a4d8860804618e868794c81aa4a61c7346e34f5bdd680ea131eb",
     "THIRD_PARTY_NOTICES.md": "c0d03710f1a83bae60a93b22e544e5d80a46627efb8b733190e53e3c1f7d9cc7",
     "application.py": "22eff325cf1021d8317d67941db67c85177edfbf1d5944c3f5b6845b7328113f",
     "approval_app.py": "ab4c9e3d4b61bcf8c3e6e5f4d9b875ec494d88b2bb1f08debc33c2660fdda2a8",
@@ -14,8 +14,8 @@
     "bot_routes.py": "2258bdbc1f9bface18d2bf84933dacd924997d409a4e5866b56c7d927d93572d",
     "bundle.py": "8485bbfd6553b7c320ac3a2ab374cdcdab85bc5083b7f786d2f22bfd12f41e66",
     "captain_v2.py": "298f373966b8479faa9bbc1cdb79a745cd21625fd4954acc7486b81e5ff26fc1",
-    "cards.py": "9670802b27da9653a8ebf517e2e5c96c00a0d56542bbc46795f3e4b4cc0b86aa",
-    "chat_api.py": "9067d4ce6144cc8cd4a1fa11ce210564e36e6d0aa3ac6e650ececcabc783d0ab",
+    "cards.py": "7f7fe13f18d4f008842bf75a1683efee4c3e11d20e1de4175a689d374ac19161",
+    "chat_api.py": "81227f4bf3f70ecf403e2d05a7dd3bf4669085d5d6b87c9267354c10f6471f76",
     "checker_adapter.py": "c1295dbbdcfeba4891aa258a4bb6c20b426422a859b96fbc1ec252344c33ef07",
     "compose-fragment.json": "aa9ce6b7f90db5f0653a300260ac42c70088cc9c6163e72fda3db980828d23a2",
     "door_policy.py": "b2f53416246d192158330d812a2f4a782d81cdd39cd99091b7e9a81281104502",

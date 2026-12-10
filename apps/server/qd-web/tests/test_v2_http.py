@@ -38,6 +38,18 @@ def zulu(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def local_home() -> Any:
+    server_root = support.lane_paths.SERVER
+    if server_root is None:
+        raise unittest.SkipTest("qd-local is not in the lane tree")
+    kept = list(sys.path)
+    sys.path.insert(0, str(Path(server_root) / "qd-local" / "tests"))
+    try:
+        return importlib.import_module("support").Home()
+    finally:
+        sys.path[:] = kept
+
+
 class Gate:
     def __init__(self, clock: Any) -> None:
         self.clock = clock
@@ -722,6 +734,146 @@ class SeatChatRouteTests(HostedCase):
         self.assertEqual(self.upload("bot-b", data), contract)
         status, sent = self.send("bot-c", attachments=[contract])
         self.assertEqual((status, sent["attachments"]), (200, [contract]))
+
+    def test_a_file_is_sent_without_a_caption_and_its_seat_reads_it(self) -> None:
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        status, sent = self.send("bot-c", text="", attachments=[held])
+        self.assertEqual((status, sent["text"], sent["attachments"]), (200, "", [held]))
+        recipient, subject, body, _ = self.mail.send_calls[0]
+        mailed = json.loads(body)
+        self.assertEqual(
+            (recipient, subject, mailed["text"], mailed["attachments"]),
+            ("bot-c", "CHAT: bot-c", "", [held]),
+        )
+        self.assertTrue(self.store.granted(held["sha256"], "seat:bot-c"))
+        shown = self.thread("bot-c")["messages"]
+        self.assertEqual(
+            [(message["id"], message["text"], message["attachments"]) for message in shown],
+            [(sent["id"], "", [held])],
+        )
+        self.assertEqual((self.row("bot-c")["last"], self.row("bot-c")["preview"]), (sent["id"], ""))
+
+    def test_a_file_without_a_caption_is_forwarded_and_its_seat_reads_it(self) -> None:
+        held = self.upload("bot-b", b"notes from bot-b\n")
+        source = self.say("bot-b", "bot-b", "", "b1@example.test", attachments=[held])
+        origin = {
+            "seatId": "bot-b",
+            "messageId": source,
+            "from": "bot",
+            "at": iso(self.clock.now),
+            "textSha256": hashlib.sha256(b"").hexdigest(),
+        }
+        received = self.thread("bot-b")["messages"]
+        self.assertEqual(
+            [(message["id"], message["text"], message["attachments"]) for message in received],
+            [(source, "", [held])],
+        )
+        request = {
+            "fromSeatId": "bot-b",
+            "messageId": source,
+            "clientId": "client-9",
+            "csrf": "t",
+        }
+        forwarded = self.handle("POST", "/captain/api/chat/bot-c/forward", request)
+        claimed = self.send(
+            "bot-c",
+            text="",
+            clientId="client-10",
+            attachments=[held],
+            forwardedFrom=origin,
+        )
+        for number, (status, sent) in enumerate((forwarded, claimed)):
+            with self.subTest(route=("forward", "send")[number]):
+                self.assertEqual(
+                    (status, sent["text"], sent["attachments"], sent["forwardedFrom"]),
+                    (200, "", [held], origin),
+                )
+                recipient, _, body, _ = self.mail.send_calls[number]
+                mailed = json.loads(body)
+                self.assertEqual(
+                    (recipient, mailed["text"], mailed["attachments"], mailed["forwardedFrom"]),
+                    ("bot-c", "", [held], origin),
+                )
+        self.assertTrue(self.store.granted(held["sha256"], "seat:bot-c"))
+        shown = self.thread("bot-c")["messages"]
+        self.assertEqual(
+            [(message["id"], message["text"], message["attachments"], message["forwardedFrom"]) for message in shown],
+            [(sent["id"], "", [held], origin) for _, sent in (forwarded, claimed)],
+        )
+
+    def test_a_message_with_no_text_and_no_file_is_refused(self) -> None:
+        foreign = self.upload("bot-c", b"notes from bot-c\n")
+        bare = self.say("bot-b", "bot-b", "", "b1@example.test")
+        unheld = self.say("bot-b", "bot-b", "", "b2@example.test", attachments=[foreign])
+        self.assertEqual(self.send("bot-c", text=""), (400, {"error": "text"}))
+        for source in (bare, unheld):
+            with self.subTest(source=source):
+                request = {
+                    "fromSeatId": "bot-b",
+                    "messageId": source,
+                    "clientId": "client-9",
+                    "csrf": "t",
+                }
+                reply = self.handle("POST", "/captain/api/chat/bot-c/forward", request)
+                self.assertEqual(reply, (400, {"error": "text"}))
+        self.assertEqual(self.mail.send_calls, [])
+        self.assertEqual(self.thread("bot-c")["messages"], [])
+
+    def test_local_and_hosted_take_the_same_file_without_a_caption(self) -> None:
+        data = b"notes from bot-b\n"
+        contract = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "mime": "text/plain; charset=utf-8",
+            "size": len(data),
+            "name": "notes.txt",
+        }
+        home = local_home()
+        self.addCleanup(home.close)
+        home.register("bot-b")
+        home.register("bot-c")
+        home.login()
+        self.assertEqual(home.upload("bot-b", data, "notes.txt")["sha256"], contract["sha256"])
+        self.assertEqual(self.upload("bot-b", data), contract)
+        path = "/captain/api/chat/bot-c/send"
+        request = {
+            "text": "",
+            "clientId": "client-1",
+            "csrf": home.csrf,
+            "attachments": [contract],
+        }
+        empty = {"text": "", "clientId": "client-2", "csrf": home.csrf}
+        local = home.call("POST", path, request)
+        hosted = self.handle("POST", path, request)
+        inbox = home.seat({"op": "inbox", "seat_id": "bot-c"})["messages"]
+        answers = {
+            "local": (
+                (local.status, local.json),
+                inbox[0],
+                home.call("GET", "/captain/api/chat/bot-c").json["messages"],
+                home.call("POST", path, empty).status,
+            ),
+            "hosted": (
+                hosted,
+                json.loads(self.mail.send_calls[0][2]),
+                self.thread("bot-c")["messages"],
+                self.handle("POST", path, empty)[0],
+            ),
+        }
+        for mode, ((status, sent), delivered, shown, refused) in answers.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    (status, sent["from"], sent["text"], sent["attachments"]),
+                    (200, "captain", "", [contract]),
+                )
+                self.assertEqual((delivered["text"], delivered["attachments"]), ("", [contract]))
+                self.assertEqual(
+                    [(message["id"], message["text"], message["attachments"]) for message in shown],
+                    [(sent["id"], "", [contract])],
+                )
+                self.assertEqual(refused, 400)
+        self.assertEqual(len(home.call("GET", "/captain/api/chat/bot-c").json["messages"]), 1)
+        self.assertEqual(len(self.thread("bot-c")["messages"]), 1)
+        self.assertEqual(len(self.mail.send_calls), 1)
 
     def test_a_forward_carries_where_the_message_came_from(self) -> None:
         held = self.upload("bot-b", b"notes from bot-b\n")

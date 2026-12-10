@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import TracebackType
@@ -1365,9 +1365,10 @@ class CardService:
         bot: str,
         text: str,
         request_id: str,
+        attachments: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[str, str]:
         bot = self._chat_bot(bot, self._chat_set())
-        if not isinstance(text, str) or not text:
+        if not isinstance(text, str) or not (text or attachments):
             raise ChatTextRefusedError("chat text is invalid")
         return bot, self._request(request_id)
 
@@ -1470,7 +1471,7 @@ class CardService:
         quote: Any = None,
         extra: Mapping[str, Any] | None = None,
     ) -> tuple[str, bool]:
-        bot, request_id = self.check_chat_send(bot, text, request_id)
+        bot, request_id = self.check_chat_send(bot, text, request_id, (extra or {}).get("attachments", ()))
         if not isinstance(fresh, bool):
             raise CardRefusedError("chat freshness is invalid")
         return self.mail.send_chat(

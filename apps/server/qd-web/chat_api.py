@@ -375,17 +375,18 @@ class ChatApi:
         if not isinstance(csrf, str):
             raise cards.CardRefusedError("chat csrf is invalid")
         owner = self.sessions.authorize_post(request, csrf)
+        extra: dict[str, Any] = {}
+        if "attachments" in payload:
+            extra["attachments"] = self.service.check_chat_attachments(payload["attachments"])
         bot, client_id = self.service.check_chat_send(
             payload["bot"] if seat is None else seat,
             payload["text"],
             payload["clientId"],
+            extra.get("attachments", ()),
         )
         quote = payload.get("quote")
         if "quote" in payload:
             self.service.check_chat_quote(bot, quote)
-        extra: dict[str, Any] = {}
-        if "attachments" in payload:
-            extra["attachments"] = self.service.check_chat_attachments(payload["attachments"])
         if "forwardedFrom" in payload:
             extra["forwardedFrom"] = self._origin(payload["forwardedFrom"], payload["text"])
         return self._deliver(request, owner, bot, client_id, payload["text"], quote, extra or None)
@@ -406,7 +407,12 @@ class ChatApi:
         )
         if source is None:
             raise cards.ChatForwardRefusedError("chat forward source is invalid")
-        bot, client_id = self.service.check_chat_send(seat, source["text"], payload["clientId"])
+        bot, client_id = self.service.check_chat_send(
+            seat,
+            source["text"],
+            payload["clientId"],
+            source.get("attachments", ()),
+        )
         extra: dict[str, Any] = {"forwardedFrom": origin_of(origin_seat, source)}
         if "attachments" in source:
             extra["attachments"] = source["attachments"]
