@@ -1,6 +1,6 @@
 # MinIO presigned storage vs disk streaming: benchmark report
 
-Generated 2026-12-10T05:33:04Z by `apps/server/media_store/bench_minio_vs_disk.py`.
+Generated 2026-12-10T10:15:02Z by `apps/server/media_store/bench_minio_vs_disk.py`.
 Checks passed: 49 of 49.
 Environment: Python 3.14.4 on Linux x86_64,
 image `cgr.dev/chainguard/minio@sha256:bdc5442177f98db42a9ea517106626709133cfd72fe2f109410b8c68f4ac32d4`.
@@ -44,14 +44,14 @@ A download on the presigned path is the qd-web redirect plus the store GET.
 
 | Artifact | Bytes | Operation | n | Disk p50 | Disk p95 | Disk max | Presigned p50 | Presigned p95 | Presigned max |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 200 KB PNG screenshot | 200078 | upload | 30 | 1.10 | 1.69 | 1.95 | 4.84 | 5.83 | 8.72 |
-| 200 KB PNG screenshot | 200078 | download | 30 | 0.58 | 0.74 | 0.78 | 1.98 | 2.47 | 2.59 |
-| 4 MB WebM video | 4194304 | upload | 12 | 5.08 | 5.73 | 5.73 | 12.99 | 13.92 | 13.92 |
-| 4 MB WebM video | 4194304 | download | 12 | 2.46 | 3.96 | 3.96 | 3.65 | 7.45 | 7.45 |
-| 50 KB HTML proof | 50000 | upload | 30 | 0.53 | 1.09 | 1.29 | 1.14 | 1.66 | 1.80 |
-| 50 KB HTML proof | 50000 | download | 30 | 0.33 | 0.57 | 0.60 | 0.44 | 0.61 | 0.63 |
-| 15 MB bundle | 15001168 | upload | 8 | 14.26 | 16.09 | 16.09 | 33.82 | 34.93 | 34.93 |
-| 15 MB bundle | 15001168 | download | 8 | 8.26 | 9.92 | 9.92 | 8.78 | 10.73 | 10.73 |
+| 200 KB PNG screenshot | 200078 | upload | 30 | 0.94 | 1.43 | 2.71 | 3.65 | 6.96 | 7.33 |
+| 200 KB PNG screenshot | 200078 | download | 30 | 0.64 | 0.97 | 1.12 | 1.42 | 1.87 | 1.90 |
+| 4 MB WebM video | 4194304 | upload | 12 | 4.64 | 13.11 | 13.11 | 12.74 | 14.02 | 14.02 |
+| 4 MB WebM video | 4194304 | download | 12 | 2.44 | 3.14 | 3.14 | 3.60 | 6.95 | 6.95 |
+| 50 KB HTML proof | 50000 | upload | 30 | 0.55 | 0.93 | 0.95 | 1.07 | 1.54 | 1.97 |
+| 50 KB HTML proof | 50000 | download | 30 | 0.38 | 0.66 | 1.15 | 0.40 | 0.76 | 0.80 |
+| 15 MB bundle | 15001168 | upload | 8 | 14.21 | 24.37 | 24.37 | 31.84 | 35.75 | 35.75 |
+| 15 MB bundle | 15001168 | download | 8 | 7.38 | 10.49 | 10.49 | 8.83 | 19.28 | 19.28 |
 
 HTML proofs use the qd-web disk path on both backends, so their presigned columns measure that path.
 
@@ -59,8 +59,8 @@ HTML proofs use the qd-web disk path on both backends, so their presigned column
 
 | Pattern | n | Disk p50 | Disk p95 | Disk max | Presigned p50 | Presigned p95 | Presigned max |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| sequential | 10 | 0.39 | 0.92 | 0.92 | 1.86 | 2.88 | 2.88 |
-| random | 10 | 0.34 | 0.44 | 0.44 | 1.92 | 2.41 | 2.41 |
+| sequential | 10 | 0.41 | 0.87 | 0.87 | 1.99 | 2.57 | 2.57 |
+| random | 10 | 0.33 | 0.47 | 0.47 | 1.76 | 2.19 | 2.19 |
 
 ## Peak memory of the qd-web reference server
 
@@ -68,8 +68,8 @@ Load: all latency runs, 8 concurrent 15 MB uploads and downloads, 4 concurrent 1
 
 | Backend | Peak RSS (MiB) | Container cap (MiB) | Share of cap |
 | --- | --- | --- | --- |
-| disk | 102.7 | 1024 | 10.0% |
-| s3-presigned | 32.5 | 1024 | 3.2% |
+| disk | 103.1 | 1024 | 10.1% |
+| s3-presigned | 32.8 | 1024 | 3.2% |
 
 ## Grant enforcement on 206 Range
 
@@ -77,9 +77,9 @@ Load: all latency runs, 8 concurrent 15 MB uploads and downloads, 4 concurrent 1
 | --- | --- | --- |
 | Ungranted realm | 403 at qd-web | 403 at qd-web, no URL issued |
 | Foreign blob vs missing blob | identical answers: True | identical answers: True |
-| New request after revocation | 403 in 0.52 ms | 403 in 0.92 ms |
-| URL or stream held before revocation | in-flight stream cut after 1048576 of 15001168 bytes | answers 206 for 59.01 s more (URL was 1.0 s old, lifetime 60 s) |
-| Expired presigned URL | not applicable | 403 after 4.8 s with a 5 s lifetime |
+| New request after revocation | 403 in 0.74 ms | 403 in 0.78 ms |
+| URL or stream held before revocation | in-flight stream cut after 1048576 of 15001168 bytes | answers 206 for 59.11 s more (URL was 1.0 s old, lifetime 60 s) |
+| Expired presigned URL | not applicable | 403 after 4.13 s with a 5 s lifetime |
 | Tampered signed override | not applicable | 403 |
 | Upload of other bytes | 422 from the qd-web hash check | 400 from the store |
 
@@ -91,13 +91,13 @@ revoked, so it is at most the configured lifetime (60 s default, 300 s hard cap)
 
 | Scenario | Measured |
 | --- | --- |
-| Store down, state routes | all 200: True; p50 0.51 ms during vs 0.32 ms before |
+| Store down, state routes | all 200: True; p50 0.33 ms during vs 0.32 ms before |
 | Store down, media bytes | first hop 307, then `Media storage unavailable` with retry after 5 s |
 | Store down, HTML preview | 200 from qd-web |
 | Store down, upload | PUT connection refused; grant lookup 404 |
-| Store back after 0.36 s | retry succeeds: True |
+| Store back after 0.35 s | retry succeeds: True |
 | qd-web down, new request | connection refused |
-| qd-web down, held URL | refused 59.0 s after the stop, 60.02 s after issue |
+| qd-web down, held URL | refused 59.09 s after the stop, 60.11 s after issue |
 | qd-web restarted | kept grant 206, revoked grant 403 |
 
 State routes here are the reference server's `state.db` routes. They stand in for chat and Decision

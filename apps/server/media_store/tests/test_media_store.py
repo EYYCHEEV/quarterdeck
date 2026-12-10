@@ -4,6 +4,7 @@ import base64
 import datetime
 import decimal
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -20,7 +21,7 @@ import time
 import unittest
 import urllib.parse
 import zlib
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest import mock
 
 from media_store import backends, bench_minio_vs_disk, exif_clean, httpd, minio_local, sample_media, sigv4
@@ -95,6 +96,20 @@ def call(
 ) -> sigv4.HttpResult:
     sent = {"Authorization": f"Bearer {token}", **(headers or {})}
     return sigv4.send(method, f"http://127.0.0.1:{port}{path}", headers=sent, body=body)
+
+
+def upload_with_lengths(port: int, token: str, lengths: tuple[str, ...], body: bytes) -> tuple[int, dict[str, Any]]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.putrequest("POST", "/bot/media")
+        connection.putheader("Authorization", f"Bearer {token}")
+        for length in lengths:
+            connection.putheader("Content-Length", length)
+        connection.endheaders(body)
+        answer = connection.getresponse()
+        return answer.status, json.loads(answer.read())
+    finally:
+        connection.close()
 
 
 def comparable(result: sigv4.HttpResult) -> tuple[int, dict[str, str], bytes]:
@@ -945,6 +960,21 @@ class HttpAdapterTests(unittest.TestCase):
         accepted = call(self.port, token, "POST", "/bot/media/plan", body=template.format(4096).encode())
         self.assertEqual((accepted.status, json.loads(accepted.body)["mode"]), (200, "direct"))
 
+    def test_content_length_must_be_sent_once_as_ascii_digits(self) -> None:
+        token = self.tokens[REALM_B]
+        bundle = sample_media.bundle(2048, 13)
+        exact = str(len(bundle))
+        for lengths in (("1_0",), ("+10",), ("\xa010",), ("10 ",), (exact, exact), (exact, "10")):
+            with self.subTest(lengths=lengths):
+                status, refused = upload_with_lengths(self.port, token, lengths, bundle)
+                self.assertEqual((status, refused["error"]), (400, "bad_content_length"))
+        status, oversized = upload_with_lengths(self.port, token, ("9" * 5000,), bundle)
+        self.assertEqual((status, oversized["error"]), (413, "media_too_large"))
+        self.assertEqual(call(self.port, token, "HEAD", f"/bot/media/{digest(bundle)}").status, 404)
+        self.assertEqual(list((self.root / "media" / "tmp").iterdir()), [])
+        status, stored = upload_with_lengths(self.port, token, (exact,), bundle)
+        self.assertEqual((status, stored["sha256"]), (201, digest(bundle)))
+
     def test_truncated_upload_is_refused_and_leaves_nothing_behind(self) -> None:
         token = self.tokens[REALM_A]
         bundle = sample_media.bundle(8192, 12)
@@ -1102,6 +1132,25 @@ class S3BackendZeroEgressTests(unittest.TestCase):
         self.backend.complete_upload(REALM_A, self.sha256)
         self.catalog.share(REALM_A, REALM_B, self.sha256)
         self.assertEqual(self.location(REALM_B).path, self.location(REALM_A).path)
+
+    def test_share_keeps_the_copy_the_target_realm_already_holds(self) -> None:
+        captain = backends.CAPTAIN_REALM
+        self.plan(REALM_A)
+        self.backend.complete_upload(REALM_A, self.sha256)
+        self.catalog.share(REALM_A, captain, self.sha256)
+        self.plan(REALM_B)
+        self.backend.complete_upload(REALM_B, self.sha256)
+        self.catalog.share(REALM_B, captain, self.sha256)
+        self.assertEqual(self.location(captain).path, self.location(REALM_A).path)
+        self.assertNotEqual(self.location(captain).path, self.location(REALM_B).path)
+        html = sample_media.html_proof(8192, 3)
+        info = self.backend.ingest(REALM_A, io.BytesIO(html), declared_mime="text/html")
+        self.catalog.share(REALM_A, captain, info.sha256)
+        self.backend.begin_upload(backends.UploadIntent(REALM_B, info.sha256, len(html), "image/png"))
+        self.backend.complete_upload(REALM_B, info.sha256)
+        self.catalog.share(REALM_B, captain, info.sha256)
+        response = self.backend.serve(captain, info.sha256)
+        self.assertEqual((response.status, b"".join(response.body)), (200, html))
 
     def test_fleet_plan_must_name_its_own_ledger(self) -> None:
         realm, other = backends.fleet_realm(LEDGER), backends.fleet_realm(OTHER_LEDGER)
@@ -1262,6 +1311,19 @@ class LiveMinioTests(unittest.TestCase):
         backend.complete_upload(REALM_B, sha256)
         claimed = backends.fetch_presigned(self.redirect(backend, REALM_B, sha256), range_header="bytes=100-199")
         self.assertEqual(claimed.status, 404)
+
+    def test_phantom_share_cannot_break_a_copy_shared_from_a_real_upload(self) -> None:
+        captain = backends.CAPTAIN_REALM
+        catalog, backend = self.backend()
+        data = sample_media.webm(200_000, 41)
+        sha256 = self.upload(backend, REALM_A, data, "video/webm")
+        catalog.share(REALM_A, captain, sha256)
+        backend.begin_upload(backends.UploadIntent(REALM_B, sha256, len(data), "video/webm"))
+        backend.complete_upload(REALM_B, sha256)
+        catalog.share(REALM_B, captain, sha256)
+        self.assertEqual(backends.fetch_presigned(self.redirect(backend, REALM_B, sha256)).status, 404)
+        kept = backends.fetch_presigned(self.redirect(backend, captain, sha256))
+        self.assertEqual((kept.status, digest(kept.body)), (200, sha256))
 
     def test_revocation_window_is_the_remaining_lifetime(self) -> None:
         catalog, backend = self.backend(ttl_s=3)

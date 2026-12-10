@@ -24,13 +24,19 @@ This is a prototype measured against MinIO. Cloudflare R2 is a recommendation, n
 - Every read, including every `206 Range` request, is checked against `blob_grants(realm, sha256)`.
 - A realm that has no grant gets the same answer for a blob that exists elsewhere and a blob that exists nowhere.
 - A second realm gets a grant only by uploading the bytes itself, or when `qd-web` shares the blob to it.
+- Sharing never replaces a copy the target realm already holds, so a realm that only claimed an upload cannot
+  break it. Revoke the target's grant first to point it at another copy.
 - Each grant keeps the content type its own realm declared. A realm never sees how another realm declared the
   same bytes.
 - Fleet proof manifests sync on their own. Fleet proof bytes are accepted only when the fleet opted in
   (`fleet_media_policy`) or the Captain asked for that proof (`proof_fetches`).
 - A `fleet:<ledger>` realm must name its own ledger on every upload. No other realm may name a ledger, settle a
   fetch request or read the ledger's proof list. The proof list is for that fleet and the `captain` realm.
+- A fleet upload sent through `qd-web` (`POST /bot/media`, the disk path) must also pin its proof with
+  `?sha256=<hex>`. Without the pin it is refused with `422 proof_not_in_manifest`.
 - An upload that ends before its `Content-Length` is refused with `400 incomplete_upload` and stores nothing.
+- `Content-Length` must be sent once, as ASCII digits only. Anything else is refused with
+  `400 bad_content_length`.
 - HTML is served only by `qd-web`, with `X-Content-Type-Options: nosniff` and the inert scripts-off
   `Content-Security-Policy`. Anything that is not an image, a video, HTML or plain text is an attachment.
 
@@ -56,8 +62,13 @@ From the repository root:
 ```sh
 PYTHONPATH=apps/server python3 -B -m unittest discover -s apps/server/media_store/tests -p 'test_*.py' -v
 PYTHONPATH=apps/server python3 -B apps/server/media_store/bench_minio_vs_disk.py
+uvx ruff==0.17.6 check apps/server/media_store
+uvx ruff==0.17.6 format --check apps/server/media_store
+MYPYPATH=apps/server uvx mypy==2.4.1 --strict apps/server/media_store
 uvx vulture==2.16 apps/server/media_store --min-confidence 60
 ```
+
+`MYPYPATH=apps/server` lets mypy find `media_store` under the repository's `explicit_package_bases` setting.
 
 The live MinIO tests and the benchmark need Docker and a pin file that names the image. Set
 `QD_MINIO_IMAGE_PIN` to its path. The image is never pulled. Without them the live tests are skipped.

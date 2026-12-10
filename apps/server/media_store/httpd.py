@@ -65,12 +65,12 @@ def not_found() -> backends.MediaError:
 
 
 def request_body(environ: WSGIEnvironment, limit: int) -> BoundedBody:
-    try:
-        length = int(environ.get("CONTENT_LENGTH") or "")
-    except ValueError as error:
-        raise backends.MediaRejectedError(
-            "upload needs a Content-Length", status=411, code="length_required"
-        ) from error
+    declared = str(environ.get("CONTENT_LENGTH", ""))
+    if not declared:
+        raise backends.MediaRejectedError("upload needs a Content-Length", status=411, code="length_required")
+    if not (declared.isascii() and declared.isdigit()):
+        raise backends.MediaRejectedError("Content-Length must be one run of ASCII digits", code="bad_content_length")
+    length = backends._clamped(declared, limit + 1)
     backends.require_size(length, limit)
     return BoundedBody(environ["wsgi.input"], length)
 
@@ -199,6 +199,9 @@ class _Handler(WSGIRequestHandler):
         environ = super().get_environ()
         if self.headers.get("content-type") is None:
             del environ["CONTENT_TYPE"]
+        lengths = self.headers.get_all("content-length", [])
+        if len(lengths) > 1:
+            environ["CONTENT_LENGTH"] = ",".join(lengths)
         return environ
 
 

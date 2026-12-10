@@ -370,6 +370,8 @@ class MediaCatalog:
         with self._write() as db:
             if not self.granted(source_realm, sha256):
                 raise MediaDeniedError
+            if self.granted(target_realm, sha256):
+                return
             db.execute(
                 "INSERT OR REPLACE INTO remote_objects "
                 "SELECT ?, sha256, mime, size_bytes, object_key, 1, NULL, ? FROM remote_objects "
