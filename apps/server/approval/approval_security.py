@@ -304,7 +304,7 @@ GLOBAL_CLOSE = 900
 AUTH_WINDOW = 60
 AUTH_SESSION_LIMIT = 30
 AUTH_GLOBAL_LIMIT = 120
-MAX_CSRF_PER_SESSION = 8
+MAX_CSRF_PER_POOL = 8
 CSRF_REFUSAL_REASONS = ("malformed", "unknown-or-used", "expired")
 AUTH_REFUSAL_REASONS = (
     "no-session",
@@ -531,7 +531,8 @@ class ApprovalState:
                 CREATE TABLE IF NOT EXISTS csrf (
                     token_hash BLOB PRIMARY KEY,
                     owner_hash BLOB NOT NULL,
-                    expires REAL NOT NULL
+                    expires REAL NOT NULL,
+                    rotated INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS used_totp (
                     step INTEGER PRIMARY KEY,
@@ -591,6 +592,13 @@ class ApprovalState:
                     database.execute("ALTER TABLE session ADD COLUMN fresh_until REAL NOT NULL DEFAULT 0")
                 if "device_id" not in columns:
                     database.execute("ALTER TABLE session ADD COLUMN device_id INTEGER")
+            csrf_columns = {
+                row["name"] for row in database.execute("PRAGMA table_info(csrf)")
+            }
+            if "rotated" not in csrf_columns:
+                database.execute(
+                    "ALTER TABLE csrf ADD COLUMN rotated INTEGER NOT NULL DEFAULT 0"
+                )
             database.execute("CREATE UNIQUE INDEX IF NOT EXISTS session_device ON session(device_id) WHERE device_id IS NOT NULL")
             database.execute("COMMIT")
         for _ in range(ended):
@@ -986,7 +994,7 @@ class ApprovalState:
                 (now, owner_hash, SESSION_ABSOLUTE, now, SESSION_IDLE, now),
             ).rowcount == 1
 
-    def issue_csrf(self, owner_hash: bytes) -> str:
+    def issue_csrf(self, owner_hash: bytes, *, rotated: bool = False) -> str:
         now = self.clock()
         csrf = self._token()
         with self._connect() as database:
@@ -996,13 +1004,18 @@ class ApprovalState:
                 database.execute("ROLLBACK")
                 raise ApprovalRefused("approval session is invalid")
             database.execute(
-                "INSERT INTO csrf (token_hash, owner_hash, expires) VALUES (?, ?, ?)",
-                (self._digest(b"csrf", csrf), owner_hash, now + CSRF_LIFETIME),
+                "INSERT INTO csrf (token_hash, owner_hash, expires, rotated) VALUES (?, ?, ?, ?)",
+                (
+                    self._digest(b"csrf", csrf),
+                    owner_hash,
+                    now + CSRF_LIFETIME,
+                    rotated,
+                ),
             )
             database.execute(
-                "DELETE FROM csrf WHERE owner_hash = ? AND rowid NOT IN "
-                "(SELECT rowid FROM csrf WHERE owner_hash = ? ORDER BY rowid DESC LIMIT ?)",
-                (owner_hash, owner_hash, MAX_CSRF_PER_SESSION),
+                "DELETE FROM csrf WHERE owner_hash = ? AND rotated = ? AND rowid NOT IN "
+                "(SELECT rowid FROM csrf WHERE owner_hash = ? AND rotated = ? ORDER BY rowid DESC LIMIT ?)",
+                (owner_hash, rotated, owner_hash, rotated, MAX_CSRF_PER_POOL),
             )
             database.execute("COMMIT")
         return csrf

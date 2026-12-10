@@ -329,14 +329,14 @@ def session_cookie(token: str) -> str:
     )
 
 
-def csrf_token(session: CaptainSession) -> str:
+def csrf_token(session: CaptainSession, *, rotated: bool = False) -> str:
     authority = _installed()
     owner = authority.owner(session)
     if owner is None:
         raise approval_security.ApprovalRefused(
             "Captain session is invalid"
         )
-    return authority.state.issue_csrf(owner)
+    return authority.state.issue_csrf(owner, rotated=rotated)
 
 
 def check_csrf(session: CaptainSession, form: Any) -> bool:

@@ -70,6 +70,9 @@ class Gate:
 class HostedCase(unittest.TestCase):
     signing = True
 
+    def new_gate(self) -> Any:
+        return Gate(self.clock)
+
     def setUp(self) -> None:
         self.root = support.folder(self)
         self.clock = support.Clock(float(int(time.time())))
@@ -80,7 +83,7 @@ class HostedCase(unittest.TestCase):
         self.bots_path = self.root / "chat-bots.json"
         chat.write_bots(self.bots_path, ("bot-b", "bot-c"), at=int(self.clock.now))
         self.mail = r3.R3Mail()
-        self.gate = Gate(self.clock)
+        self.gate = self.new_gate()
         environment: dict[str, str] = {}
         if self.signing:
             path = self.root / "signing"

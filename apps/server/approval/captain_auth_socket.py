@@ -262,7 +262,8 @@ class CaptainAuthSocketService:
         if approval_security.requires_fresh(request.method, request.path) and fresh_until <= self.application.state.clock():
             raise approval_security.FreshSignInRequired("Fresh sign-in is required")
         self.sign_in.record_use(session, request)
-        return self.sign_in.csrf_token(session), fresh_until
+        rotated = operation == "authorize-post"
+        return self.sign_in.csrf_token(session, rotated=rotated), fresh_until
 
     def _handle(self, connection: socket.socket) -> None:
         body = bytearray()

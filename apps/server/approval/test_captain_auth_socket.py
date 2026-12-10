@@ -184,6 +184,41 @@ class CaptainAuthSocketTests(unittest.TestCase):
         thread.join(5)
         self.assertFalse(thread.is_alive())
 
+    def test_a_rotated_token_outlives_more_reads_than_the_pool_holds(self):
+        token = self._login()
+        service = self._service()
+        service.start()
+        self.addCleanup(service.close)
+        gate = auth_bridge.SocketApprovalGate(
+            auth_bridge.ApprovalAuthClient(str(self.socket_path))
+        )
+        cookie = f"__Host-qd-approval={token}"
+
+        def read():
+            return gate.authenticate(
+                self._request("GET", "/captain/api/chats", cookie=cookie)
+            )
+
+        def post(csrf):
+            return gate.authorize_post(
+                self._request(
+                    "POST",
+                    "/captain/api/chat",
+                    cookie=cookie,
+                    origin="https://approval.example.invalid",
+                ),
+                csrf,
+            )
+
+        first = post(read().csrf)
+        for _ in range(approval_security.MAX_CSRF_PER_POOL + 1):
+            read()
+        second = post(first.csrf)
+
+        self.assertNotEqual(second.csrf, first.csrf)
+        with self.assertRaises(approval_security.ApprovalRefused):
+            post(first.csrf)
+
     def test_wrong_peer_identity_and_unsafe_socket_directory_fail_closed(self):
         token = self._login()
         service = self._service()

@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,46 @@ class TokenPoolTests(CsrfPoolCase):
             if index != 3:
                 self.assertTrue(self.state.consume_csrf(owner, token))
         self.assertTrue(self.state.consume_csrf(owner, extra))
+
+    def test_read_grants_never_evict_a_rotated_token(self):
+        _, owner = self.session()
+        rotated = self.state.issue_csrf(owner, rotated=True)
+        for _ in range(25):
+            self.state.issue_csrf(owner)
+
+        self.assertTrue(self.state.consume_csrf(owner, rotated))
+        refused, _ = self.captured(lambda: self.state.consume_csrf(owner, rotated))
+        self.assertFalse(refused)
+
+    def test_rotated_tokens_keep_their_own_newest_eight_beside_the_read_grants(self):
+        _, owner = self.session()
+        grants = [self.state.issue_csrf(owner) for _ in range(8)]
+        rotated = [self.state.issue_csrf(owner, rotated=True) for _ in range(9)]
+
+        self.assertEqual(self.stored_tokens(owner), 16)
+        refused, _ = self.captured(lambda: self.state.consume_csrf(owner, rotated[0]))
+        self.assertFalse(refused)
+        for token in grants + rotated[1:]:
+            self.assertTrue(self.state.consume_csrf(owner, token))
+
+    def test_a_state_file_from_before_rotation_still_issues_and_protects(self):
+        path = self.base / "older.sqlite"
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        with contextlib.closing(sqlite3.connect(path)) as database:
+            database.execute(
+                "CREATE TABLE csrf (token_hash BLOB PRIMARY KEY, "
+                "owner_hash BLOB NOT NULL, expires REAL NOT NULL)"
+            )
+            database.commit()
+        state = approval_security.ApprovalState(
+            path, bytes([91]) * 32, clock=self.clock, token_bytes=TokenSource()
+        )
+        owner = state.authorize_session(state.start_identity_session("subject-1"))
+        rotated = state.issue_csrf(owner, rotated=True)
+        for _ in range(9):
+            state.issue_csrf(owner)
+
+        self.assertTrue(state.consume_csrf(owner, rotated))
 
     def test_pools_of_two_sessions_do_not_evict_each_other(self):
         _, first_owner = self.session()
