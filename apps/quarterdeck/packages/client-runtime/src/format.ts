@@ -139,6 +139,7 @@ export const askRefusal = (card: Card, mode: Mode, seatKnown: boolean): string |
 };
 
 const HEALTH_WORDS: Readonly<Record<SeatHealth["kind"], string>> = {
+  waiter_down: "Waiter down",
   not_delivered: "Not delivered",
   delivered_unread: "Delivered, no runtime read",
   quiet: "Quiet",
@@ -147,7 +148,13 @@ const HEALTH_WORDS: Readonly<Record<SeatHealth["kind"], string>> = {
 export const healthLine = (health: SeatHealth): string =>
   `${HEALTH_WORDS[health.kind]} since ${plainTime(health.since)}`;
 
-export const healthIsRed = (health: SeatHealth): boolean => health.kind === "not_delivered";
+export const waiterDownLine = (since: string): string => `${HEALTH_WORDS.waiter_down} since ${plainTime(since)}`;
+
+export const healthIsRed = (health: SeatHealth): boolean =>
+  health.kind === "waiter_down" || health.kind === "not_delivered";
+
+export const brokenWords = (health: SeatHealth): string =>
+  health.kind === "waiter_down" ? HEALTH_WORDS.waiter_down : "Delivery broken";
 
 const SENDER_LIKE = /^\s*(?:\[?(?:captain|system|operator|quarterdeck)\]?\s*[:>]|from:\s*captain\b|###?\s*(?:captain|system)\b)/im;
 

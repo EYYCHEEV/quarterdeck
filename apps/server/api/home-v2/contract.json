@@ -42,7 +42,7 @@
   "shapes": {
     "meta": ["mode", "auth", "oneWayPolicy", "machines", "features", "preferences", "csrf"],
     "machine": ["machineUid", "label", "machineState", "heardAt", "ledgers"],
-    "ledger": ["ledgerId", "fleet", "ledgerState", "epoch", "seq", "actionableCount"],
+    "ledger": {"required": ["ledgerId", "fleet", "ledgerState", "epoch", "seq", "actionableCount"], "optional": ["waiterDown"]},
     "preferences": ["theme"],
     "preferencesReply": ["preferences", "updatedAt", "csrf"],
     "fleets": ["machines", "asks", "projects", "queue", "cards", "csrf"],
@@ -58,7 +58,7 @@
     "proof": ["kind", "label", "sha256", "bytes", "verified", "available"],
     "answer": ["requestKey", "commandKind", "answerState", "detail", "at"],
     "commandReply": ["requestKey", "answerState", "detail", "csrf"],
-    "chatRow": {"required": ["bot", "preview", "at", "last", "unread", "rev"], "optional": ["quiet", "undelivered", "deliveredUnread"]},
+    "chatRow": {"required": ["bot", "preview", "at", "last", "unread", "rev"], "optional": ["quiet", "undelivered", "deliveredUnread", "waiterDown"]},
     "chatThread": ["bot", "rev", "features", "messages", "seenUpTo", "seenAt", "working", "firstUnread", "older"],
     "chatMessage": {"required": ["id", "from", "text", "at", "refs", "quote", "files"], "optional": ["clientId", "attachments", "forwardedFrom", "receipt", "answers"]},
     "attachment": ["sha256", "mime", "size", "name"],

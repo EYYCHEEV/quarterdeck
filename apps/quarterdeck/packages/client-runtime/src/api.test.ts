@@ -432,7 +432,7 @@ describe("the HTTP client", () => {
       (up) => seen.push(up ? "up" : "down"),
     );
     await expect.poll(() => timers.length).toBe(1);
-    expect(seen).toEqual(["up", JSON.stringify({ kind: "stale", chats: true, fleets: false }), "down"]);
+    expect(seen).toEqual(["up", JSON.stringify({ kind: "stale", chats: true, threads: true, fleets: false }), "down"]);
     expect(timers[0]?.ms).toBe(RETRY_FIRST_MS);
     timers[0]?.run();
     await expect.poll(() => seen.length).toBe(4);

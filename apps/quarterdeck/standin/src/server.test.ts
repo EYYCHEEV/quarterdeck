@@ -11,6 +11,7 @@ import {
   EXAMPLE_VIDEO_SHA,
   fleetRealm,
   LEDGER_MAIN,
+  LEDGER_STUDIO,
   mediaPath,
   seatRealm,
 } from "@quarterdeck/client-runtime";
@@ -20,9 +21,11 @@ import { createStandin } from "./server.ts";
 import { CSRF, PAGE } from "./wire.ts";
 
 const app = join(import.meta.dirname, "..", "..");
+const waiterSince = "2026-12-10T14:09:00.000Z";
+let waiterDown = false;
 const server = createStandin({
-  makeWorld: () =>
-    createWorld({
+  makeWorld: () => {
+    const world = createWorld({
       mode: "local",
       seed: "example",
       now: () => Date.now(),
@@ -30,7 +33,24 @@ const server = createStandin({
         setTimeout(run, ms).unref();
       },
       theme: "system",
-    }),
+    });
+    return {
+      ...world,
+      chats: () =>
+        world.chats().map((seat) => (waiterDown && seat.seatId === "alba" ? { ...seat, health: { kind: "waiter_down", since: waiterSince } } : seat)),
+      fleets: () => {
+        const fleets = world.fleets();
+        if (!waiterDown) return fleets;
+        return {
+          ...fleets,
+          machines: fleets.machines.map((machine) => ({
+            ...machine,
+            ledgers: machine.ledgers.map((ledger) => (ledger.ledgerId === LEDGER_MAIN ? { ...ledger, waiterDownSince: waiterSince } : ledger)),
+          })),
+        };
+      },
+    };
+  },
   dist: join(app, "standin", "testdata", "dist"),
   mediaDir: join(app, "web", "public", "example"),
 });
@@ -54,6 +74,7 @@ afterAll(async () => {
   await new Promise((closed) => server.close(closed));
 });
 beforeEach(async () => {
+  waiterDown = false;
   await send("/standin/reset", {});
 });
 
@@ -178,6 +199,36 @@ describe("the stand-in server", () => {
     const after = await client.fleets();
     expect(after.asks.find((item) => item.id === lane.id)?.sort[1]).toBe(5);
     expect(after.cards.find((item) => item.id === CARD_DEPLOY)?.proof.find((item) => item.sha256 === EXAMPLE_VIDEO_SHA)?.here).toBe(true);
+  });
+
+  it("serves a waiter-down alert on the seat's chat row and on its ledger in fleets, and never names the waiter otherwise", async () => {
+    const served = async (): Promise<ReadonlyArray<string>> =>
+      Promise.all(["/captain/api/chats", "/captain/fleets", "/captain/api/meta"].map(async (path) => (await get(path)).text()));
+    expect((await served()).filter((body) => /waiter/i.test(body))).toEqual([]);
+    waiterDown = true;
+    const [chats, fleets, meta] = await served();
+    const rows = JSON.parse(chats ?? "") as ReadonlyArray<{ readonly bot: { readonly id: string }; readonly waiterDown?: unknown }>;
+    expect(rows.map((row) => [row.bot.id, row.waiterDown])).toEqual([
+      ["alba", { since: waiterSince }],
+      ["dale", undefined],
+      ["iris", undefined],
+    ]);
+    const reply = JSON.parse(fleets ?? "") as { readonly machines: ReadonlyArray<{ readonly ledgers: ReadonlyArray<Record<string, unknown>> }> };
+    expect(reply.machines.flatMap((machine) => machine.ledgers.map((ledger) => [ledger.ledgerId, ledger.waiterDown]))).toEqual([
+      [LEDGER_MAIN, { since: waiterSince }],
+      [LEDGER_STUDIO, undefined],
+    ]);
+    expect(fleets).not.toContain("waiterDownSince");
+    expect(meta).not.toMatch(/waiter/i);
+    const client = createHttpClient({
+      fetch: (path, init) => fetch(`${base}${path}`, init),
+      online: () => true,
+      onOnline: () => () => undefined,
+      later: () => () => undefined,
+      bootstrap: null,
+    });
+    expect((await client.chats()).map((seat) => seat.health?.kind)).toEqual(["waiter_down", undefined, "not_delivered"]);
+    expect((await client.fleets()).machines.map((machine) => machine.ledgers[0]?.waiterDownSince)).toEqual([waiterSince, null]);
   });
 
   it("serves proof bytes by their sha256, inert, and in ranges", async () => {

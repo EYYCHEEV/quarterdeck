@@ -1,4 +1,4 @@
-import { healthIsRed, healthLine, ledgerWords, plainTime } from "@quarterdeck/client-runtime";
+import { healthIsRed, healthLine, ledgerWords, plainTime, waiterDownLine } from "@quarterdeck/client-runtime";
 import type { Machine, Theme } from "@quarterdeck/contracts";
 import { Link, useParams } from "@tanstack/react-router";
 import { type KeyboardEvent, useState } from "react";
@@ -150,6 +150,14 @@ function Machines() {
                     : " · writes stay off until one machine is fenced at the machine"
                   : ""}
                 {ledger.ledgerState === "mismatch" ? " · last verified data is shown read-only" : ""}
+                {ledger.waiterDownSince === null ? null : (
+                  <>
+                    {" "}
+                    <span className="qd-tag" data-tone="stop" data-testid="ledger-waiter-down">
+                      {waiterDownLine(ledger.waiterDownSince)}
+                    </span>
+                  </>
+                )}
               </span>
             ))}
             {fencing ? <Fence machine={machine} /> : null}
@@ -186,7 +194,10 @@ function Incidents() {
   const ledgers = machines.flatMap((machine) =>
     machine.ledgers.filter((ledger) => ledger.ledgerState !== "current").map((ledger) => ({ machine, ledger })),
   );
-  const quiet = broken.length === 0 && ledgers.length === 0 && linkDownSince === null;
+  const waiters = machines.flatMap((machine) =>
+    machine.ledgers.flatMap((ledger) => (ledger.waiterDownSince === null ? [] : [{ machine, ledger, since: ledger.waiterDownSince }])),
+  );
+  const quiet = broken.length === 0 && ledgers.length === 0 && waiters.length === 0 && linkDownSince === null;
   return (
     <section className="qd-panel" data-testid="settings-incidents">
       <h2 className="qd-label qd-rule">Open incidents</h2>
@@ -201,6 +212,13 @@ function Incidents() {
           <li key={ledger.ledgerId} data-testid="incident" data-kind="ledger">
             <span className="grow">
               {machine.label}/{ledger.fleet} {ledgerWords(ledger.ledgerState)}. Its holds are disabled; nothing is queued.
+            </span>
+          </li>
+        ))}
+        {waiters.map(({ machine, ledger, since }) => (
+          <li key={`waiter:${ledger.ledgerId}`} data-testid="incident" data-kind="waiter">
+            <span className="grow">
+              {machine.label}/{ledger.fleet} · {waiterDownLine(since)}
             </span>
           </li>
         ))}

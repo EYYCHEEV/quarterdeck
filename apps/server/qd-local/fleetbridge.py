@@ -68,6 +68,7 @@ class Snapshot:
     commander_seat: str
     commander_home: str
     asks: tuple[Json, ...]
+    waiter_down_since: str | None
     digest: str
 
 
@@ -87,6 +88,7 @@ class Ledger:
     name: str
     snapshot: Snapshot | None
     state: str
+    waiter_down: str | None
 
     @property
     def ledger_id(self) -> str:
@@ -139,6 +141,11 @@ def grace_seconds(value: object) -> float | None:
     return moment.timestamp()
 
 
+def in_grace(facts: LedgerFacts, now: float) -> bool:
+    grace = facts.grace_until
+    return facts.lifecycle == "restarting" and grace is not None and now < grace
+
+
 def ledger_state(facts: LedgerFacts, now: float) -> str:
     if facts.claimed_twice:
         return "claimed_twice"
@@ -147,8 +154,7 @@ def ledger_state(facts: LedgerFacts, now: float) -> str:
     if facts.lifecycle in STOPPED:
         return "down"
     if facts.lifecycle == "restarting":
-        grace = facts.grace_until
-        return "restarting" if grace is not None and now < grace else "down"
+        return "restarting" if in_grace(facts, now) else "down"
     if facts.seen and not facts.readable:
         return "offline"
     if not facts.seen:
@@ -210,6 +216,13 @@ def _ask_ok(ask: object) -> bool:
     return ask.get("card") is None or _card_ok(ask["card"])
 
 
+def _waiter_down_since(health: object) -> str | None:
+    if not isinstance(health, dict) or health.get("commander_waiter") != "down":
+        return None
+    since = health.get("since")
+    return since if isinstance(since, str) else None
+
+
 def parse_snapshot(raw: bytes) -> Snapshot:
     try:
         document = json.loads(raw)
@@ -249,6 +262,7 @@ def parse_snapshot(raw: bytes) -> Snapshot:
         commander_seat=commander["seat_id"],
         commander_home=commander["home"],
         asks=tuple(asks),
+        waiter_down_since=_waiter_down_since(document.get("health")),
         digest=digest,
     )
 
@@ -306,7 +320,8 @@ class FleetWatcher:
                 grace_until=None if snapshot is None else snapshot.grace_until,
             )
             state = ledger_state(facts, now)
-            ledgers.append(Ledger(entry.directory, name, snapshot, state))
+            since = None if snapshot is None or in_grace(facts, now) else snapshot.waiter_down_since
+            ledgers.append(Ledger(entry.directory, name, snapshot, state, since))
         return ledgers
 
     def _folders(self) -> list[Path]:
@@ -352,6 +367,13 @@ class FleetWatcher:
             if ledger.snapshot is not None and ledger.ledger_id == ledger_id:
                 return ledger
         return None
+
+    def waiters_down(self) -> dict[str, str]:
+        down: dict[str, str] = {}
+        for ledger in self.ledgers():
+            if ledger.snapshot is not None and ledger.waiter_down is not None:
+                down.setdefault(ledger.snapshot.commander_seat, ledger.waiter_down)
+        return down
 
 
 def _checked_socket(fleet_dir: Path) -> Path:

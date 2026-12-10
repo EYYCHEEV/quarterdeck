@@ -5383,7 +5383,7 @@ describe("Plane A parity", () => {
     ]]);
   }, 15_000);
 
-  test("a rich home store names the qd command that drains queue/, QD_HOME_DIR and a plain seat name none", () => {
+  test("a rich home store names the qd command that syncs the seat with it, QD_HOME_DIR and a plain seat name none", () => {
     const seat = {
       QUARTERDECK_CONFIG: "/opt/example/connect-config.json",
       QD_SEAT_DIR: "/opt/example/seats/bot-a",
@@ -5433,85 +5433,186 @@ describe("Plane A parity", () => {
     return { requests, stop: () => server.stop(true) };
   }
 
-  async function richSeatWithAQueuedReply() {
+  async function qdSays(environment: Record<string, string>, command: string[]): Promise<unknown> {
+    const qd = Bun.spawn([...seatQd, ...command], { env: environment, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const printed = await new Response(qd.stdout).text();
+    expect(await qd.exited).toBe(0);
+    return JSON.parse(printed);
+  }
+
+  async function startHomeStore(kind: "local" | "hosted", root: string) {
+    await mkdir(root, { mode: 0o700 });
+    const child = Bun.spawn(["python3", "-B", join(qdCliPath, "tests", "home_servers.py"), kind, root], {
+      env: { HOME: root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let held = "";
+    const line = async (): Promise<Record<string, unknown>> => {
+      while (!held.includes("\n")) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error("the home store stopped");
+        held += decoder.decode(chunk.value, { stream: true });
+      }
+      const end = held.indexOf("\n");
+      const answer: Record<string, unknown> = JSON.parse(held.slice(0, end));
+      held = held.slice(end + 1);
+      return answer;
+    };
+    const ask = async (request: Record<string, string>) => {
+      child.stdin.write(`${JSON.stringify(request)}\n`);
+      await child.stdin.flush();
+      return line();
+    };
+    const thread = async (sender: string) => {
+      const messages = (await ask({ do: "thread" })).messages as Array<Record<string, unknown>>;
+      return messages.filter((message) => message.from === sender);
+    };
+    return {
+      environment: (await line()).env as Record<string, string>,
+      ask,
+      receipts: async () => (await thread("captain")).map((message) => [message.id, message.state]),
+      answers: async () => (await thread("bot")).map((message) => [message.text, message.answers]),
+      stop: async () => {
+        await child.stdin.end();
+        await child.exited;
+      },
+    };
+  }
+
+  for (const kind of ["local", "hosted"] as const) {
+    test.skipIf(!pythonRunsQdCli)(`Captain chat from the ${kind} home store reaches the session as asides only: Sent, Delivered, Read, owed until qd reply, and a reply parked while the home was away goes out once`, async () => {
+      const harness = await seatHarness();
+      const clock = useClock(harness);
+      clock.now = seatEpochMs;
+      const home = await startHomeStore(kind, join(harness.root, "home-store"));
+      try {
+        const environment = { HOME: harness.root, PATH: process.env.PATH ?? "/usr/bin:/bin", ...home.environment };
+        const rich = Object.fromEntries(["QD_HOME_SOCK", "QD_HOME_URL"].map((name) => [name, home.environment[name]]));
+        withEnvironment({ QUARTERDECK_CONFIG: harness.config.botConfigPath, QD_SEAT_DIR: harness.seat, QD_HOME_DIR: undefined, QUARTERDECK_SEAT_QD: undefined, ...rich }, () => {
+          expect(configFromEnvironment().seatQdCommand).toEqual(["qd"]);
+        });
+        harness.config.seatQdCommand = ["env", "-i", ...Object.entries(environment).map(([name, value]) => `${name}=${value}`), ...seatQd];
+        const owed = () => qdSays(environment, ["owed", "--seat-dir", harness.seat, "--seat", "bot-a"]);
+        await startDrain(harness);
+
+        const id = String((await home.ask({ do: "say", text: "Check the door file.", client_id: "captain-1" })).id);
+        expect(await home.receipts()).toEqual([[id, "sent"]]);
+        await clock.advance(1_000);
+        expect(await home.receipts()).toEqual([[id, "delivered"]]);
+        expect(seatWakes(harness.pi)).toEqual([]);
+        await clock.advance(1_000);
+        expect(seatWakes(harness.pi)).toEqual(["qd: 1 new (1 urgent)"]);
+
+        await startInvocation(harness.pi);
+        const offered = seatInbox(harness.pi);
+        expect(offered.map((rows) => rows.slice(2, -1).map((row) => JSON.parse(row)))).toEqual([
+          [{ id, kind: "captain_chat", sender: "captain", text: "Check the door file." }],
+        ]);
+        expect(await home.receipts()).toEqual([[id, "delivered"]]);
+        await harness.pi.emit("agent_activity_state", runEnded());
+        await clock.advance(1_000);
+        expect(await home.receipts()).toEqual([[id, "read"]]);
+        expect(await owed()).toEqual({ owed: [id] });
+        expect(seatSent(harness.pi, seatOwedType)).toHaveLength(1);
+
+        await home.ask({ do: "away" });
+        const reply = ["reply", "On it.", "--to", id, "--client-id", "c1", "--seat-dir", harness.seat, "--seat", "bot-a"];
+        expect(await qdSays(environment, reply)).toEqual({ answers: [id], client_id: "c1", flushed: false });
+        await clock.advance(1_000);
+        expect(await owed()).toEqual({ owed: [id] });
+        await home.ask({ do: "back" });
+        expect(await home.answers()).toEqual([]);
+        await clock.advance(1_000);
+        expect(await home.answers()).toEqual([["On it.", [id]]]);
+        expect(await owed()).toEqual({ owed: [] });
+        expect((await seatFiles(join(harness.seat, "queue"))).filter((name) => name.endsWith(".json"))).toEqual([]);
+        expect(await seatFiles(join(harness.seat, "outbox"))).toEqual([]);
+
+        await clock.advance(5_000);
+        expect(await home.answers()).toEqual([["On it.", [id]]]);
+        expect(await home.receipts()).toEqual([[id, "read"]]);
+        expect(harness.pi.sent.map((entry) => [entry.message.customType, entry.options.deliverAs])).toEqual([
+          [seatWakeType, "aside"],
+          [seatInboxType, "aside"],
+          [seatOwedType, "aside"],
+        ]);
+      } finally {
+        await home.stop();
+      }
+    }, 60_000);
+  }
+
+  async function seatWithACountingQd(script: string) {
+    const harness = await seatHarness();
+    const calls = join(harness.root, "qd-calls");
+    const qd = join(harness.root, "qd-standin");
+    await writeFile(calls, "");
+    await writeFile(qd, `#!/bin/sh\ncalls='${calls}'\n${script}\n`, { mode: 0o700 });
+    harness.config.seatQdCommand = [qd];
+    const ran = async () => (await readFile(calls, "utf8")).split("\n").filter((line) => line.length > 0);
+    return { harness, qd, calls, ran };
+  }
+
+  test("the sync runs with the seat's folder and name, and backs off from 1 s to 60 s while the home store does not answer", async () => {
+    const { harness, qd, calls, ran } = await seatWithACountingQd(`printf '%s\\n' "$*" >> "$calls"\nexit 1`);
+    const clock = useClock(harness);
+    clock.now = seatEpochMs;
+    await startDrain(harness);
+
+    expect(await ran()).toEqual([`seat sync --seat-dir ${harness.seat} --seat bot-a`]);
+    const runs: number[] = [];
+    for (const seconds of [1, 1, 1, 4, 8, 16, 32, 59, 1]) {
+      await clock.advance(seconds * 1_000);
+      runs.push((await ran()).length);
+    }
+    expect(runs).toEqual([2, 2, 3, 4, 5, 6, 7, 7, 8]);
+
+    await writeFile(qd, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nexit 0\n`, { mode: 0o700 });
+    await clock.advance(60_000);
+    expect((await ran()).length).toBe(9);
+    await clock.advance(3_000);
+    expect((await ran()).length).toBe(12);
+  }, 30_000);
+
+  test("one sync runs at a time however often the bridge looks", async () => {
+    const { harness, ran } = await seatWithACountingQd(`echo start >> "$calls"\nsleep 0.2\necho end >> "$calls"\nexit 0`);
+    installSeat(harness, { pollMs: 10 });
+    await harness.pi.emit("session_start");
+
+    await waitFor(async () => (await ran()).filter((line) => line === "end").length >= 3);
+    const lines = await ran();
+    expect(lines.every((line, index) => line === (index % 2 === 0 ? "start" : "end"))).toBe(true);
+    expect(harness.pi.context.scheduledDelays.length).toBeGreaterThan(lines.length * 2);
+  }, 30_000);
+
+  test.skipIf(!pythonRunsQdCli)("a reply the home store refuses for good is set aside by the bridge once, and its chat stays owed", async () => {
     const harness = await seatHarness();
     const clock = useClock(harness);
     clock.now = seatEpochMs;
     const sock = join(harness.root, "seat.sock");
     const environment = { HOME: harness.root, PATH: process.env.PATH ?? "/usr/bin:/bin", QD_HOME_SOCK: sock };
     harness.config.seatQdCommand = ["env", "-i", ...Object.entries(environment).map(([name, value]) => `${name}=${value}`), ...seatQd];
-    const queue = join(harness.seat, "queue");
-    const outbox = join(harness.seat, "outbox");
     await publishSeat(join(harness.seat, "spool"), captainChat("chat-1"));
-    const receipt = await publishSeat(outbox, {
-      at_unix: 1_800_000_000,
-      format: "chat-receipt/1",
-      gen: 1,
-      id: "receipt-read-chat-9",
-      kind: "receipt",
-      msg_id: "chat-9",
-      seat_id: "bot-a",
-      state: "read",
-    });
-    const receiptBytes = await readFile(join(outbox, receipt), "utf8");
     await startDrain(harness);
-    const reply = Bun.spawn([...seatQd, "reply", "On it.", "--to", "chat-1", "--client-id", "c1", "--seat-dir", harness.seat, "--seat", "bot-a"], {
-      env: environment,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    expect(JSON.parse(await new Response(reply.stdout).text())).toEqual({ answers: ["chat-1"], client_id: "c1", flushed: false });
-    expect(await reply.exited).toBe(0);
-    const queued = async () => (await seatFiles(queue)).filter((name) => !name.startsWith("."));
-    const outboxUntouched = async () => {
-      expect(await seatFiles(outbox)).toEqual([receipt]);
-      expect(await readFile(join(outbox, receipt), "utf8")).toBe(receiptBytes);
-    };
-    expect(await queued()).toHaveLength(1);
-    await clock.advance(1_000);
-    expect(await queued()).toHaveLength(1);
-    expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: ["chat-1"] });
-    return { harness, clock, sock, queued, outboxUntouched };
-  }
-
-  test.skipIf(!pythonRunsQdCli)("a reply parked in queue/ while the home store was away is sent by the bridge once the home store answers, and the outbox is left alone", async () => {
-    const { harness, clock, sock, queued, outboxUntouched } = await richSeatWithAQueuedReply();
-    const home = serveSeatSock(sock, () => ({ fresh: true, id: "bot-c1", ok: true }));
+    const reply = ["reply", "On it.", "--to", "chat-1", "--client-id", "c1", "--seat-dir", harness.seat, "--seat", "bot-a"];
+    expect(await qdSays(environment, reply)).toEqual({ answers: ["chat-1"], client_id: "c1", flushed: false });
+    const refusals: Record<string, Record<string, unknown>> = { reply: { error: "bad_request", ok: false } };
+    const home = serveSeatSock(sock, (request) => refusals[String(request.op)] ?? { messages: [], ok: true });
     try {
       await clock.advance(1_000);
 
-      expect(home.requests.map((request) => [request.op, request.seat_id, request.client_id, request.body, request.answers])).toEqual([
-        ["reply", "bot-a", "c1", "On it.", ["chat-1"]],
-      ]);
-      expect(await queued()).toEqual([]);
-      await outboxUntouched();
-      expect((await seatJournal(harness.seat)).filter((line) => line.startsWith("answer "))).toEqual(["answer 1 chat-1 c1"]);
-      expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: [] });
-
-      await clock.advance(120_000);
-      expect(home.requests).toHaveLength(1);
-      await outboxUntouched();
-    } finally {
-      home.stop();
-    }
-  }, 30_000);
-
-  test.skipIf(!pythonRunsQdCli)("a reply the home store refuses for good is set aside by the bridge once, and its chat stays owed", async () => {
-    const { harness, clock, sock, queued, outboxUntouched } = await richSeatWithAQueuedReply();
-    const home = serveSeatSock(sock, () => ({ error: "bad_request", ok: false }));
-    try {
-      await clock.advance(1_000);
-
-      expect(home.requests.map((request) => [request.op, request.client_id])).toEqual([["reply", "c1"]]);
-      expect(await queued()).toEqual([]);
+      expect(home.requests.filter((request) => request.op === "reply").map((request) => request.client_id)).toEqual(["c1"]);
+      expect((await seatFiles(join(harness.seat, "queue"))).filter((name) => name.endsWith(".json"))).toEqual([]);
       expect((await seatEnvelopes(join(harness.seat, "refused"))).map((envelope) => envelope.id)).toEqual(["reply-c1"]);
-      await outboxUntouched();
       expect((await seatJournal(harness.seat)).filter((line) => line.startsWith("answer "))).toEqual([]);
-      expect(await qdReports(["owed", "--seat-dir", harness.seat])).toEqual({ owed: ["chat-1"] });
+      expect(await qdSays(environment, ["owed", "--seat-dir", harness.seat, "--seat", "bot-a"])).toEqual({ owed: ["chat-1"] });
 
-      await clock.advance(120_000);
-      expect(home.requests).toHaveLength(1);
+      await clock.advance(10_000);
+      expect(home.requests.filter((request) => request.op === "reply")).toHaveLength(1);
     } finally {
       home.stop();
     }

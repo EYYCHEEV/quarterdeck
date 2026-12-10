@@ -10,6 +10,8 @@ from localwire import iso
 
 import support
 
+SINCE = "2026-12-10T08:00:00Z"
+
 
 class ChatCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -197,6 +199,46 @@ class AlertTest(ChatCase):
         before = self._row()["rev"]
         self.home.clock.advance(61)
         self.assertNotEqual(self._row()["rev"], before)
+
+
+class WaiterAlertTest(ChatCase):
+    def _project(self, **changes: Any) -> None:
+        support.write_projection(self.home.sfleet, "main", support.snapshot(**changes))
+        self.home.fleet.tick()
+
+    def test_a_down_waiter_shows_on_the_commander_row_only(self) -> None:
+        self._project(waiter="down", since=SINCE)
+        self.assertEqual(self._row("bot-a")["waiterDown"], {"since": SINCE})
+        self.assertNotIn("waiterDown", self._row("bot-b"))
+        for seq, waiter in enumerate(("up", "unconfirmed"), 11):
+            self._project(waiter=waiter, since=SINCE, seq=seq)
+            self.assertNotIn(b"waiter", self.home.call("GET", "/captain/api/chats").body)
+
+    def test_the_rev_follows_the_waiter_and_matches_the_thread(self) -> None:
+        self.home.say("bot-a", "hello", "c1")
+        self._project()
+        up, other = self._row("bot-a")["rev"], self._row("bot-b")["rev"]
+        self.assertEqual(self._thread("bot-a")["rev"], up)
+        self._project(waiter="down", seq=11)
+        down = self._row("bot-a")["rev"]
+        self.assertNotEqual(down, up)
+        self.assertEqual(self._thread("bot-a")["rev"], down)
+        self.assertEqual(self._row("bot-b")["rev"], other)
+        self._project(seq=12)
+        self.assertEqual(self._row("bot-a")["rev"], up)
+
+    def test_a_restart_hides_the_alert_until_its_grace_ends(self) -> None:
+        grace = self.home.clock() + 30
+        self._project(lifecycle="restarting", grace_until=grace, waiter="down", since=SINCE)
+        self.assertNotIn("waiterDown", self._row())
+        self.home.clock.advance(30)
+        self.assertEqual(self._row()["waiterDown"], {"since": SINCE})
+
+    def test_a_commander_with_no_chat_row_gets_none(self) -> None:
+        self._project(commander="bot-c", waiter="down", since=SINCE)
+        reply = self.home.call("GET", "/captain/api/chats")
+        self.assertEqual(sorted(row["bot"]["id"] for row in reply.json), ["bot-a", "bot-b"])
+        self.assertNotIn(b"waiter", reply.body)
 
 
 class QuoteTest(ChatCase):

@@ -362,6 +362,7 @@ def assemble(
             environment=settings,
         )
         service.receipts = hosted.store
+        service.waiters_down = hosted.store.waiters_down
     cards_app = application.CardApplication(
         gate,
         service,

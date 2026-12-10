@@ -18,7 +18,7 @@ from qd_cli.home import HOME_DIR_ENV, RICH_HOME_ENVS, HomeStore, RichHome, home_
 from qd_cli.hooks import HOOKS, HookContext, run_hook
 from qd_cli.journal import Journal, JournalError
 from qd_cli.procinfo import system_table
-from qd_cli.receipts import PULL_TIERS, TIERS, ReceiptError, ack, inbox
+from qd_cli.receipts import PULL_TIERS, TIERS, ReceiptError, ack, inbox, sync
 from qd_cli.reply import flush_reads, mark_read, owed, reply
 from qd_cli.reply_cmd import ReplyError, ReplyRequest, checked_client_id, mermaid_problems
 from qd_cli.reply_cmd import reply as rich_reply
@@ -41,6 +41,7 @@ UPLINK_STATE_DIR_ENV = "QD_UPLINK_STATE_DIR"
 MACHINE_UID_ENV = "QD_MACHINE_UID"
 SFLEET_HOME_ENV = "SFLEET_HOME"
 RICH_HOME_NEEDED = "set QD_HOME_SOCK for the local home store or QD_HOME_URL for the hosted one"
+DIR_HOME_FIRST = "QD_HOME_DIR or --home-dir picks the directory home store ahead of the others; drop it and "
 REFUSALS = (SeatError, ReplyError, ReceiptError, CardError, WireConfigError)
 
 
@@ -76,10 +77,15 @@ def home_of(args: argparse.Namespace, seat: SeatDir) -> HomeStore:
     return home_from(os.environ, None)
 
 
+def rich_home_needed(args: argparse.Namespace) -> str:
+    directory = args.home_dir or os.environ.get(HOME_DIR_ENV, "")
+    return DIR_HOME_FIRST + RICH_HOME_NEEDED if directory else RICH_HOME_NEEDED
+
+
 def rich_home_of(args: argparse.Namespace, seat: SeatDir, command: str) -> RichHome:
     home = home_of(args, seat)
     if not isinstance(home, RichHome):
-        raise SeatError(f"{command} needs a home store that takes it; {RICH_HOME_NEEDED}")
+        raise SeatError(f"{command} needs a home store that takes it; {rich_home_needed(args)}")
     return home
 
 
@@ -180,6 +186,13 @@ def cmd_flush(args: argparse.Namespace) -> int:
     return 0 if flushed.settled else EXIT_INCOMPLETE
 
 
+def cmd_sync(args: argparse.Namespace) -> int:
+    seat, journal = open_ready_seat(args)
+    synced = sync(seat, journal, home_of(args, seat), int(time.time()))
+    emit({"outbox": flush_json(synced.flush), "pulled": synced.pulled, "spooled": list(synced.spooled)})
+    return 0 if synced.reachable else EXIT_INCOMPLETE
+
+
 def body_of(args: argparse.Namespace) -> str:
     if args.body_file:
         try:
@@ -212,7 +225,8 @@ def cmd_reply(args: argparse.Namespace) -> int:
         sent = rich_reply(seat, journal, home, request, int(time.time()))
         client_id, answers, candidates, flushed = sent.client_id, sent.answers, sent.candidates, sent.flushed
     elif rich_only:
-        return fail(f"--attach, --quote and --require-target need a home store that takes them; {RICH_HOME_NEEDED}")
+        needed = rich_home_needed(args)
+        return fail(f"--attach, --quote and --require-target need a home store that takes them; {needed}")
     else:
         client_id = checked_client_id(args.client_id)
         if len(body) > MAX_BODY_CHARS or len(to or ()) > MAX_ANSWERS:
@@ -446,6 +460,12 @@ def add_seat_commands(commands: "argparse._SubParsersAction[argparse.ArgumentPar
     grace.set_defaults(handler=cmd_grace)
     flush = seat.add_parser("flush", parents=[*shared, home_options()], help="send what waits in queue/")
     flush.set_defaults(handler=cmd_flush)
+    pull = seat.add_parser(
+        "sync",
+        parents=[*shared, home_options()],
+        help="pull Captain chat into spool/, then send what waits in outbox/ and queue/",
+    )
+    pull.set_defaults(handler=cmd_sync)
 
 
 def add_reply_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:

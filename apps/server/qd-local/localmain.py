@@ -81,7 +81,7 @@ class Runtime:
         self.app = LocalApp(
             store=self.store,
             sessions=self.sessions,
-            chat=ChatDesk(self.store),
+            chat=ChatDesk(self.store, self.watcher.waiters_down),
             fleet=self.fleet,
             blobs=self.blobs,
             feed=EventFeed(self.store),

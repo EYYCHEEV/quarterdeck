@@ -283,7 +283,7 @@ export const createWorld = (options: WorldOptions): World => {
       cards = cards.map((item) =>
         item.id === ask.cardId ? { ...item, sort: [item.sort[0], captainRank, item.sort[2], item.sort[3]] } : item,
       );
-      emit({ kind: "stale", chats: false, fleets: true });
+      emit({ kind: "stale", chats: false, threads: false, fleets: true });
       return { outcome: "applied" };
     },
     fetchProof: (cardId, sha256) => {
@@ -339,7 +339,7 @@ export const createWorld = (options: WorldOptions): World => {
             }
           : machine,
       );
-      emit({ kind: "stale", chats: false, fleets: true });
+      emit({ kind: "stale", chats: false, threads: false, fleets: true });
       return true;
     },
     bumpRev: (cardId) => {
@@ -369,7 +369,7 @@ export const createWorld = (options: WorldOptions): World => {
               ),
             },
       );
-      emit({ kind: "stale", chats: false, fleets: true });
+      emit({ kind: "stale", chats: false, threads: false, fleets: true });
       return true;
     },
     claimTwice: (ledgerId) => {
@@ -380,7 +380,7 @@ export const createWorld = (options: WorldOptions): World => {
           ledger.ledgerId === ledgerId ? { ...ledger, ledgerState: "claimed_twice" } : ledger,
         ),
       }));
-      emit({ kind: "stale", chats: false, fleets: true });
+      emit({ kind: "stale", chats: false, threads: false, fleets: true });
       return true;
     },
   };

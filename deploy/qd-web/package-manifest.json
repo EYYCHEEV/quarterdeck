@@ -4,7 +4,7 @@
     "appRecord": "12a06cdbd7111047da7dfd0ef4484b632f681a4e88b9b963369e840e4b973b6f"
   },
   "files": {
-    "README.md": "fb2578a22bab3a98fbdd77bbd5e072fdb39390f5e23665f5518275ab376ee4c2",
+    "README.md": "9cc240fb1b30d1b0c1d7dd1a7764ae89031bd8ca9368dff69d185b32a379d8b8",
     "THIRD_PARTY_NOTICES.md": "c0d03710f1a83bae60a93b22e544e5d80a46627efb8b733190e53e3c1f7d9cc7",
     "application.py": "50fbdd7c688be99e72d1edd6ca4129fcd252ee3a5b806f8bd47026b4effdb541",
     "approval_app.py": "ab4c9e3d4b61bcf8c3e6e5f4d9b875ec494d88b2bb1f08debc33c2660fdda2a8",
@@ -14,7 +14,7 @@
     "bot_routes.py": "4e5c91d8f0dc8fdc6256aa67fff48151ae8d26a97cb205a2ffd1f1ffe819c599",
     "bundle.py": "682a8849d752ea43fb32b309e94d359aa2c26890397ddf03b3ee6c2f43246bf7",
     "captain_v2.py": "298f373966b8479faa9bbc1cdb79a745cd21625fd4954acc7486b81e5ff26fc1",
-    "cards.py": "bfdb5600ef1708783927554e5950a8ed0173e2cfdce0e9235da6511527bb9c6e",
+    "cards.py": "4cc81b5978b92871a0947aee33afc3357af00bad8f38d5500bd11503187895a0",
     "chat_api.py": "57cc5e092c47539481e631583aa54daeb319f9d9a3c777eae8ee238d3ec43487",
     "checker_adapter.py": "c1295dbbdcfeba4891aa258a4bb6c20b426422a859b96fbc1ec252344c33ef07",
     "compose-fragment.json": "09ff9b011af020114a0603aa3c526e1c1bad9ed5d6698131a3c68eaf908fe6f4",
@@ -34,12 +34,12 @@
     "qd_jmap.py": "7c5f0bc3e3166f4427a1ce99e78dbc91bdd20c7976ecbd5afd92736eed231bf9",
     "runtime-config.template.json": "81f7aa6a83f3d4c045763fc666a001bfc16b47118c814a045e8cb333de76e5ba",
     "security.py": "c9cd25407bef7b449456f6834339b099209ea2f0df57a474476cb670cef6542a",
-    "server.py": "291d476be1c67de6980da82305ef843819f81aeb77839b6ba04e57c47dcbda46",
+    "server.py": "af15c557de8433dc27fbc96218c1953660133a03d85395b3d1df3d76d9f9eb3f",
     "signer.py": "3c92eb40a4e76cacf5380df04360e1ee48155c05eec5c0696af7e35c6e673a45",
     "v2_http.py": "c5e044985350dc7bf38bf4f99f692c726705cb7efc88e18e545333160f372bbc",
     "v2_live.py": "dac6f524edf4f4b57ba0d491ae4d230b8b8480dcd06550bd12a344e088df332d",
     "v2_media.py": "40d7406a47b2484c2f06084f5d563127dc755c2c7bee636f0b5a56b2848734ed",
-    "v2_store.py": "98d665fa6ffe163c9256aefc94aac27840d6fab0da49cd3e2267b525fd465ea1",
+    "v2_store.py": "ae33f0c6f1c2884d80aee7ed80dc0ac19c99aa632da24dd32915f5eaee7304f4",
     "webapp.py": "e9d86dd9fcd1e30aba086541ad6677eb380be6681e1ef324d3efb0de26b68e02"
   }
 }

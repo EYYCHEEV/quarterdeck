@@ -423,6 +423,7 @@ class CardService:
         self._mark_serial = 0
         self._copy_lock = threading.Lock()
         self.receipts: Any = None
+        self.waiters_down: Callable[[], Mapping[str, str]] = dict
         self._answered: set[str] = set()
 
     @staticmethod
@@ -1065,7 +1066,7 @@ class CardService:
         subject = f"CHAT: {bot}"
         return [message for message in messages if message.subject == subject]
 
-    def _chat_view(self, bot: str, mails: list[MailMessage]) -> dict[str, Any]:
+    def _chat_view(self, bot: str, mails: list[MailMessage], waiter: str | None) -> dict[str, Any]:
         entries: list[tuple[MailMessage, dict[str, Any], dict[str, Any]]] = []
         for message in mails:
             parsed = self._chat_parse(message, bot)
@@ -1122,6 +1123,8 @@ class CardService:
                 ]
             )
             fields.append([undelivered, delivered_unread])
+        if waiter is not None:
+            fields.append({"waiterDown": waiter})
         digest = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
         return {
             "entries": entries,
@@ -1135,6 +1138,7 @@ class CardService:
             "quiet": quiet,
             "undelivered": undelivered,
             "deliveredUnread": delivered_unread,
+            "waiterDown": waiter,
             "rev": int(digest[:13], 16),
         }
 
@@ -1163,9 +1167,10 @@ class CardService:
     def chat_list(self) -> list[dict[str, Any]]:
         allowed = self._chat_set()
         groups = self._chat_groups(allowed)
+        waiters = self.waiters_down()
         rows = []
         for bot in sorted(allowed):
-            view = self._chat_view(bot, groups.get(bot, []))
+            view = self._chat_view(bot, groups.get(bot, []), waiters.get(bot))
             latest = view["events"][-1] if view["events"] else None
             row = {
                 "id": bot,
@@ -1181,6 +1186,8 @@ class CardService:
                 row["undelivered"] = {"since": view["undelivered"]}
             if view["deliveredUnread"] is not None:
                 row["deliveredUnread"] = {"since": view["deliveredUnread"]}
+            if view["waiterDown"] is not None:
+                row["waiterDown"] = {"since": view["waiterDown"]}
             rows.append(row)
         rows.sort(key=lambda row: row["at"], reverse=True)
         return rows
@@ -1196,7 +1203,7 @@ class CardService:
                 "unread": row["unread"],
                 "rev": row["rev"],
             }
-            for alert in ("quiet", "undelivered", "deliveredUnread"):
+            for alert in ("quiet", "undelivered", "deliveredUnread", "waiterDown"):
                 if alert in row:
                     shown[alert] = row[alert]
             rows.append(shown)
@@ -1338,7 +1345,7 @@ class CardService:
         bot = self._chat_bot(bot, self._chat_set())
         if before is not None and after is not None:
             raise CardRefusedError("chat cursor is invalid")
-        view = self._chat_view(bot, self._chat_mails(self._messages, bot))
+        view = self._chat_view(bot, self._chat_mails(self._messages, bot), self.waiters_down().get(bot))
         events, index = view["events"], view["index"]
         end = len(events)
         start = max(0, end - CHAT_PAGE)
@@ -1408,14 +1415,14 @@ class CardService:
         return bot, self._request(request_id)
 
     def check_chat_quote(self, bot: str, quote: Any) -> dict[str, Any] | None:
-        view = self._chat_view(bot, self._chat_mails(self._messages, bot))
+        view = self._chat_view(bot, self._chat_mails(self._messages, bot), None)
         if self._quote_resolve(quote, view["events"], view["index"], QUOTE_LIMIT) is None:
             raise ChatQuoteRefusedError("chat quote is invalid")
         return self._quote_shown(quote, view["events"], view["index"])
 
     def _read_targets(self, bot: str, up_to: Any) -> tuple[str, list[MailMessage]]:
         bot = self._chat_bot(bot, self._chat_set())
-        view = self._chat_view(bot, self._chat_mails(self._messages, bot))
+        view = self._chat_view(bot, self._chat_mails(self._messages, bot), None)
         target = view["index"].get(up_to) if isinstance(up_to, str) else None
         if target is None or view["events"][target]["from"] != "bot":
             raise ChatReadRefusedError("chat read target is invalid")

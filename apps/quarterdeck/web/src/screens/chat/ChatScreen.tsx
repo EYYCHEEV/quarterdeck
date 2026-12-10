@@ -1,4 +1,4 @@
-import { age, healthIsRed, healthLine, makeQuote, stamp } from "@quarterdeck/client-runtime";
+import { age, brokenWords, healthIsRed, healthLine, makeQuote, stamp } from "@quarterdeck/client-runtime";
 import type { Seat } from "@quarterdeck/contracts";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
@@ -18,7 +18,7 @@ const NO_ATTACHMENTS: ReadonlyArray<never> = [];
 export function SeatRow(props: { readonly seat: Seat; readonly here: boolean; readonly rich: boolean; readonly tagged: boolean }) {
   const unread = useAppState((state) => state.unread[props.seat.seatId] ?? 0);
   const { seat } = props;
-  const broken = seat.health !== null && healthIsRed(seat.health);
+  const broken = seat.health !== null && healthIsRed(seat.health) ? brokenWords(seat.health) : "";
   return (
     <Link
       to="/chat/$seatId"
@@ -27,7 +27,7 @@ export function SeatRow(props: { readonly seat: Seat; readonly here: boolean; re
       data-testid={props.tagged ? "chat-row" : undefined}
       data-seat-id={seat.seatId}
       aria-label={seat.name}
-      aria-description={[unread > 0 ? "Unread" : "", broken ? "Delivery broken" : ""].filter((word) => word !== "").join(", ") || undefined}
+      aria-description={[unread > 0 ? "Unread" : "", broken].filter((word) => word !== "").join(", ") || undefined}
       aria-current={props.here ? "page" : undefined}
     >
       <span className="qd-avatar" aria-hidden="true">
@@ -38,7 +38,7 @@ export function SeatRow(props: { readonly seat: Seat; readonly here: boolean; re
         {unread > 0 ? <i className="qd-new" data-testid="seat-unread" aria-hidden="true" /> : null}
       </span>
       <span className="qd-seat-marks" aria-hidden="true">
-        {broken ? (
+        {broken !== "" ? (
           <span data-broken="" data-testid="seat-broken">
             <Icon name="broken" />
           </span>

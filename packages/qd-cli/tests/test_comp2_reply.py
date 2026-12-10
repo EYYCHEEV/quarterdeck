@@ -1196,6 +1196,27 @@ class ReplyCommandTest(ReplyCase):
             [{"mime": "image/png", "name": "shot.png", "sha256": sha256_hex(PNG), "size": len(PNG)}],
         )
 
+    def test_an_attachment_with_no_home_that_takes_it_names_the_two_homes_that_do(self) -> None:
+        self.offered(chat("m1"))
+        source = self.attachment("shot.png", PNG)
+        ran = self.qd_without_the_fake_home("reply", "--client-id", "c1", "--attach", str(source), "ok")
+        self.assertEqual((ran.code, ran.out), (2, {}))
+        self.assertIn("set QD_HOME_SOCK for the local home store or QD_HOME_URL for the hosted one", ran.err)
+        self.assertNotIn("QD_HOME_DIR", ran.err)
+        self.assertEqual((self.queued(), self.outbox(), self.owed()), ([], [], ["m1"]))
+
+    def test_an_attachment_on_the_directory_home_says_that_home_is_picked_first(self) -> None:
+        self.offered(chat("m1"))
+        source = self.attachment("shot.png", PNG)
+        bridge = str(self.bridge_dir())
+        ran = self.qd_without_the_fake_home(
+            "reply", "--home-dir", bridge, "--client-id", "c1", "--attach", str(source), "ok"
+        )
+        self.assertEqual((ran.code, ran.out), (2, {}))
+        self.assertIn("QD_HOME_DIR or --home-dir picks the directory home store ahead of the others", ran.err)
+        self.assertIn("drop it and set QD_HOME_SOCK for the local home store or QD_HOME_URL", ran.err)
+        self.assertEqual((self.queued(), self.outbox(), self.owed()), ([], [], ["m1"]))
+
 
 if __name__ == "__main__":
     unittest.main()

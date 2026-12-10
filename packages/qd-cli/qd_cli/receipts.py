@@ -1,3 +1,4 @@
+from collections.abc import Container
 from dataclasses import dataclass
 
 from qd_cli.delivery import recover_answers, resolved
@@ -61,6 +62,17 @@ class InboxResult:
     flush: FlushResult
 
 
+@dataclass(frozen=True)
+class SyncResult:
+    pulled: bool
+    spooled: tuple[str, ...]
+    flush: FlushResult
+
+    @property
+    def reachable(self) -> bool:
+        return self.pulled and self.flush.reachable
+
+
 def inbox_entry(envelope: Envelope, read_ids: set[str], waiting: set[str]) -> InboxEntry:
     stamp = "created_at_unix" if envelope.kind == KIND_NOTICE else "sent_at_unix"
     return InboxEntry(
@@ -83,17 +95,20 @@ def fetched_chats(home: HomeStore) -> list[dict[str, object]]:
         return []
 
 
-def spool_new(seat: SeatDir, state: JournalState, fetched: list[dict[str, object]]) -> None:
+def spool_new(seat: SeatDir, state: JournalState, fetched: list[dict[str, object]]) -> list[str]:
     held = {item.envelope.id for item in seat.list_spool().items}
+    spooled = []
     for raw in fetched:
         envelope = envelope_from(raw)
         if envelope is None or envelope.kind != KIND_CHAT or envelope.id in held or envelope.id in state.answered:
             continue
         seat.publish_spool(raw)
         held.add(envelope.id)
+        spooled.append(envelope.id)
+    return spooled
 
 
-def queue_delivered(seat: SeatDir, state: JournalState, at_unix: int) -> list[str]:
+def queue_delivered(seat: SeatDir, state: JournalState, at_unix: int, only: Container[str] | None = None) -> list[str]:
     gen = seat.read_gen()
     read_ids = {msg_id for _, msg_id in state.read}
     queued = {item.envelope.id for item in seat.list_outbox().items}
@@ -101,6 +116,8 @@ def queue_delivered(seat: SeatDir, state: JournalState, at_unix: int) -> list[st
     for item in seat.list_spool().items:
         envelope = item.envelope
         if envelope.kind != KIND_CHAT or resolved(envelope, state) or envelope.id in read_ids:
+            continue
+        if only is not None and envelope.id not in only:
             continue
         receipt = receipt_envelope(STATE_DELIVERED, envelope.id, seat.seat_id, gen, at_unix)
         if receipt["id"] not in queued:
@@ -128,6 +145,19 @@ def inbox(seat: SeatDir, journal: Journal, home: HomeStore, tier: str, at_unix: 
             if not resolved(item.envelope, state)
         )
     return InboxResult(entries=entries, delivered=tuple(delivered), flush=flushed)
+
+
+def sync(seat: SeatDir, journal: Journal, home: HomeStore, at_unix: int) -> SyncResult:
+    try:
+        fetched, pulled = home.fetch(), True
+    except HomeStoreError:
+        fetched, pulled = [], False
+    with seat.mutex():
+        state = journal.load()
+        recover_answers(seat, journal, state)
+        spooled = spool_new(seat, state, fetched)
+        queue_delivered(seat, state, at_unix, spooled)
+    return SyncResult(pulled=pulled, spooled=tuple(spooled), flush=flush(seat, journal, home))
 
 
 def ack(seat: SeatDir, journal: Journal, home: RichHome, mail_id: str, at_unix: int) -> str:

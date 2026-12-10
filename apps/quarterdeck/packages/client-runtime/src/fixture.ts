@@ -41,7 +41,7 @@ export const exampleMachines = (): ReadonlyArray<Machine> => [
     machineState: "connected",
     heardAt: at(0),
     ledgers: [
-      { ledgerId: LEDGER_MAIN, fleet: "main", ledgerState: "current", epoch: 3, seq: 18422, actionableCount: 2 },
+      { ledgerId: LEDGER_MAIN, fleet: "main", ledgerState: "current", epoch: 3, seq: 18422, actionableCount: 2, waiterDownSince: null },
     ],
   },
   {
@@ -50,7 +50,7 @@ export const exampleMachines = (): ReadonlyArray<Machine> => [
     machineState: "offline",
     heardAt: at(12),
     ledgers: [
-      { ledgerId: LEDGER_STUDIO, fleet: "studio", ledgerState: "offline", epoch: 1, seq: 902, actionableCount: 0 },
+      { ledgerId: LEDGER_STUDIO, fleet: "studio", ledgerState: "offline", epoch: 1, seq: 902, actionableCount: 0, waiterDownSince: null },
     ],
   },
 ];

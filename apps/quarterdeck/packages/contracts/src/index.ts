@@ -24,7 +24,7 @@ export type AnswerState =
   | "rejected"
   | "unknown"
   | "unverifiable";
-export type HealthKind = "not_delivered" | "delivered_unread" | "quiet";
+export type HealthKind = "waiter_down" | "not_delivered" | "delivered_unread" | "quiet";
 
 export interface Ledger {
   readonly ledgerId: string;
@@ -33,6 +33,7 @@ export interface Ledger {
   readonly epoch: number;
   readonly seq: number;
   readonly actionableCount: number;
+  readonly waiterDownSince: string | null;
 }
 
 export interface Machine {
@@ -272,7 +273,7 @@ export type QdEvent =
   | { readonly kind: "card"; readonly card: Card }
   | { readonly kind: "machines"; readonly machines: ReadonlyArray<Machine> }
   | { readonly kind: "preferences"; readonly theme: Theme }
-  | { readonly kind: "stale"; readonly chats: boolean; readonly fleets: boolean }
+  | { readonly kind: "stale"; readonly chats: boolean; readonly threads: boolean; readonly fleets: boolean }
   | { readonly kind: "reset" };
 
 export const STAGES = ["align_plan", "execute", "verify", "review", "closure"] as const;
@@ -342,6 +343,11 @@ export const themeFromWire = (value: unknown): Theme | null => {
 export const csrfFromWire = (value: unknown): string | null => textOrNull(bag(value)?.csrf);
 export const refusalFromWire = (value: unknown): string => text(bag(value)?.error);
 
+const sinceFromWire = (value: unknown): string | null => {
+  const since = bag(value)?.since;
+  return typeof since === "string" ? since : null;
+};
+
 const ledgerFromWire = (value: unknown): Ledger | null => {
   const from = bag(value);
   const ledgerId = text(from?.ledgerId);
@@ -353,6 +359,7 @@ const ledgerFromWire = (value: unknown): Ledger | null => {
     epoch: count(from.epoch),
     seq: count(from.seq),
     actionableCount: count(from.actionableCount),
+    waiterDownSince: sinceFromWire(from.waiterDown),
   };
 };
 
@@ -383,6 +390,8 @@ export const metaFromWire = (value: unknown): Meta | null => {
 };
 
 const healthFromWire = (from: Bag): SeatHealth | null => {
+  const waiterDownSince = sinceFromWire(from.waiterDown);
+  if (waiterDownSince !== null) return { kind: "waiter_down", since: waiterDownSince };
   const found = (
     [
       ["undelivered", "not_delivered"],
@@ -733,8 +742,12 @@ export const answerFromWire = (status: number, value: unknown): AnswerOutcome =>
 export const eventFromWire = (name: string, value: unknown): QdEvent | null => {
   const from = bag(value) ?? {};
   if (name === "reset_required") return { kind: "reset" };
-  if (name === "refresh") return { kind: "stale", chats: from.chats === true, fleets: from.cards === true };
-  if (name === "fleets" || name === "answer" || name === "media") return { kind: "stale", chats: false, fleets: true };
+  if (name === "refresh") {
+    const chats = from.chats === true;
+    return { kind: "stale", chats, threads: chats, fleets: from.cards === true };
+  }
+  if (name === "fleets") return { kind: "stale", chats: true, threads: false, fleets: true };
+  if (name === "answer" || name === "media") return { kind: "stale", chats: false, threads: false, fleets: true };
   if (name === "preferences") {
     const theme = themeFromWire(from);
     return theme === null ? null : { kind: "preferences", theme };

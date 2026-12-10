@@ -4,16 +4,20 @@ import { CARD_DEPLOY, CARD_PLAIN, CARD_STUDIO, exampleAsks, exampleCards, exampl
 import {
   age,
   askRefusal,
+  brokenWords,
   cardHeader,
   cardTime,
   cardTimeWords,
   coverage,
   formatForCopy,
+  healthIsRed,
+  healthLine,
   holdRefusal,
   looksLikeSender,
   plainTime,
   rankRefusal,
   sizeOf,
+  waiterDownLine,
 } from "./format.ts";
 
 const card = (id: string) => {
@@ -105,6 +109,23 @@ describe("small labels", () => {
     expect(coverage("example", [])).toBe("Example data");
     expect(coverage("local", exampleMachines())).toBe("Local · devbox-s1");
     expect(coverage("hosted", exampleMachines())).toBe("1 of 2 machines current");
+  });
+
+  it("calls a dead waiter Waiter down, in the stop tone, on a seat and on a ledger", () => {
+    const down = { kind: "waiter_down", since } as const;
+    const undelivered = { kind: "not_delivered", since } as const;
+    expect(healthLine(down)).toBe(`Waiter down since ${plainTime(since)}`);
+    expect(waiterDownLine(since)).toBe(`Waiter down since ${plainTime(since)}`);
+    expect(waiterDownLine("")).toBe("Waiter down since an unknown time");
+    expect(brokenWords(down)).toBe("Waiter down");
+    expect(brokenWords(undelivered)).toBe("Delivery broken");
+    expect(healthLine(undelivered)).toBe(`Not delivered since ${plainTime(since)}`);
+    expect([down, undelivered, { kind: "delivered_unread", since } as const, { kind: "quiet", since } as const].map(healthIsRed)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
   });
 
   it("writes the card header with door, place and revision", () => {

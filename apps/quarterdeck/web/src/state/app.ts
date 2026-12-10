@@ -606,10 +606,8 @@ export const createApp = (options: AppOptions): App => {
         return;
       case "stale": {
         const open = get().openSeat;
-        if (event.chats) {
-          void loadSeats().catch(() => undefined);
-          if (open !== null && get().threads[open] !== undefined) void loadThread(open);
-        }
+        if (event.chats) void loadSeats().catch(() => undefined);
+        if (event.threads && open !== null && get().threads[open] !== undefined) void loadThread(open);
         if (event.fleets) void loadFleets().catch(() => undefined);
       }
     }

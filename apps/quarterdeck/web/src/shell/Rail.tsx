@@ -37,7 +37,9 @@ export function Rail(props: { readonly tagged: boolean }) {
   const actionable = useActionable();
   const tag = (name: string): string | undefined => (props.tagged ? name : undefined);
   const partial = machines.some(
-    (machine) => machine.machineState !== "connected" || machine.ledgers.some((ledger) => ledger.ledgerState !== "current"),
+    (machine) =>
+      machine.machineState !== "connected" ||
+      machine.ledgers.some((ledger) => ledger.ledgerState !== "current" || ledger.waiterDownSince !== null),
   );
   return (
     <>

@@ -795,7 +795,7 @@ class ContractTests(RouteCase):
         self.assertEqual(set(fleets), set(shapes["fleets"]))
         machine = fleets["machines"][0]
         self.assertEqual(set(machine), set(shapes["machine"]))
-        self.assertEqual(set(machine["ledgers"][0]), set(shapes["ledger"]))
+        self.assertEqual(set(machine["ledgers"][0]), set(shapes["ledger"]["required"]))
         self.assertEqual(set(fleets["asks"][0]), set(shapes["ask"]))
         self.assertEqual(set(fleets["projects"][0]), set(shapes["project"]))
         self.assertEqual(set(fleets["projects"][0]["counts"]), set(shapes["projectCounts"]))
@@ -809,6 +809,17 @@ class ContractTests(RouteCase):
         self.assertEqual(set(self.store.fleets()["cards"][0]["answer"]), set(shapes["answer"]))
         saved = self.ask("PUT", "/captain/api/preferences", {"theme": "light", "csrf": "t"}).payload
         self.assertEqual(set(saved), set(shapes["preferencesReply"]))
+
+    def test_a_ledger_carries_the_waiter_alert_only_while_the_waiter_is_down(self) -> None:
+        shape = self.contract["shapes"]["ledger"]
+        stated = {"commander_waiter": "up", "since": "2026-12-09T21:00:00Z"}
+        self.sync(health=stated)
+        healthy = self.ask("GET", "/captain/fleets").payload["machines"][0]["ledgers"][0]
+        self.assertEqual(set(healthy), set(shape["required"]))
+        self.sync(6, health={**stated, "commander_waiter": "down"})
+        down = self.ask("GET", "/captain/fleets").payload["machines"][0]["ledgers"][0]
+        self.assertEqual(set(down), set(shape["required"]) | set(shape["optional"]))
+        self.assertEqual(down["waiterDown"], {"since": stated["since"]})
 
     def test_the_vocabularies_match_the_store(self) -> None:
         store = support.v2_store

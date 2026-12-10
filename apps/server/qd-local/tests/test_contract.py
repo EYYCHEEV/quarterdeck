@@ -273,6 +273,24 @@ class ShapeTest(ContractCase):
         optional = set(self.shapes["chatMessage"]["optional"])
         self.assertEqual(seen & optional, optional)
 
+    def test_a_down_waiter_is_an_optional_key_of_the_ledger_and_the_chat_row(self) -> None:
+        document = support.snapshot(seq=11, waiter="down")
+        support.write_projection(self.home.sfleet, "main", document)
+        self.home.fleet.tick()
+        ledgers = [
+            self._get("/captain/fleets")["machines"][0]["ledgers"][0],
+            self._get("/captain/api/meta")["machines"][0]["ledgers"][0],
+        ]
+        for ledger in ledgers:
+            self._keys(ledger, "ledger")
+            self.assertEqual(list(ledger["waiterDown"]), ["since"])
+        rows = {row["bot"]["id"]: row for row in self._get("/captain/api/chats")}
+        for row in rows.values():
+            self._keys(row, "chatRow")
+        self.assertEqual(list(rows["bot-a"]["waiterDown"]), ["since"])
+        self.assertIsInstance(rows["bot-a"]["waiterDown"]["since"], str)
+        self.assertNotIn("waiterDown", rows["bot-b"])
+
     def test_a_sent_message_has_the_message_shape_plus_the_csrf_token(self) -> None:
         sent = self.home.say("bot-a", "hello", "c1")
         self.assertEqual(sent.pop("csrf"), self.home.csrf)

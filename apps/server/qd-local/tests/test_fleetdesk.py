@@ -17,6 +17,7 @@ TOKEN = "hold-token-7f3a9c1e5b2d4f60"
 CARD_ID = f"fleet:{support.LEDGER_A}:3:card-a42-3"
 ASK_ID = f"{support.LEDGER_A}:3:a42"
 KEY = "request-key-0001"
+SINCE = "2026-12-10T08:00:00Z"
 
 
 class DeskCase(unittest.TestCase):
@@ -226,6 +227,67 @@ class ViewTest(DeskCase):
         self.assertIsNotNone(newest)
         if newest is not None:
             self.assertEqual(newest.kind, "fleets")
+
+
+class WaiterTest(DeskCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.home.register("bot-a")
+        self.home.register("bot-b")
+
+    def _ledger(self) -> dict[str, Any]:
+        ledger: dict[str, Any] = self._fleets()["machines"][0]["ledgers"][0]
+        return ledger
+
+    def _served(self) -> bytes:
+        replies = [self.home.call("GET", target) for target in ("/captain/fleets", "/captain/api/chats")]
+        self.assertEqual([reply.status for reply in replies], [200, 200])
+        return b"".join(reply.body for reply in replies)
+
+    def test_a_down_waiter_is_named_on_its_ledger_with_the_projection_since(self) -> None:
+        self.assertNotIn("waiterDown", self._ledger())
+        self._project(waiter="down", since=SINCE, seq=11)
+        self.assertEqual(self._ledger()["waiterDown"], {"since": SINCE})
+        self._project(seq=12)
+        self.assertNotIn("waiterDown", self._ledger())
+
+    def test_an_up_or_unconfirmed_waiter_is_never_named(self) -> None:
+        for seq, waiter in enumerate(("up", "unconfirmed"), 11):
+            with self.subTest(waiter=waiter):
+                self._project(waiter=waiter, since=SINCE, seq=seq)
+                self.assertEqual(self._ledger()["seq"], seq)
+                self.assertNotIn(b"waiter", self._served())
+
+    def test_a_restart_hides_a_down_waiter_until_its_grace_ends(self) -> None:
+        grace = self.home.clock() + 30
+        self._project(lifecycle="restarting", grace_until=grace, waiter="down", since=SINCE, seq=11)
+        self.assertEqual(self._ledger()["ledgerState"], "restarting")
+        self.assertNotIn(b"waiter", self._served())
+        self.home.clock.advance(30)
+        ledger = self._ledger()
+        self.assertEqual((ledger["ledgerState"], ledger["waiterDown"]), ("down", {"since": SINCE}))
+
+    def test_a_projection_with_no_health_or_a_bad_one_is_current_and_names_no_waiter(self) -> None:
+        bad: tuple[object, ...] = (
+            None,
+            "down",
+            ["down"],
+            {},
+            {"commander_waiter": "down"},
+            {"commander_waiter": "down", "since": 7},
+            {"commander_waiter": "down", "since": None},
+            {"commander_waiter": ["down"], "since": SINCE},
+        )
+        documents = [{**support.snapshot(seq=seq), "health": health} for seq, health in enumerate(bad, 11)]
+        bare = support.snapshot(seq=11 + len(bad))
+        documents.append({key: value for key, value in bare.items() if key != "health"})
+        for document in documents:
+            with self.subTest(health=document.get("health", "absent")):
+                support.write_projection(self.home.sfleet, "main", support.sealed(document))
+                self.home.fleet.tick()
+                ledger = self._ledger()
+                self.assertEqual((ledger["ledgerState"], ledger["seq"]), ("current", document["seq"]))
+                self.assertNotIn(b"waiter", self._served())
 
 
 class NotCurrentTest(DeskCase):

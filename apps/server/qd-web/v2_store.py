@@ -385,6 +385,22 @@ def machine_state(
     return "connected" if stream_open else "syncing"
 
 
+def restart_grace(lifecycle: str | None, grace_until: int | None, now: float) -> bool:
+    return lifecycle == "restarting" and grace_until is not None and now < grace_until
+
+
+def waiter_down_since(
+    lifecycle: str | None,
+    grace_until: int | None,
+    health: Mapping[str, object],
+    now: float,
+) -> str | None:
+    since = health.get("since")
+    if health.get("commander_waiter") != "down" or not isinstance(since, str):
+        return None
+    return None if restart_grace(lifecycle, grace_until, now) else since
+
+
 def ledger_state(
     *,
     claimed_twice: bool,
@@ -403,9 +419,7 @@ def ledger_state(
     if lifecycle in DOWN_LIFECYCLES:
         return "down"
     if lifecycle == "restarting":
-        if grace_until is not None and now < grace_until:
-            return "restarting"
-        return "down"
+        return "restarting" if restart_grace(lifecycle, grace_until, now) else "down"
     if machine != "connected":
         return machine
     if not installed or fences_pending:
@@ -1224,11 +1238,29 @@ class V2Store:
             }
         return found
 
+    def _waiters(self, now: float) -> dict[str, tuple[str, str]]:
+        found: dict[str, tuple[str, str]] = {}
+        for row in self._projection_rows(
+            "SELECT ledger_id, lifecycle, grace_until, commander_json, health_json "
+            "FROM fleet_snapshots ORDER BY ledger_id"
+        ):
+            since = waiter_down_since(str(row[1]), _optional_int(row[2]), _loaded(row[4]), now)
+            if since is not None:
+                found[str(row[0])] = (as_text(_loaded(row[3])["seat_id"]), since)
+        return found
+
+    def waiters_down(self) -> dict[str, str]:
+        down: dict[str, str] = {}
+        for seat_id, since in self._waiters(self._clock()).values():
+            down.setdefault(seat_id, since)
+        return down
+
     def fleets(self, seat_cards: Sequence[tuple[str, int]] = ()) -> dict[str, list[dict[str, object]]]:
         now = self._clock()
         bindings = [self._binding(row) for row in self._state_rows(BINDING_SELECT + " ORDER BY b.ledger_id")]
         answers = self._answers()
         granted = {(str(row[0]), str(row[1])) for row in self._state_rows("SELECT realm, sha256 FROM blob_grants")}
+        waiters = self._waiters(now)
         machines: list[dict[str, object]] = []
         asks: list[dict[str, object]] = []
         cards: list[dict[str, object]] = []
@@ -1271,6 +1303,9 @@ class V2Store:
                         "actionableCount": actionable if state == "current" else 0,
                     }
                 )
+                waiter = waiters.get(binding.ledger_id)
+                if waiter is not None:
+                    ledgers[-1]["waiterDown"] = {"since": waiter[1]}
             machines.append(
                 {
                     "machineUid": machine_uid,

@@ -47,6 +47,35 @@ describe("reading home-api/2 replies", () => {
     expect(seatsFromWire({ not: "a list" })).toEqual([]);
   });
 
+  it("reads a waiter-down alert on a chat row ahead of every other alert, and none when the key is absent, null or malformed", () => {
+    const since = "2026-12-10T14:09:00Z";
+    const healthOf = (extra: Readonly<Record<string, unknown>>) =>
+      seatsFromWire([{ bot: { id: "alba", name: "Alba" }, rev: 1, ...extra }])[0]?.health;
+    expect(healthOf({ waiterDown: { since } })).toEqual({ kind: "waiter_down", since });
+    expect(healthOf({ undelivered: { since: "2026-12-10T14:15:00Z" }, quiet: { since: "2026-12-10T14:16:00Z" }, waiterDown: { since } })).toEqual({
+      kind: "waiter_down",
+      since,
+    });
+    expect(healthOf({})).toBeNull();
+    for (const malformed of [null, false, true, "down", 7, [], {}, { since: null }, { since: 7 }, [{ since }]]) {
+      expect(healthOf({ waiterDown: malformed })).toBeNull();
+      expect(healthOf({ waiterDown: malformed, undelivered: { since } })).toEqual({ kind: "not_delivered", since });
+    }
+  });
+
+  it("reads a waiter-down alert on a ledger, and none when the key is absent, null or malformed", () => {
+    const since = "2026-12-10T14:09:00Z";
+    const sinceOf = (extra: Readonly<Record<string, unknown>>) =>
+      fleetsFromWire({ machines: [{ machineUid: "u1", ledgers: [{ ledgerId: "l1", ledgerState: "current", ...extra }] }] }, null).machines[0]
+        ?.ledgers[0]?.waiterDownSince;
+    expect(sinceOf({ waiterDown: { since } })).toBe(since);
+    expect(sinceOf({})).toBeNull();
+    for (const malformed of [null, false, true, "down", 7, [], {}, { since: null }, { since: 7 }, [{ since }]]) {
+      expect(sinceOf({ waiterDown: malformed })).toBeNull();
+    }
+    expect(metaFromWire({ mode: "local", machines: [{ machineUid: "u1", ledgers: [{ ledgerId: "l1" }] }] })?.machines[0]?.ledgers[0]?.waiterDownSince).toBeNull();
+  });
+
   it("reads a captain message with its receipt, quote, files and forward origin", () => {
     const message = messageFromWire(
       {
@@ -259,8 +288,11 @@ describe("reading home-api/2 replies", () => {
   });
 
   it("turns server events into refresh notices and ignores names it does not know", () => {
-    expect(eventFromWire("refresh", { chats: true, cards: false })).toEqual({ kind: "stale", chats: true, fleets: false });
-    expect(eventFromWire("answer", {})).toEqual({ kind: "stale", chats: false, fleets: true });
+    expect(eventFromWire("refresh", { chats: true, cards: false })).toEqual({ kind: "stale", chats: true, threads: true, fleets: false });
+    expect(eventFromWire("refresh", { chats: false, cards: true })).toEqual({ kind: "stale", chats: false, threads: false, fleets: true });
+    expect(eventFromWire("fleets", {})).toEqual({ kind: "stale", chats: true, threads: false, fleets: true });
+    expect(eventFromWire("answer", {})).toEqual({ kind: "stale", chats: false, threads: false, fleets: true });
+    expect(eventFromWire("media", {})).toEqual({ kind: "stale", chats: false, threads: false, fleets: true });
     expect(eventFromWire("preferences", { theme: "light" })).toEqual({ kind: "preferences", theme: "light" });
     expect(eventFromWire("preferences", { theme: "sepia" })).toBeNull();
     expect(eventFromWire("reset_required", {})).toEqual({ kind: "reset" });

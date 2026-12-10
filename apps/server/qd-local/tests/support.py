@@ -148,6 +148,9 @@ def snapshot(
     lifecycle: str = "running",
     grace_until: object = None,
     asks: list[Json] | None = None,
+    commander: str = "bot-a",
+    waiter: str = "up",
+    since: str = "2026-12-09T21:00:00Z",
 ) -> Json:
     return sealed(
         {
@@ -159,12 +162,12 @@ def snapshot(
             "lifecycle": lifecycle,
             "grace_until": grace_until,
             "moved_to": None,
-            "commander": {"seat_id": "bot-a", "home": "local"},
+            "commander": {"seat_id": commander, "home": "local"},
             "health": {
                 "writer": "up",
-                "commander_waiter": "up",
+                "commander_waiter": waiter,
                 "commander_notice": "ok",
-                "since": "2026-12-09T21:00:00Z",
+                "since": since,
             },
             "asks": [ask(held=card())] if asks is None else asks,
             "closed_recent": [],
@@ -275,7 +278,7 @@ class Home:
         self.app = LocalApp(
             store=self.store,
             sessions=self.sessions,
-            chat=ChatDesk(self.store, self.clock),
+            chat=ChatDesk(self.store, self.watcher.waiters_down, self.clock),
             fleet=self.fleet,
             blobs=self.blobs,
             feed=self.feed,

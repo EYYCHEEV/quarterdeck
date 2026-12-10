@@ -52,8 +52,6 @@ const SEAT_OWED_MESSAGE_TYPE = "quarterdeck.seat-owed";
 const SEAT_RUNTIME = "stronk-omp";
 const SEAT_SPOOL = "spool";
 const SEAT_OUTBOX = "outbox";
-const SEAT_QUEUE = "queue";
-const SEAT_PUBLISH_SUFFIX = ".json";
 const SEAT_GEN_FILE = "gen";
 const SEAT_OWNER_FILE = "owner";
 const SEAT_ARM_FAILED_FILE = "arm_failed";
@@ -1446,10 +1444,10 @@ class SeatBridge {
   private drained: Promise<void> = Promise.resolve();
   private drainRetryAt = Number.NEGATIVE_INFINITY;
   private drainBackoffMs: number;
-  private queueFlushing = false;
-  private queueFlushed: Promise<void> = Promise.resolve();
-  private queueRetryAt = Number.NEGATIVE_INFINITY;
-  private queueBackoffMs: number;
+  private syncing = false;
+  private synced: Promise<void> = Promise.resolve();
+  private syncRetryAt = Number.NEGATIVE_INFINITY;
+  private syncBackoffMs: number;
 
   private constructor(
     private readonly state: SeatSettings & { context: ExtensionContext; pi: ExtensionApi; journal: SeatJournal; owner: SeatOwner },
@@ -1459,7 +1457,7 @@ class SeatBridge {
     this.wakeBackoffMs = state.retry.initialMs;
     this.fetchBackoffMs = state.retry.initialMs;
     this.drainBackoffMs = state.retry.initialMs;
-    this.queueBackoffMs = state.retry.initialMs;
+    this.syncBackoffMs = state.retry.initialMs;
   }
 
   static async start(input: SeatSettings & { context: ExtensionContext; pi: ExtensionApi }) {
@@ -1514,7 +1512,7 @@ class SeatBridge {
     this.halt();
     await this.tail;
     await this.drained;
-    await this.queueFlushed;
+    await this.synced;
     await this.release();
   }
 
@@ -1563,7 +1561,7 @@ class SeatBridge {
       this.timer = undefined;
       const ticked = this.enqueue(() => this.tick()).catch(() => undefined);
       void ticked.then(() => this.schedule(this.nextDelay())).catch(() => undefined);
-      return ticked.then(() => Promise.all([this.drained, this.fetched, this.queueFlushed]));
+      return ticked.then(() => Promise.all([this.drained, this.fetched, this.synced]));
     }, delay);
   }
 
@@ -1583,7 +1581,7 @@ class SeatBridge {
     await this.remindOwed();
     this.drain();
     this.fetch();
-    this.flushQueue();
+    this.sync();
   }
 
   private async ownsSeat() {
@@ -1902,39 +1900,31 @@ class SeatBridge {
     this.drained = this.flush(send, this.outboxNames).catch(() => undefined);
   }
 
-  private flushQueue() {
+  private sync() {
     const command = this.state.qdCommand;
-    if (command === undefined || this.queueFlushing || Date.now() < this.queueRetryAt) return;
-    this.queueFlushing = true;
-    this.queueFlushed = this.queueSettled(command)
+    if (command === undefined || this.syncing || Date.now() < this.syncRetryAt) return;
+    this.syncing = true;
+    this.synced = this.homeAnswered(command)
       .catch(() => false)
-      .then((settled) => {
-        this.queueFlushing = false;
-        if (settled) {
-          this.queueBackoffMs = this.state.retry.initialMs;
+      .then((answered) => {
+        this.syncing = false;
+        if (answered) {
+          this.syncBackoffMs = this.state.retry.initialMs;
           return;
         }
-        this.queueRetryAt = Date.now() + this.queueBackoffMs;
-        this.queueBackoffMs = nextBackoff(this.queueBackoffMs, this.state.retry);
+        this.syncRetryAt = Date.now() + this.syncBackoffMs;
+        this.syncBackoffMs = nextBackoff(this.syncBackoffMs, this.state.retry);
       });
   }
 
-  private async queueSettled(command: readonly string[]) {
+  private async homeAnswered(command: readonly string[]) {
     const { directory, seatId } = this.state;
-    let names: string[];
-    try {
-      names = await readdir(join(directory, SEAT_QUEUE));
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return true;
-      throw error;
-    }
-    if (!names.some((name) => !name.startsWith(".") && name.endsWith(SEAT_PUBLISH_SUFFIX))) return true;
-    const flush = Bun.spawn([...command, "seat", "flush", "--seat-dir", directory, "--seat", seatId], {
+    const pass = Bun.spawn([...command, "seat", "sync", "--seat-dir", directory, "--seat", seatId], {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
     });
-    return (await flush.exited) === 0;
+    return (await pass.exited) === 0;
   }
 
   private async flush(send: SeatOutboxSender, names: readonly string[]) {

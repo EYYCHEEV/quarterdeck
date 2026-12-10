@@ -765,6 +765,100 @@ it("fence: a hosted captain clears a twice-claimed ledger by fencing one machine
   expect(ledger()).toBe("current");
 });
 
+it("waiter down: a fleets event puts Waiter down on the seat and on its ledger without reloading the open thread, and the words go when the alert goes", async () => {
+  const since = "2026-12-10T14:09:00.000Z";
+  const line = `Waiter down since ${plainTime(since)}`;
+  const encoder = new TextEncoder();
+  const asked: Array<string> = [];
+  let down = false;
+  let tell = (frame: string): void => {
+    throw new Error(`no event stream is open for ${frame}`);
+  };
+  const alert = (): Readonly<Record<string, unknown>> => (down ? { waiterDown: { since } } : {});
+  const quietRow = { preview: "", at: "", last: "", unread: false };
+  const replies: Readonly<Record<string, () => unknown>> = {
+    "/captain/api/meta": () => ({ mode: "local", auth: "loopback-cookie", oneWayPolicy: "deterministic-local", machines: [], features: [], preferences: { theme: "dark" } }),
+    "/captain/api/chats": () => [
+      { ...quietRow, bot: { id: "alba", name: "Alba" }, rev: down ? 2 : 1, ...alert() },
+      { ...quietRow, bot: { id: "dale", name: "Dale" }, rev: 1 },
+    ],
+    "/captain/fleets": () => ({
+      machines: [
+        {
+          machineUid: "u1",
+          label: "devbox-s1",
+          machineState: "connected",
+          heardAt: since,
+          ledgers: [{ ledgerId: "l1", fleet: "main", ledgerState: "current", epoch: 3, seq: 7, actionableCount: 0, ...alert() }],
+        },
+      ],
+    }),
+    "/captain/cards": () => ({ cards: [] }),
+  };
+  const wire = createHttpClient({
+    fetch: async (path) => {
+      asked.push(path);
+      if (path === "/captain/events") {
+        const frames = new ReadableStream<Uint8Array>({
+          start: (control) => {
+            tell = (frame) => control.enqueue(encoder.encode(frame));
+          },
+        });
+        return new Response(frames, { status: 200 });
+      }
+      return new Response(JSON.stringify(replies[path]?.() ?? { messages: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+    online: () => true,
+    onOnline: () => () => undefined,
+    later: () => () => undefined,
+    bootstrap: null,
+  });
+  const flip = (next: boolean): void => {
+    down = next;
+    tell("event: fleets\ndata: {}\n\n");
+  };
+  const threadsAsked = (): number => asked.filter((path) => path.startsWith("/captain/api/chat/")).length;
+  const pillTones = (): ReadonlyArray<string | undefined> => all("coverage-pill").map((node) => node.dataset.tone);
+  const { app, host } = await start("/chat/alba", { wrap: () => wire });
+  await until("both threads and the event stream", () => {
+    const state = app.store.getState();
+    return state.openSeat === "alba" && ["alba", "dale"].every((seatId) => state.threads[seatId]?.loaded === true) && asked.includes("/captain/events");
+  });
+  await one("chat-title");
+  const before = threadsAsked();
+  expect(host.textContent).not.toContain("Waiter down");
+  expect([all("seat-health").length, all("seat-broken").length, pillTones()]).toEqual([0, 0, [undefined]]);
+
+  flip(true);
+  const banner = await one("seat-health");
+  expect([banner.textContent?.startsWith(line), banner.dataset.tone]).toEqual([true, "stop"]);
+  const seatRow = all("chat-row").find((node) => node.dataset.seatId === "alba");
+  expect([seatRow?.getAttribute("aria-description"), seatRow?.querySelectorAll('[data-testid="seat-broken"]').length]).toEqual(["Waiter down", 1]);
+  expect(threadsAsked()).toBe(before);
+  await until("the rail's attention mark", () => pillTones()[0] === "wait");
+
+  await userEvent.click(await one("coverage-pill"));
+  const tag = await one("ledger-waiter-down", await one("ledger-row"));
+  expect([tag.textContent, tag.dataset.tone]).toEqual([line, "stop"]);
+  const stops = [...(await one("settings-machines")).querySelectorAll('.qd-tag[data-tone="stop"]')].map((node) => node.textContent);
+  expect(stops).toEqual([line, line]);
+  await userEvent.click(await one("settings-nav-incidents"));
+  await one("settings-incidents");
+  expect(all("incident").map((node) => [node.dataset.kind, node.textContent])).toEqual([
+    ["waiter", `devbox-s1/main · ${line}`],
+    ["seat", `Alba · ${line}`],
+  ]);
+
+  flip(false);
+  await one("no-incidents");
+  expect(all("incident")).toEqual([]);
+  await until("the rail's attention mark to clear", () => pillTones()[0] === undefined);
+  await userEvent.click(await one("settings-nav-machines"));
+  await one("ledger-row");
+  expect(all("ledger-waiter-down")).toEqual([]);
+  expect(host.textContent).not.toContain("Waiter down");
+});
+
 it("forward: when only some messages go through, the toast says how many and the rest stay in the dialog", async () => {
   let asked = 0;
   const { world } = await start("/chat/alba", {

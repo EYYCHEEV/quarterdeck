@@ -53,6 +53,20 @@ def _recorded(answer: Json) -> Json:
     return _reply(answer["requestKey"], state, detail)
 
 
+def _ledger_view(ledger: fleetbridge.Ledger, actionable: int) -> Json:
+    view: Json = {
+        "ledgerId": ledger.ledger_id,
+        "fleet": ledger.fleet,
+        "ledgerState": ledger.state,
+        "epoch": 0 if ledger.snapshot is None else ledger.snapshot.epoch,
+        "seq": 0 if ledger.snapshot is None else ledger.snapshot.seq,
+        "actionableCount": actionable,
+    }
+    if ledger.waiter_down is not None:
+        view["waiterDown"] = {"since": ledger.waiter_down}
+    return view
+
+
 class FleetDesk:
     def __init__(
         self,
@@ -251,17 +265,7 @@ class FleetDesk:
             "label": self._machine_label,
             "machineState": "connected",
             "heardAt": iso(self._clock()),
-            "ledgers": [
-                {
-                    "ledgerId": ledger.ledger_id,
-                    "fleet": ledger.fleet,
-                    "ledgerState": ledger.state,
-                    "epoch": 0 if ledger.snapshot is None else ledger.snapshot.epoch,
-                    "seq": 0 if ledger.snapshot is None else ledger.snapshot.seq,
-                    "actionableCount": actionable.get(ledger.name, 0),
-                }
-                for ledger in ledgers
-            ],
+            "ledgers": [_ledger_view(ledger, actionable.get(ledger.name, 0)) for ledger in ledgers],
         }
         return {
             "machines": [machine],

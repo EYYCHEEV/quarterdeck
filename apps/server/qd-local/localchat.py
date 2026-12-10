@@ -1,7 +1,7 @@
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import media_rules
 from localstore import Draft, LocalStore, Message, Seat, ThreadFacts
@@ -130,7 +130,7 @@ def checked_attachments(store: LocalStore, raw: object, realm: str | None) -> li
     return kept
 
 
-def _alerts(seat: Seat, facts: ThreadFacts, now: float) -> Json:
+def _alerts(seat: Seat, facts: ThreadFacts, now: float, waiter_down: str | None) -> Json:
     alerts: Json = {}
     undelivered, lagging = facts.undelivered_since, facts.delivered_unread_since
     unanswered = facts.unanswered_since
@@ -140,6 +140,8 @@ def _alerts(seat: Seat, facts: ThreadFacts, now: float) -> Json:
         alerts["deliveredUnread"] = {"since": iso(lagging)}
     if unanswered is not None and now - unanswered > QUIET_SECONDS:
         alerts["quiet"] = {"since": iso(unanswered)}
+    if waiter_down is not None:
+        alerts["waiterDown"] = {"since": waiter_down}
     return alerts
 
 
@@ -159,8 +161,14 @@ def _rev(facts: ThreadFacts, alerts: Json) -> int:
 
 
 class ChatDesk:
-    def __init__(self, store: LocalStore, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        store: LocalStore,
+        waiters_down: Callable[[], Mapping[str, str]],
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._store = store
+        self._waiters_down = waiters_down
         self._clock = clock
 
     def _seat(self, seat_id: str) -> Seat:
@@ -171,10 +179,11 @@ class ChatDesk:
 
     def rows(self) -> list[Json]:
         now = self._clock()
+        down = self._waiters_down()
         rows: list[tuple[int, Json]] = []
         for seat in self._store.seats():
             facts = self._store.thread_facts(seat.seat_id)
-            alerts = _alerts(seat, facts, now)
+            alerts = _alerts(seat, facts, now, down.get(seat.seat_id))
             last = facts.last
             row: Json = {
                 "bot": {"id": seat.seat_id, "name": seat.name},
@@ -210,10 +219,11 @@ class ChatDesk:
             limit=PAGE,
         )
         facts = self._store.thread_facts(seat_id)
+        alerts = _alerts(seat, facts, self._clock(), self._waiters_down().get(seat_id))
         seen_at = facts.seen_at
         return {
             "bot": {"id": seat.seat_id, "name": seat.name},
-            "rev": _rev(facts, _alerts(seat, facts, self._clock())),
+            "rev": _rev(facts, alerts),
             "features": list(FEATURES),
             "messages": [message_view(message) for message in messages],
             "seenUpTo": facts.seen_id,

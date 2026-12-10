@@ -1,17 +1,28 @@
-import type { Ask, Card, Fleets, Machine, Message, Meta, Seat } from "@quarterdeck/contracts";
+import type { Ask, Card, Fleets, Ledger, Machine, Message, Meta, Seat } from "@quarterdeck/contracts";
 
 export const PAGE = 50;
 export const CSRF = "standin-csrf-token";
 
 type Json = Readonly<Record<string, unknown>>;
 
-const HEALTH_KEYS = { not_delivered: "undelivered", delivered_unread: "deliveredUnread", quiet: "quiet" } as const;
+const HEALTH_KEYS = {
+  waiter_down: "waiterDown",
+  not_delivered: "undelivered",
+  delivered_unread: "deliveredUnread",
+  quiet: "quiet",
+} as const;
+
+const ledgerToWire = ({ waiterDownSince, ...ledger }: Ledger, alerts: boolean): Json =>
+  alerts && waiterDownSince !== null ? { ...ledger, waiterDown: { since: waiterDownSince } } : ledger;
+
+const machinesToWire = (machines: ReadonlyArray<Machine>, alerts: boolean): ReadonlyArray<Json> =>
+  machines.map((machine) => ({ ...machine, ledgers: machine.ledgers.map((ledger) => ledgerToWire(ledger, alerts)) }));
 
 export const metaToWire = (meta: Meta, machines: ReadonlyArray<Machine>): Json => ({
   mode: meta.mode === "example" ? "local" : meta.mode,
   auth: meta.auth,
   oneWayPolicy: meta.oneWayPolicy,
-  machines,
+  machines: machinesToWire(machines, false),
   features: meta.features,
   preferences: { theme: meta.theme ?? "system" },
   csrf: CSRF,
@@ -193,7 +204,7 @@ export const seatCardsToWire = (fleets: Fleets): Json => ({
 export const fleetsToWire = (fleets: Fleets): Json => {
   const uidOf = new Map(fleets.machines.map((machine) => [machine.label, machine.machineUid]));
   return {
-    machines: fleets.machines,
+    machines: machinesToWire(fleets.machines, true),
     asks: fleets.asks.map((ask) => askToWire(ask, uidOf.get(ask.machineLabel) ?? "")),
     projects: fleets.projects,
     queue: fleets.queue,
