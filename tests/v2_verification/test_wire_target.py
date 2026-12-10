@@ -52,10 +52,14 @@ class WireTargetTest(unittest.TestCase):
         return next(case for case in self.cases if case.case_id == case_id)
 
     def call(
-        self, method: str, path: str, actor: str = vc.CAPTAIN, body: JSON = None
+        self, method: str, path: str, actor: str = vc.CAPTAIN, body: JSON = None, origin: str = ""
     ) -> tuple[int, dict[str, JSON], bytes]:
         secret = vc.as_dict(vc.dig(self.server.wire_config(), "credentials", actor))
-        headers = {"Content-Type": "application/json", "Cookie": vc.as_str(secret.get("cookie"))}
+        headers = {
+            "Content-Type": "application/json",
+            "Cookie": vc.as_str(secret.get("cookie")),
+            "Origin": origin or self.server.base_url,
+        }
         if "bearer" in secret:
             headers["Authorization"] = f"Bearer {vc.as_str(secret.get('bearer'))}"
         address = urllib.parse.urlsplit(self.server.base_url)
@@ -69,45 +73,88 @@ class WireTargetTest(unittest.TestCase):
             connection.close()
         return response.status, vc.parse_object(data) or {}, data
 
-    def test_the_component_routes_answer_and_the_retired_routes_do_not(self) -> None:
+    def csrf(self) -> JSON:
+        return self.call("GET", "/captain/api/meta")[1].get("csrf")
+
+    def test_the_real_routes_answer_in_the_real_dialect_and_the_retired_routes_do_not(self) -> None:
         self.target.reset(self.seed)
         seen = self.target.observe()
         deploy, rename = find_card(seen, vc.FLEET_MAIN, "a42"), find_card(seen, vc.FLEET_MAIN, "a43")
         assert deploy is not None
         assert rename is not None
         preferences = "/captain/api/preferences"
-        saved = self.call("PUT", preferences, body={"device": "laptop", "theme": "dark"})
-        self.assertEqual((saved[0], saved[1].get("theme")), (200, "dark"))
-        self.assertEqual(self.call("GET", preferences + "?device=phone")[1].get("theme"), "dark")
+        saved = self.call("PUT", preferences, body={"theme": "dark", "csrf": self.csrf()})
+        self.assertEqual((saved[0], vc.dig(saved[1], "preferences", "theme")), (200, "dark"))
+        self.assertEqual(vc.dig(self.call("GET", preferences)[1], "preferences", "theme"), "dark")
         chat = f"/captain/api/chat/{vc.SEAT_C}"
-        sent = self.call("POST", chat + "/send", body={"client_id": "route-1", "text": "hello"})
-        self.assertEqual((sent[0], sent[1].get("code")), (200, "sent"))
-        thread = vc.as_list(self.call("GET", chat)[1].get("messages"))
-        self.assertEqual([vc.as_dict(message).get("text") for message in thread], ["hello"])
+        sent = self.call("POST", chat + "/send", body={"clientId": "route-1", "text": "hello", "csrf": self.csrf()})
+        self.assertEqual((sent[0], sent[1].get("from"), vc.dig(sent[1], "receipt", "state")), (200, "captain", "sent"))
+        thread = self.call("GET", chat)[1]
+        self.assertEqual([vc.as_dict(message).get("text") for message in vc.as_list(thread.get("messages"))], ["hello"])
+        self.assertEqual((vc.dig(thread, "bot", "id"), thread.get("older")), (vc.SEAT_C, False))
         proof = deploy.proofs[0]
         probe = f"/bot/media/{proof}"
         self.assertEqual(self.call("HEAD", probe, vc.SEAT_C)[::2], (404, b""))
-        ask: JSON = {"card_id": deploy.card_id, "proof_sha256": proof, "client_id": "route-2"}
-        forwarded = self.call("POST", chat + "/forward", body=ask)[1]
-        self.assertEqual(vc.dig(forwarded, "forwardedFrom", "askId"), "a42")
-        self.assertNotIn("provenance", forwarded)
+        attached: JSON = {"sha256": proof, "mime": vc.PLAIN_MIME, "size": 20, "name": "proof.txt"}
+        share: JSON = {"clientId": "route-2", "text": "see the proof", "attachments": [attached], "csrf": self.csrf()}
+        shared = self.call("POST", f"/captain/api/chat/{vc.SEAT_A}/send", body=share)[1]
+        forward: JSON = {
+            "fromSeatId": vc.SEAT_A,
+            "messageId": shared.get("id"),
+            "clientId": "route-3",
+            "csrf": self.csrf(),
+        }
+        forwarded = self.call("POST", chat + "/forward", body=forward)[1]
+        self.assertEqual(vc.dig(forwarded, "forwardedFrom", "messageId"), shared.get("id"))
+        self.assertEqual(vc.dig(forwarded, "forwardedFrom", "textSha256"), vc.text_sha256("see the proof"))
         self.assertEqual(self.call("HEAD", probe, vc.SEAT_C)[::2], (200, b""))
         self.assertEqual(self.call("HEAD", probe, vc.SEAT_B)[::2], (404, b""))
         self.assertEqual(self.call("GET", probe, vc.SEAT_C)[0], 404)
-        rank_path = f"/captain/asks/{urllib.parse.quote(rename.ask_key, safe='')}/rank"
-        ranked = self.call("POST", rank_path, body={"captain_rank": 2, "request_key": "route-3"})
-        self.assertEqual((ranked[0], ranked[1].get("code")), (200, "applied"))
+        rank: JSON = {"captainRank": 2, "requestKey": "route-rank-1", "csrf": self.csrf()}
+        ranked = self.call("POST", f"/captain/asks/{rename.ask_key}/rank", body=rank)
+        self.assertEqual((ranked[0], ranked[1].get("answerState")), (200, "applied"))
         retired = (
-            ("GET", "/captain/api/settings?device=phone"),
+            ("GET", "/captain/api/settings"),
             ("PUT", "/captain/api/settings"),
             ("GET", f"/captain/api/chat?seat={vc.SEAT_C}"),
             ("POST", "/captain/api/chat"),
             ("POST", "/captain/api/chat/forward"),
-            ("POST", f"/captain/cards/{urllib.parse.quote(rename.card_id, safe='')}/rank"),
+            ("POST", f"/captain/cards/{rename.card_id}/rank"),
+            ("POST", f"/captain/cards/{urllib.parse.quote(rename.card_id, safe='')}/answer"),
+            ("GET", "/bot/commands"),
         )
         for method, path in retired:
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.call(method, path, body=None if method == "GET" else {})[0], 404)
+
+    def test_captain_writes_need_the_session_the_origin_and_a_fresh_csrf_word(self) -> None:
+        self.target.reset(self.seed)
+        path = f"/captain/api/chat/{vc.SEAT_C}/send"
+        body: dict[str, JSON] = {"clientId": "guard-1", "text": "hello"}
+        seat = self.call("POST", path, vc.SEAT_C, {**body, "csrf": self.csrf()})
+        self.assertEqual(seat[:2], (401, {"error": "session"}))
+        self.assertEqual(self.call("POST", path, body=body)[0], 403)
+        word = self.csrf()
+        self.assertEqual(self.call("POST", path, body={**body, "csrf": word}, origin="http://attacker.test")[0], 403)
+        self.assertEqual(self.call("POST", path, body={**body, "csrf": word})[0], 200)
+        self.assertEqual(self.call("POST", path, body={**body, "clientId": "guard-2", "csrf": word})[0], 403)
+        extra = self.call("POST", path, body={**body, "clientId": "guard-3", "csrf": self.csrf(), "urgent": True})
+        self.assertEqual((extra[0], extra[1].get("error")), (400, "bad_request"))
+        thread = self.call("GET", f"/captain/api/chat/{vc.SEAT_C}")[1]
+        self.assertEqual(len(vc.as_list(thread.get("messages"))), 1)
+
+    def test_a_long_thread_is_paged_on_the_wire_and_read_whole_by_the_target(self) -> None:
+        self.target.reset(self.seed)
+        for index in range(20):
+            sent = self.target.apply(
+                {"op": "chat_send", "actor": vc.CAPTAIN, "seat": vc.SEAT_B, "client_id": f"page-{index}", "text": "x"}
+            )
+            self.assertEqual(sent.code, "sent")
+        page = self.call("GET", f"/captain/api/chat/{vc.SEAT_B}")[1]
+        self.assertEqual((len(vc.as_list(page.get("messages"))), page.get("older")), (15, True))
+        whole = self.target.apply({"op": "chat_read", "actor": vc.CAPTAIN, "seat": vc.SEAT_B})
+        clients = [vc.as_dict(message).get("clientId") for message in vc.as_list(whole.body.get("messages"))]
+        self.assertEqual(clients, [f"page-{index}" for index in range(20)])
 
     def test_the_config_file_is_private_and_names_real_transports(self) -> None:
         self.assertEqual(self.server.config_path.stat().st_mode & 0o077, 0)
@@ -187,9 +234,9 @@ class WireTargetTest(unittest.TestCase):
         loaded["credentials"] = {vc.CAPTAIN: {"cookie": "qd_session=not-the-session"}}
         stranger = WireTarget(config_from_json(loaded, pathlib.Path(".")))
         self.addCleanup(stranger.close)
-        self.assertEqual(stranger.apply({"op": "meta", "actor": vc.CAPTAIN}).status, 403)
+        self.assertEqual(stranger.apply({"op": "meta", "actor": vc.CAPTAIN}).status, 401)
         self.assertEqual(self.target.apply({"op": "meta", "actor": vc.CAPTAIN}).status, 200)
-        self.assertEqual(self.target.apply({"op": "meta", "actor": vc.SEAT_A}).status, 403)
+        self.assertEqual(self.target.apply({"op": "meta", "actor": vc.SEAT_A}).status, 401)
 
 
 if __name__ == "__main__":

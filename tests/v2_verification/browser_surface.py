@@ -1,15 +1,23 @@
 import json
 import os
+import pathlib
 import select
+import shutil
 import subprocess
 import time
 
 import verification_contract as vc
 from verification_contract import JSON, Op, Reply
 
+HERE = pathlib.Path(__file__).resolve().parent
 COOKIE_ENV = "QD_VERIFY_CAPTAIN_COOKIE"
 BASE_URL_ENV = "QD_VERIFY_BASE_URL"
 REPLY_TIMEOUT = 90.0
+
+
+def browser_command(engine: str) -> tuple[str, ...]:
+    node = os.environ.get("QD_NODE") or shutil.which("node") or "node"
+    return (node, str(HERE / "browser_probe.mjs"), "--browser", engine, "--contract", str(HERE / "ui_contract.json"))
 
 
 class BrowserSurface:

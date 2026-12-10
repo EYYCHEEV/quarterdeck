@@ -4,11 +4,10 @@
   "mutation": "",
   "ops": [
     {
-      "actor": "seat_bot-a",
+      "actor": "bot-a",
       "content": "<!doctype html><ht",
       "name": "proof.html",
-      "op": "media_put",
-      "realm": "realm-seat_bot-a"
+      "op": "media_put"
     },
     {
       "actor": "captain",
@@ -18,7 +17,6 @@
         }
       },
       "op": "media_get",
-      "realm": "realm-seat_bot-a",
       "sha256": "$blob:proof.html"
     }
   ],

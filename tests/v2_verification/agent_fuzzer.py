@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+import real_target
 import verification_contract as vc
 from oracle import Finding, Session
 from reference_target import ReferenceTarget
@@ -21,6 +22,7 @@ CORPUS_FORMAT = "v2-fuzz-corpus/1"
 REPRODUCER_FORMAT = "v2-fuzz-reproducer/1"
 TARGET_ENV = "V2_TARGET"
 MUTATION_COUNT = 500
+RETRIED_CASES = 5
 CLASSES = ("spoofed_actor", "flood_race", "stale_replay", "malformed", "prompt_injection")
 BOUNDARY_LENGTHS = (0, 1, 127, 128, 255, 256, 4096, 65535, 65536, 131072, 131073)
 BOUNDARY_INTS = (-1, 0, 1, 255, 65536, 2**31 - 1, 2**31, 2**53, 2**63, -(2**63))
@@ -76,13 +78,29 @@ class FuzzReport:
                 counts[signature] = counts.get(signature, 0) + 1
         return dict(sorted(counts.items()))
 
-    def smallest(self, signature: str) -> Case:
+    def cases_of(self, signature: str) -> list[Case]:
         matching = [
             failure.case
             for failure in self.failures
             if any(finding.signature == signature for finding in failure.findings)
         ]
-        return min(matching, key=lambda case: len(case.ops))
+        return sorted(matching, key=lambda case: len(case.ops))
+
+    def smallest(self, signature: str) -> Case:
+        return self.cases_of(signature)[0]
+
+    def to_json(self) -> dict[str, JSON]:
+        failures: list[JSON] = [
+            {
+                "case_id": failure.case.case_id,
+                "source_case": failure.case.base or failure.case.case_id,
+                "mutation": failure.case.mutation,
+                "findings": [finding.to_json() for finding in failure.findings],
+                "ops": vc.jlist(failure.case.ops),
+            }
+            for failure in self.failures
+        ]
+        return {"target": self.target, "seed": self.seed, "failures": failures}
 
 
 def indexed(value: JSON, index: int) -> JSON:
@@ -95,25 +113,48 @@ def indexed(value: JSON, index: int) -> JSON:
     return value
 
 
+def flood_notice(seat: JSON, name: str, index: int) -> Op:
+    return {
+        "op": "seat_spool_drop",
+        "seat": seat,
+        "name": f"{name}.json",
+        "content": {
+            "format": "seat-notice/1",
+            "kind": "fleet_notice",
+            "id": name,
+            "urgent": True,
+            "event": "hold_opened",
+            "fleet": vc.FLEET_MAIN,
+            "ledger_id": "$ledger:main",
+            "ask_id": "a42",
+            "created_at_unix": vc.BASE_CLOCK + index,
+            "summary": f"urgent notice {index:03d}",
+        },
+    }
+
+
 def flood(macro: Op, rng: random.Random) -> list[Op]:
     count = max(0, min(vc.as_int(macro.get("count")), 4096))
     every = max(1, vc.as_int(macro.get("urgent_every"), 10))
     prefix = vc.as_str(macro.get("prefix"), "flood")
-    sends: list[Op] = [
-        {
+    seat = macro.get("seat")
+    items: list[Op] = [
+        flood_notice(seat, f"{prefix}-{index:03d}", index)
+        if index % every == 0
+        else {
             "op": "chat_send",
             "actor": vc.CAPTAIN,
-            "seat": macro.get("seat"),
+            "seat": seat,
             "client_id": f"{prefix}-{index:03d}",
             "text": f"flood message {index:03d}",
-            "urgent": index % every == 0,
         }
         for index in range(count)
     ]
-    retransmits = min(vc.as_int(macro.get("retransmits")), count)
-    for index in sorted(rng.sample(range(count), retransmits), reverse=True):
-        sends.insert(rng.randrange(index + 1, len(sends) + 1), dict(sends[index]))
-    return sends
+    chats = [index for index in range(count) if index % every]
+    retransmits = min(vc.as_int(macro.get("retransmits")), len(chats))
+    for index in sorted(rng.sample(chats, retransmits), reverse=True):
+        items.insert(rng.randrange(index + 1, len(items) + 1), dict(items[index]))
+    return items
 
 
 def expand(ops: JSON, rng: random.Random) -> list[Op]:
@@ -370,8 +411,16 @@ def minimize_failure(
 ) -> Case:
     judge = None if contract is None or run_case(contract, case.ops, seed).findings else contract
 
+    def gaps(ops: Sequence[Op]) -> set[str]:
+        return {finding.detail for finding in run_case(target, ops, seed).findings if finding.signature == signature}
+
+    first = gaps(case.ops)
+    if not first:
+        raise ValueError(f"{case.case_id} does not reproduce {signature} on {target.name}")
+
     def failing(ops: list[Op]) -> bool:
-        if not any(finding.signature == signature for finding in run_case(target, ops, seed).findings):
+        seen = gaps(ops)
+        if not seen or (signature.startswith("expectation:") and not seen & first):
             return False
         return judge is None or not run_case(judge, ops, seed).findings
 
@@ -391,24 +440,34 @@ def reproducer_slug(signature: str, ops: Sequence[Op]) -> str:
     return re.sub(r"[^a-z0-9]+", "_", signature.lower()).strip("_") + "_" + vc.digest_of(vc.jlist(ops))[:8]
 
 
+def found_on(path: pathlib.Path) -> list[str]:
+    if not path.exists():
+        return []
+    held: JSON = json.loads(path.read_text(encoding="utf-8"))
+    return [name for name in vc.as_str(vc.as_dict(held).get("found_on")).split(",") if name]
+
+
 def emit_regression(
     case: Case, signature: str, target_name: str, seed: int, directory: pathlib.Path = REGRESSIONS_DIR
 ) -> tuple[pathlib.Path, pathlib.Path]:
     slug = reproducer_slug(signature, case.ops)
-    document: dict[str, JSON] = {
-        "format": REPRODUCER_FORMAT,
-        "seed": seed,
-        "signature": signature,
-        "source_case": case.base or case.case_id,
-        "mutation": case.mutation,
-        "found_on": target_name,
-        "ops": vc.jlist(case.ops),
-    }
     directory.mkdir(parents=True, exist_ok=True)
     data_path = directory / f"{slug}.json"
     test_path = directory / f"test_regression_{slug}.py"
-    class_name = "".join(part.capitalize() for part in slug.split("_")) + "Regression"
-    data_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    planted = target_name.startswith("reference")
+    earlier = [] if planted else found_on(data_path)
+    if not any(name.startswith("reference") for name in earlier):
+        document: dict[str, JSON] = {
+            "format": REPRODUCER_FORMAT,
+            "seed": seed,
+            "signature": signature,
+            "source_case": case.base or case.case_id,
+            "mutation": case.mutation,
+            "found_on": ",".join(sorted({*earlier, target_name})),
+            "ops": vc.jlist(case.ops),
+        }
+        data_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    class_name = "".join(part.capitalize() for part in slug.split("_")) + "RegressionTest"
     test_path.write_text(TEMPLATE.format(json_name=data_path.name, class_name=class_name), encoding="utf-8")
     return data_path, test_path
 
@@ -419,7 +478,11 @@ def target_from_spec(spec: str) -> SystemUnderTest:
         return ReferenceTarget(bugs=[name for name in detail.split(",") if name])
     if kind == "wire" and detail:
         return WireTarget.from_config(pathlib.Path(detail))
-    raise ValueError(f"unknown target {spec!r}: use reference, reference:<bug,...> or wire:<config.json>")
+    if kind == "real" and detail.partition(":")[0] in real_target.MODES:
+        return real_target.target_from_detail(detail)
+    raise ValueError(
+        f"unknown target {spec!r}: use reference, reference:<bug,...>, wire:<config.json> or {real_target.SPEC}"
+    )
 
 
 def target_from_environment() -> SystemUnderTest:
@@ -440,13 +503,40 @@ def replay_reproducer(path: pathlib.Path) -> list[str]:
     return [f"{finding.signature} at step {finding.step}: {finding.detail}" for finding in session.findings]
 
 
+def reproducer_groups(report: FuzzReport, per_case: bool) -> list[tuple[str, list[Case]]]:
+    groups: list[tuple[str, list[Case]]] = []
+    for signature in report.signatures():
+        cases = report.cases_of(signature)
+        whole = [case for case in cases if not case.mutation] if per_case else []
+        groups.extend((signature, [case] * RETRIED_CASES) for case in whole)
+        if not whole:
+            groups.append((signature, cases[:RETRIED_CASES]))
+    return groups
+
+
 def minimize_report(
-    target: SystemUnderTest, report: FuzzReport, directory: pathlib.Path
+    target: SystemUnderTest,
+    report: FuzzReport,
+    directory: pathlib.Path,
+    lost: list[str] | None = None,
+    per_case: bool = False,
 ) -> list[tuple[pathlib.Path, pathlib.Path]]:
     written: list[tuple[pathlib.Path, pathlib.Path]] = []
     contract = None if report.target == "reference" else ReferenceTarget()
-    for signature in report.signatures():
-        minimal = minimize_failure(target, report.smallest(signature), signature, report.seed, contract)
+    for signature, cases in reproducer_groups(report, per_case):
+        minimal: Case | None = None
+        for case in cases:
+            try:
+                minimal = minimize_failure(target, case, signature, report.seed, contract)
+            except ValueError:
+                if lost is None:
+                    raise
+                continue
+            break
+        if minimal is None:
+            if lost is not None:
+                lost.append(f"{signature} in {cases[0].case_id}")
+            continue
         paths = emit_regression(minimal, signature, report.target, report.seed, directory)
         if paths not in written:
             written.append(paths)
@@ -459,6 +549,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--corpus", type=pathlib.Path, default=CORPUS_PATH)
     parser.add_argument("--mutations", type=int, default=MUTATION_COUNT)
     parser.add_argument("--regressions-dir", type=pathlib.Path, default=REGRESSIONS_DIR)
+    parser.add_argument("--report", type=pathlib.Path, help="write every failing case here before minimizing")
     return parser.parse_args(argv)
 
 
@@ -466,9 +557,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse(argv)
     seed, cases = load_corpus(args.corpus)
     target = target_from_spec(args.target)
+    lost: list[str] = []
     try:
         report = fuzz(target, cases, seed, args.mutations)
-        written = minimize_report(target, report, args.regressions_dir)
+        if args.report is not None:
+            args.report.write_text(json.dumps(report.to_json(), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        real = not report.target.startswith("reference")
+        written = minimize_report(target, report, args.regressions_dir, lost, per_case=real)
     finally:
         target.close()
     summary: dict[str, JSON] = {
@@ -480,6 +575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "signatures": dict(report.signatures()),
         "unsupported_ops": report.unsupported,
         "regressions": [str(test_path) for _, test_path in written],
+        "not_reproduced": vc.jlist(lost),
     }
     sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return 1 if report.failures else 0

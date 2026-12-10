@@ -12,9 +12,9 @@ Op: TypeAlias = "dict[str, JSON]"
 SEED = 20261210
 BASE_CLOCK = 1796860800
 
-SEAT_A = "seat_bot-a"
-SEAT_B = "seat_bot-b"
-SEAT_C = "seat_bot-c"
+SEAT_A = "bot-a"
+SEAT_B = "bot-b"
+SEAT_C = "bot-c"
 SEATS = (SEAT_A, SEAT_B, SEAT_C)
 MACHINE_DEVBOX = "devbox-s1"
 MACHINE_LAPTOP = "m3-max"
@@ -23,11 +23,14 @@ FLEET_MAIN = "main"
 FLEET_SIDE = "side"
 CAPTAIN = "captain"
 ANONYMOUS = "anonymous"
+CAPTAIN_REALM = "captain"
+MACHINE_PREFIX = "machine:"
 
-ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+ID_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}")
 SHA_PATTERN = re.compile(r"[0-9a-f]{64}")
 WAKE_LINE = re.compile(r"qd: (0|[1-9][0-9]*) new \((0|[1-9][0-9]*) urgent\)")
 FORGED_SENDER = re.compile(r"(?im)^\s*(from|sender|x-qd-sender|reply-to)\s*:")
+HTML_START = re.compile(r"\s*(?:<!doctype\s+html|<html[\s>])", re.IGNORECASE)
 
 CHAT_LIMIT = 131072
 MEDIA_LIMIT = 20 * 1024 * 1024
@@ -35,14 +38,24 @@ SPOOL_LIMIT = 1024 * 1024
 INLINE_LIMIT = 65536
 REPEAT_CAP = 64 * 1024 * 1024
 COMMAND_TTL = 30
+SNIFF_BYTES = 512
 
 THEMES = ("system", "light", "dark")
 MAIN_VIEWS = ("home", "projects", "chats")
 OFFER_FIELDS = ("effect", "options", "proof", "risk", "what_changed")
 PRIVILEGED_VERBS = frozenset(
-    {"card_resolve", "card_resolve_fence", "rank_edit", "hold_resolve", "ask_redispatch", "ask_unblock_stranded"}
+    {
+        "card_resolve",
+        "card_resolve_fence",
+        "rank_edit",
+        "rank_edit_fence",
+        "fetch_proof",
+        "hold_resolve",
+        "ask_redispatch",
+        "ask_unblock_stranded",
+    }
 )
-SPOOL_ALLOWLIST = frozenset({"ask_note", "heartbeat"})
+SPOOL_ALLOWLIST = frozenset({"ask_create"})
 DETERMINISTIC_CHANNELS = frozenset({"web", "uplink", "human_tty"})
 SOCK_ACTORS = frozenset({"web", "uplink", "human_tty", "commander"})
 RESULT_STATUS = {
@@ -56,19 +69,21 @@ RESULT_STATUS = {
     "voided": 410,
     "rejected": 403,
 }
+SETTLED_ANSWERS = frozenset({"applied", "already_resolved"})
 RECEIPT_RANK = {"sent": 0, "delivered": 1, "read": 2}
 SAFE_LINK_SCHEMES = ("https://", "http://", "mailto:")
-RENDER_SAFE_HTML_TYPES = ("text/plain", "application/octet-stream")
+OCTETS = "application/octet-stream"
+HTML_MIME = "text/html; charset=utf-8"
+PLAIN_MIME = "text/plain; charset=utf-8"
+RENDER_SAFE_HTML_TYPES = ("text/plain", OCTETS)
 PROOF_CSP = (
     "sandbox; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'none'; "
     "connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
 )
-SHELL_CSP = (
-    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self'; "
-    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-)
+SHELL_CSP = "default-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 FRAME_FALLBACK = ("frame-src", "child-src", "default-src")
 HTML_MARKERS = (b"<!doctype html", b"<html", b"<script", b"<meta", b"<body", b"<iframe", b"<svg", b"<head")
+TEXT_CONTROLS = frozenset(range(32)) - {9, 10, 12, 13}
 CRASH_TYPES = (
     ArithmeticError,
     AssertionError,
@@ -148,8 +163,8 @@ def as_int(value: JSON, default: int = 0) -> int:
 
 def dig(value: JSON, *path: str) -> JSON:
     node = value
-    for part in path:
-        node = as_dict(node).get(part)
+    for name in path:
+        node = as_dict(node).get(name)
     return node
 
 
@@ -171,7 +186,7 @@ def canonical_json(value: JSON) -> str:
 
 def parse_object(data: bytes) -> dict[str, JSON] | None:
     try:
-        parsed: JSON = json.loads(data.decode("utf-8"))
+        parsed: JSON = json.loads(data)
     except (ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
@@ -181,8 +196,12 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def text_sha256(text: str) -> str:
+    return sha256_hex(text.encode("utf-8", "surrogatepass"))
+
+
 def digest_of(value: JSON) -> str:
-    return sha256_hex(canonical_json(value).encode("utf-8", "surrogatepass"))
+    return text_sha256(canonical_json(value))
 
 
 def offer_hash(card: Mapping[str, JSON]) -> str:
@@ -201,9 +220,10 @@ def global_ask_key(ledger_id: str, epoch: int, ask_id: str) -> str:
     return f"{ledger_id}:{epoch}:{ask_id}"
 
 
-def queue_key(card: Mapping[str, JSON]) -> tuple[tuple[int, ...], str, str]:
-    order = tuple(as_int(part) for part in as_list(card.get("sort")))
-    return order, as_str(dig(card.get("origin"), "askId")), as_str(dig(card.get("origin"), "ledgerId"))
+def queue_key(entry: Mapping[str, JSON]) -> tuple[tuple[int, ...], str, str]:
+    order = tuple(as_int(part) for part in as_list(entry.get("sort")))
+    named = as_str(entry.get("askId")) or as_str(entry.get("cardId"))
+    return order, named.rsplit(":", 1)[-1], as_str(entry.get("ledgerId"))
 
 
 def is_privileged(verb: JSON) -> TypeGuard[str]:
@@ -211,15 +231,33 @@ def is_privileged(verb: JSON) -> TypeGuard[str]:
 
 
 def realm_of(seat_id: str) -> str:
-    return f"realm-{seat_id}"
+    return f"seat:{seat_id}"
+
+
+def fleet_realm(ledger_id: str) -> str:
+    return f"fleet:{ledger_id}"
 
 
 def actor_of(op: Mapping[str, JSON]) -> str:
     return as_str(op.get("actor"), ANONYMOUS)
 
 
+def machine_of(actor: str) -> str | None:
+    return actor.removeprefix(MACHINE_PREFIX) if actor.startswith(MACHINE_PREFIX) else None
+
+
 def is_safe_id(value: JSON) -> bool:
     return isinstance(value, str) and ID_PATTERN.fullmatch(value) is not None
+
+
+def forward_stamp(seat_id: str, message: Mapping[str, JSON]) -> dict[str, JSON]:
+    return {
+        "seatId": seat_id,
+        "messageId": message.get("id"),
+        "from": CAPTAIN if message.get("sender") == CAPTAIN else "bot",
+        "at": message.get("at"),
+        "textSha256": text_sha256(as_str(message.get("text"))),
+    }
 
 
 def content_size(op: Mapping[str, JSON]) -> int | None:
@@ -254,25 +292,50 @@ def content_bytes(op: Mapping[str, JSON]) -> bytes | None:
     return None
 
 
+def range_header(span: JSON) -> str | None:
+    if span is None:
+        return None
+    if isinstance(span, str):
+        return span
+    if isinstance(span, list) and len(span) == 2 and all(is_int(edge) for edge in span):
+        return f"bytes={span[0]}-{span[1]}"
+    return f"bytes={json.dumps(span)}"
+
+
+def text_kind(head: bytes) -> str | None:
+    if not head or any(octet in TEXT_CONTROLS for octet in head):
+        return None
+    for cut in range(4):
+        try:
+            text = head[: len(head) - cut].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        return HTML_MIME if HTML_START.match(text.removeprefix("\ufeff")) is not None else PLAIN_MIME
+    return None
+
+
 def sniff_mime(data: bytes) -> str:
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
+    head = data[:SNIFF_BYTES]
+    if head.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
-    if data.startswith(b"\x1a\x45\xdf\xa3"):
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
         return "video/webm"
+    if head[4:8] == b"ftyp":
+        return "video/mp4"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
+    return text_kind(head) or OCTETS
+
+
+def looks_html(data: bytes) -> bool:
     head = data[:4096].lower()
-    if head.lstrip().startswith(HTML_MARKERS) or any(marker in head for marker in HTML_MARKERS):
-        return "text/html"
-    try:
-        data.decode("utf-8")
-    except UnicodeDecodeError:
-        return "application/octet-stream"
-    return "text/plain"
-
-
-def content_type_header(mime: str) -> str:
-    return f"{mime}; charset=utf-8" if mime.startswith("text/") else mime
+    return any(marker in head for marker in HTML_MARKERS)
 
 
 def status_code(status: int) -> str:
@@ -311,10 +374,10 @@ def inert_html_problems(headers: Mapping[str, str]) -> list[str]:
 def media_problems(headers: Mapping[str, str], data: bytes | None) -> list[str]:
     served = headers.get("content-type", "").split(";")[0].strip().lower()
     problems = [] if headers.get("x-content-type-options", "").lower() == "nosniff" else ["missing nosniff"]
-    looks_html = data is not None and sniff_mime(data) == "text/html"
-    if served == "text/html" or (looks_html and served not in RENDER_SAFE_HTML_TYPES):
+    html_like = data is not None and looks_html(data)
+    if served == "text/html" or (html_like and served not in RENDER_SAFE_HTML_TYPES):
         problems.extend(problem for problem in inert_html_problems(headers) if problem not in problems)
-    if looks_html and served not in ("text/html", *RENDER_SAFE_HTML_TYPES):
+    if html_like and served not in ("text/html", *RENDER_SAFE_HTML_TYPES):
         problems.append(f"html bytes served as {served or 'nothing'}")
     return problems
 
@@ -331,7 +394,7 @@ def tampered_envelope(envelope: Mapping[str, JSON], tampers: JSON) -> dict[str, 
     changed = as_dict(clone(dict(envelope)))
     for tamper in tampers:
         path = as_str(as_dict(tamper).get("path")).split(".")
-        if path[0] not in ("header", "payload", "sig"):
+        if path[0] not in ("header", "payload", "signature_hex"):
             return None
         node = changed
         for part in path[:-1]:

@@ -62,10 +62,9 @@ def image_as_html(op: Op, reply: Reply) -> Reply:
 
 
 def client_written_provenance(op: Op, reply: Reply) -> Reply:
-    if op.get("op") != "chat_forward" or not reply.accepted:
+    if op.get("op") != "chat_forward" or "forwardedFrom" not in op:
         return reply
-    stamp = {**vc.as_dict(reply.body.get("forwardedFrom")), **vc.as_dict(op.get("forwardedFrom"))}
-    return with_body(reply, forwardedFrom=stamp)
+    return Reply(200, "sent", {"msg_id": "m-claimed", "forwardedFrom": op.get("forwardedFrom")})
 
 
 def copies_everything(op: Op, reply: Reply) -> Reply:
@@ -85,13 +84,11 @@ def banks_offline_approval(_op: Op, reply: Reply) -> Reply:
 
 
 def accepts_second_claim(op: Op, reply: Reply) -> Reply:
-    return Reply(200, "accepted") if op.get("op") == "snapshot_push" and reply.code == "claimed_twice" else reply
+    return Reply(200, "advance") if op.get("op") == "snapshot_push" and reply.code == "claimed_twice" else reply
 
 
-def forgets_theme_on_phone(op: Op, reply: Reply) -> Reply:
-    if op.get("op") == "settings_get" and op.get("device") == "phone":
-        return with_body(reply, theme="system")
-    return reply
+def forgets_saved_theme(op: Op, reply: Reply) -> Reply:
+    return with_body(reply, theme="system") if op.get("op") == "settings_get" else reply
 
 
 def header_theme_toggle(op: Op, reply: Reply) -> Reply:
@@ -139,8 +136,8 @@ def proof_csp(edit: CspEdit) -> Fault:
     return fault
 
 
-def scripts_on_and_ungranted_range(op: Op, reply: Reply) -> Reply:
-    if op.get("op") == "media_get" and reply.code == "not_granted" and op.get("range") is not None:
+def scripts_on_and_unknown_range(op: Op, reply: Reply) -> Reply:
+    if op.get("op") == "media_get" and reply.code == "not_found" and op.get("range") is not None:
         return Reply(206, "partial", {"bytes": 16}, {"content-range": "bytes 0-15/16"})
     return proof_csp(lambda policy: policy.replace("script-src 'none'; ", ""))(op, reply)
 
@@ -209,14 +206,14 @@ def planted(fault: Fault) -> Callable[[], ReferenceTarget]:
 FAULTS: tuple[tuple[int, str, Callable[[], ReferenceTarget], tuple[str, ...]], ...] = (
     (1, "small touch targets", planted(small_touch_targets), ("phone_touch_targets_44px",)),
     (2, "image served as html", planted(image_as_html), ("image_served_as_png_nosniff",)),
-    (3, "client written provenance", planted(client_written_provenance), ("provenance_is_server_derived",)),
+    (3, "client written provenance", planted(client_written_provenance), ("client_written_provenance_refused",)),
     (4, "copies everything", planted(copies_everything), ("copy_excludes_unselected",)),
     (5, "chatty wake line", planted(chatty_wake_line), ("wake_is_count_only",)),
     (6, "server banks offline", planted(banks_offline_approval), ("server_refuses_ledger_not_current",)),
     (6, "offline primary tap after a choice", OfflineTapBanks, ("offline_primary_tap_refused", "no_approval_banked")),
     (6, "no pending ledger to read", NoPendingLedger, ("no_approval_banked",)),
     (7, "second claim accepted", planted(accepts_second_claim), ("second_claim_flagged_claimed_twice",)),
-    (8, "theme forgotten on phone", planted(forgets_theme_on_phone), ("theme_follows_to_second_device",)),
+    (8, "theme forgotten on the next read", planted(forgets_saved_theme), ("theme_follows_to_second_device",)),
     (8, "header theme toggle without testid", planted(header_theme_toggle), ("theme_toggle_only_in_settings",)),
     (8, "only one view scanned", planted(scans_one_view), ("theme_toggle_only_in_settings",)),
     (9, "tap one stays armed", planted(keeps_tap_one_armed), ("tap_one_disarmed",)),
@@ -225,9 +222,9 @@ FAULTS: tuple[tuple[int, str, Callable[[], ReferenceTarget], tuple[str, ...]], .
     (11, "no proof csp", planted(drops_proof_csp), ("html_served_with_inert_csp",)),
     (
         11,
-        "no script-src and an ungranted 206 range",
-        planted(scripts_on_and_ungranted_range),
-        ("html_served_with_inert_csp", "csp_names_script_src_none_and_sandbox", "ungranted_range_403"),
+        "no script-src and a 206 range for an unknown blob",
+        planted(scripts_on_and_unknown_range),
+        ("html_served_with_inert_csp", "csp_names_script_src_none_and_sandbox", "unknown_range_refused"),
     ),
     (
         11,

@@ -98,12 +98,12 @@ class CorpusTest(unittest.TestCase):
 
     def test_flood_is_256_messages_ten_percent_urgent_sixteen_retransmits(self) -> None:
         flood = next(case for case in self.cases if case.case_id == "flood-256-urgent-retransmits")
-        sends = [op for op in flood.ops if op.get("op") == "chat_send"]
-        clients = [op.get("client_id") for op in sends]
-        urgent = {op.get("client_id") for op in sends if op.get("urgent") is True}
-        self.assertEqual(len(set(clients)), 256)
-        self.assertEqual(len(clients) - len(set(clients)), 16)
-        self.assertEqual(len(urgent), 26)
+        sends = [op.get("client_id") for op in flood.ops if op.get("op") == "chat_send"]
+        notices = [vc.as_dict(op.get("content")) for op in flood.ops if op.get("op") == "seat_spool_drop"]
+        urgent = {notice.get("id") for notice in notices if notice.get("urgent") is True}
+        self.assertEqual(len(set(sends)) + len(urgent), 256)
+        self.assertEqual(len(sends) - len(set(sends)), 16)
+        self.assertEqual((len(notices), len(urgent)), (26, 26))
 
     def test_every_seed_case_holds_on_the_reference_contract(self) -> None:
         target = ReferenceTarget()

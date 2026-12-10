@@ -1,0 +1,27 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:hosted",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "bot-a",
+      "client_id": "b",
+      "expect": {
+        "status": [
+          413
+        ]
+      },
+      "op": "seat_reply",
+      "seat": "bot-a",
+      "text": {
+        "$repeat": [
+          "B",
+          1048577
+        ]
+      }
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:seat_reply",
+  "source_case": "malformed-oversized-json"
+}

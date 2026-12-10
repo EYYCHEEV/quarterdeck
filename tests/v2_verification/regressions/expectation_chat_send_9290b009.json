@@ -1,0 +1,20 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:local",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "captain",
+      "client_id": "n",
+      "expect": {
+        "status": 400
+      },
+      "op": "chat_send",
+      "seat": "bot-a",
+      "text": "before\u0000after"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:chat_send",
+  "source_case": "malformed-invalid-utf8-nul"
+}

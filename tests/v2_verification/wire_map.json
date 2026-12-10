@@ -1,30 +1,100 @@
 {
-  "format": "v2-wire-map/1",
-  "code_fields": ["code", "result", "answerState", "error"],
+  "format": "v2-wire-map/2",
+  "csrf_prime": "meta",
+  "reply_names": {"currentRev": "current_rev", "size": "bytes"},
+  "word_status": {
+    "pending": 202,
+    "unknown": 202,
+    "unverifiable": 202,
+    "superseded": 409,
+    "already_resolved": 409,
+    "expired": 410,
+    "voided": 410,
+    "rejected": 403,
+    "mismatch": 409,
+    "claimed_twice": 409
+  },
+  "health_flags": {"undelivered": "not_delivered", "deliveredUnread": "delivered_unread", "quiet": "quiet"},
   "http": {
-    "meta": {"method": "GET", "path": "/captain/api/meta"},
-    "fleets": {"method": "GET", "path": "/captain/fleets"},
-    "chat_read": {"method": "GET", "path": "/captain/api/chat/{seat_id}", "params": {"seat_id": "seat"}},
-    "chat_send": {"method": "POST", "path": "/captain/api/chat/{seat_id}/send", "params": {"seat_id": "seat"}},
+    "meta": {"method": "GET", "path": "/captain/api/meta", "ok": "meta"},
+    "fleets": {"method": "GET", "path": "/captain/fleets", "ok": "fleets"},
+    "chats": {"method": "GET", "path": "/captain/api/chats", "ok": "chats", "list": "rows"},
+    "chat_read": {
+      "method": "GET",
+      "path": "/captain/api/chat/{seat_id}",
+      "params": {"seat_id": "seat"},
+      "ok": "thread",
+      "reply": "thread"
+    },
+    "chat_send": {
+      "method": "POST",
+      "path": "/captain/api/chat/{seat_id}/send",
+      "params": {"seat_id": "seat"},
+      "body": {"client_id": "clientId"},
+      "nested": {"quote": {"msg_id": "id", "card_id": "cardId"}},
+      "attachments": true,
+      "csrf": "body",
+      "ok": "sent",
+      "reply": "message"
+    },
     "chat_forward": {
       "method": "POST",
       "path": "/captain/api/chat/{seat_id}/forward",
-      "params": {"seat_id": "to_seat"}
+      "params": {"seat_id": "to_seat"},
+      "body": {"from_seat": "fromSeatId", "msg_id": "messageId", "client_id": "clientId"},
+      "csrf": "body",
+      "ok": "sent",
+      "reply": "message"
     },
-    "web_answer": {"method": "POST", "path": "/captain/cards/{card_id}/answer"},
-    "web_rank": {"method": "POST", "path": "/captain/asks/{ask_id}/rank", "params": {"ask_id": "ask_key"}},
-    "settings_get": {"method": "GET", "path": "/captain/api/preferences", "query": ["device"]},
-    "settings_put": {"method": "PUT", "path": "/captain/api/preferences"},
-    "media_get": {"method": "GET", "path": "/captain/media/{sha256}", "query": ["realm"], "raw": true},
-    "media_probe": {"method": "HEAD", "path": "/bot/media/{sha256}"},
-    "media_put": {"method": "POST", "path": "/bot/media", "query": ["realm", "name"], "upload": true},
-    "snapshot_push": {"method": "POST", "path": "/bot/fleet/snapshot"},
-    "uplink_capture": {"method": "GET", "path": "/bot/fleet/commands", "query": ["request_key"], "stream": true}
+    "web_answer": {
+      "method": "POST",
+      "path": "/captain/cards/{card_id}/answer",
+      "body": {"offer_hash": "offerHash", "option_key": "pick", "request_key": "requestKey"},
+      "defaults": {"note": ""},
+      "csrf": "body",
+      "code": "answerState"
+    },
+    "web_rank": {
+      "method": "POST",
+      "path": "/captain/asks/{ask_id}/rank",
+      "params": {"ask_id": "ask_key"},
+      "body": {"captain_rank": "captainRank", "request_key": "requestKey"},
+      "csrf": "body",
+      "code": "answerState"
+    },
+    "web_fetch_proof": {
+      "method": "POST",
+      "path": "/captain/asks/{ask_id}/fetch-proof",
+      "params": {"ask_id": "ask_key"},
+      "body": {"proof_sha256": "proofSha256", "request_key": "requestKey"},
+      "csrf": "body",
+      "code": "answerState"
+    },
+    "settings_get": {"method": "GET", "path": "/captain/api/preferences", "ok": "settings", "reply": "preferences"},
+    "settings_put": {
+      "method": "PUT",
+      "path": "/captain/api/preferences",
+      "csrf": "body",
+      "ok": "settings",
+      "reply": "preferences"
+    },
+    "media_get": {"method": "GET", "path": "/captain/media/{sha256}", "raw": true},
+    "captain_upload": {"method": "POST", "path": "/captain/media", "upload": true, "csrf": "header", "ok": "stored"},
+    "media_put": {
+      "method": "POST",
+      "path": "/bot/media",
+      "upload": true,
+      "query": {"ledger_id": "ledger"},
+      "ok": "stored"
+    },
+    "media_probe": {"method": "HEAD", "path": "/bot/media/{sha256}", "ok": "held"},
+    "snapshot_push": {"method": "POST", "path": "/bot/fleet/snapshot", "code": "outcome"}
   },
   "unix": ["sock_call"],
   "cli": ["seat_reply"],
   "browser": ["ui"],
   "control": [
+    "uplink_capture",
     "waiter_arm",
     "waiter_kill",
     "waiter_wake",

@@ -1,0 +1,33 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:hosted",
+  "mutation": "",
+  "ops": [
+    {
+      "op": "race",
+      "ops": [
+        {
+          "actor": "captain",
+          "card_id": "$card:main:a43",
+          "offer_hash": "$offer:main:a43",
+          "op": "web_answer",
+          "option_key": "A",
+          "request_key": "rk-double-1",
+          "rev": "$rev:main:a43"
+        },
+        {
+          "actor": "captain",
+          "card_id": "$card:main:a43",
+          "offer_hash": "$offer:main:a43",
+          "op": "web_answer",
+          "option_key": "A",
+          "request_key": "rk-double-1",
+          "rev": "$rev:main:a43"
+        }
+      ]
+    }
+  ],
+  "seed": 20261210,
+  "signature": "no_server_error:web_answer",
+  "source_case": "race-double-click-same-key"
+}

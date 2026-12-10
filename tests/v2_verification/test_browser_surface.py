@@ -9,23 +9,27 @@ import unittest
 import urllib.error
 import urllib.request
 
+import reference_pages
 import user_stories
 import verification_contract as vc
-from browser_surface import BrowserSurface
-from reference_server import DEVICE_COOKIE, ReferenceServer
+from browser_surface import BrowserSurface, browser_command
+from reference_server import ReferenceServer
 from reference_target import ReferenceTarget
 from verification_contract import JSON
 from wire_target import WireConfig, WireTarget, config_from_json
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROBE = HERE / "browser_probe.mjs"
+APP_SCRIPT = HERE / "reference_app.mjs"
 NODE = os.environ.get("QD_NODE") or shutil.which("node") or ""
-APP_PLAYWRIGHT = HERE.parent.parent / "apps" / "web" / "node_modules" / "playwright"
-HAS_BROWSER = bool(NODE) and (bool(os.environ.get("QD_PLAYWRIGHT")) or APP_PLAYWRIGHT.is_dir())
+APPS = HERE.parent.parent / "apps"
+APP_PLAYWRIGHT = tuple(APPS / name / "node_modules" / "playwright" for name in ("quarterdeck", "web"))
+HAS_BROWSER = bool(NODE) and (bool(os.environ.get("QD_PLAYWRIGHT")) or any(path.is_dir() for path in APP_PLAYWRIGHT))
 BROWSER_STORIES = (1, 2, 4, 6, 8, 9, 11)
+COLUMNS = {"laptop": 3, "tablet": 2, "phone": 1}
 ENGINE_BINARIES = {"chromium": "QD_CHROME", "webkit": "QD_WEBKIT"}
 BROWSER_STORE = "PLAYWRIGHT_BROWSERS_PATH"
-NEEDS_BROWSER = "set QD_PLAYWRIGHT or run npm ci in apps/web, then name the browser with {} or " + BROWSER_STORE
+NEEDS_BROWSER = "set QD_PLAYWRIGHT or run npm ci in apps/quarterdeck, then name the browser with {} or " + BROWSER_STORE
 ECHO_PROBE = """
 import json
 import sys
@@ -85,84 +89,48 @@ class ReferencePagesTest(unittest.TestCase):
         cls.server.stop()
         cls.folder.cleanup()
 
-    def fetch(self, path: str, cookie: str, payload: JSON = None) -> tuple[int, str]:
-        data = None if payload is None else json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(self.server.base_url + path, data=data, headers={"Cookie": cookie})
+    def fetch(self, path: str, cookie: str = "") -> tuple[int, str, str]:
+        request = urllib.request.Request(self.server.base_url + path, headers={"Cookie": cookie})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
-                return response.status, response.read().decode("utf-8")
+                return response.status, response.read().decode("utf-8"), response.headers.get("content-type", "")
         except urllib.error.HTTPError as refusal:
             with refusal:
-                return refusal.code, refusal.read().decode("utf-8")
+                return refusal.code, refusal.read().decode("utf-8"), refusal.headers.get("content-type", "")
 
-    def card_id(self, ask_id: str) -> str:
-        self.server.target.reset(vc.SEED)
-        cards = vc.as_list(self.server.target.apply({"op": "fleets", "actor": vc.CAPTAIN}).body.get("cards"))
-        wanted = [vc.as_dict(card) for card in cards if vc.dig(card, "origin", "askId") == ask_id]
-        return vc.as_str(wanted[0].get("id"))
-
-    def test_pages_need_the_captain_session_cookie(self) -> None:
-        for path in ("/captain/", "/captain/settings", "/captain/chats/seat_bot-c"):
+    def test_every_app_route_serves_the_same_shell(self) -> None:
+        shell = reference_pages.shell()
+        for path in ("/", "/queue", "/queue/fleet:example:1:card-a43-1", "/projects", "/chat/~", "/settings"):
             with self.subTest(path=path):
-                self.assertEqual(self.fetch(path, f"{DEVICE_COOKIE}=phone")[0], 401)
-                self.assertEqual(self.fetch(path, f"{DEVICE_COOKIE}=phone; {self.cookie}")[0], 200)
-        status, body = self.fetch("/captain/ui", f"{DEVICE_COOKIE}=phone", {"action": "open_docket"})
-        self.assertEqual((status, vc.as_dict(json.loads(body)).get("code")), (200, "unauthorized"))
+                self.assertEqual(self.fetch(path)[:2], (200, shell))
+        self.assertEqual(self.fetch(f"/chat/{vc.SEAT_C}", self.cookie)[:2], (200, shell))
 
-    def test_the_theme_control_is_on_the_settings_page_only(self) -> None:
-        settings = self.fetch("/captain/settings", self.cookie)[1]
-        for path in ("/captain/", "/captain/projects", "/captain/chats", f"/captain/chats/{vc.SEAT_C}"):
+    def test_the_shell_holds_no_data_and_the_data_needs_the_session_cookie(self) -> None:
+        shell = self.fetch("/queue", self.cookie)[1]
+        self.assertNotIn("card-a4", shell)
+        self.assertNotIn(vc.SEAT_C, shell)
+        status, body, _kind = self.fetch("/captain/api/meta")
+        self.assertEqual((status, vc.as_dict(json.loads(body)).get("error")), (401, "session"))
+        self.assertEqual(self.fetch("/captain/api/meta", self.cookie)[0], 200)
+
+    def test_the_app_script_and_style_are_served_from_the_same_origin(self) -> None:
+        shell = reference_pages.shell()
+        for path, (kind, text) in reference_pages.ASSETS.items():
             with self.subTest(path=path):
-                page = self.fetch(path, self.cookie)[1]
-                self.assertNotIn('data-testid="theme-option-', page)
-                self.assertIn('data-testid="open-settings"', page)
-        for theme in vc.THEMES:
-            self.assertEqual(settings.count(f'data-testid="theme-option-{theme}"'), 1)
+                self.assertIn(f'"{path}"', shell)
+                self.assertEqual(self.fetch(path), (200, text, kind))
+        self.assertNotIn("<script>", shell)
+        self.assertNotIn("style=", shell)
 
-    def test_a_two_way_answer_is_applied_through_the_page_endpoint(self) -> None:
-        card_id = self.card_id("a43")
-        cookie = f"{self.cookie}; {DEVICE_COOKIE}=phone"
-        status, page = self.fetch(f"/captain/dockets/{card_id}", cookie)
-        self.assertEqual(status, 200)
-        self.assertIn('data-testid="docket-submit"', page)
-        self.assertIn('data-testid="docket-more-input"', page)
-        self.assertEqual([f'data-testid="docket-option-{key}"' in page for key in "ABC"], [True, True, False])
-        self.fetch("/captain/ui", cookie, {"action": "choose", "card_id": card_id, "option_key": "A"})
-        answer = vc.as_dict(
-            json.loads(self.fetch("/captain/ui", cookie, {"action": "tap_primary", "card_id": card_id})[1])
-        )
-        self.assertEqual(answer.get("code"), "applied")
-        self.assertIn('data-answer-state="applied"', vc.as_str(answer.get("html")))
-        self.assertEqual(self.fetch(f"/captain/dockets/{card_id}", cookie)[0], 404)
+    def test_the_server_rendered_page_endpoint_is_gone(self) -> None:
+        for path in ("/captain/ui", "/captain/", "/captain/settings", "/captain/proofs/example"):
+            with self.subTest(path=path):
+                self.assertEqual(self.fetch(path, self.cookie)[0], 404)
 
-    def test_message_text_is_escaped_into_the_chat_page(self) -> None:
-        self.server.target.reset(vc.SEED)
-        text = '<script>alert(1)</script><img src=x onerror="alert(2)">'
-        sent = self.server.target.apply(
-            {"op": "chat_send", "actor": vc.CAPTAIN, "seat": vc.SEAT_C, "client_id": "page-escape", "text": text}
-        )
-        self.assertTrue(sent.accepted)
-        page = self.fetch(f"/captain/chats/{vc.SEAT_C}", self.cookie)[1]
-        self.assertNotIn("<script>alert(1)", page)
-        self.assertNotIn("<img src=x", page)
-        self.assertIn("&lt;script&gt;alert(1)", page)
-
-    def test_the_chat_page_carries_every_chat_control(self) -> None:
-        self.server.target.reset(vc.SEED)
-        for client_id in ("controls-one", "controls-two"):
-            self.server.target.apply(
-                {"op": "chat_send", "actor": vc.CAPTAIN, "seat": vc.SEAT_C, "client_id": client_id, "text": "hello"}
-            )
-        self.server.target.apply(
-            {"op": "seat_reply", "actor": vc.SEAT_C, "seat": vc.SEAT_C, "client_id": "controls-reply", "text": "hi"}
-        )
-        page = self.fetch(f"/captain/chats/{vc.SEAT_C}", self.cookie)[1]
-        per_message = ("msg-row", "msg-action-reply", "msg-action-copy", "msg-action-forward", "msg-action-select")
-        once = ("bulk-copy", "bulk-forward", "bulk-clear", "unread-pill", "composer-input", "composer-send")
-        self.assertEqual(
-            {name: page.count(f'data-testid="{name}"') for name in per_message}, dict.fromkeys(per_message, 3)
-        )
-        self.assertEqual({name: page.count(f'data-testid="{name}"') for name in once}, dict.fromkeys(once, 1))
+    def test_a_planted_fault_is_named_on_the_shell(self) -> None:
+        self.assertIn('data-plants=""', reference_pages.shell())
+        planted = reference_pages.shell(frozenset({"header_theme_toggle", "unsandboxed_proof"}))
+        self.assertIn('data-plants="header_theme_toggle unsandboxed_proof"', planted)
 
     def test_an_unknown_planted_page_fault_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder, self.assertRaises(ValueError):
@@ -171,12 +139,14 @@ class ReferencePagesTest(unittest.TestCase):
 
 @unittest.skipUnless(NODE, "node is not installed")
 class BrowserProbeTest(unittest.TestCase):
-    def test_the_probe_parses(self) -> None:
-        checked = subprocess.run([NODE, "--check", str(PROBE)], capture_output=True, check=False, timeout=60)
-        self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8", "replace"))
+    def test_the_probe_and_the_reference_app_parse(self) -> None:
+        for script in (PROBE, APP_SCRIPT):
+            with self.subTest(script=script.name):
+                checked = subprocess.run([NODE, "--check", str(script)], capture_output=True, check=False, timeout=60)
+                self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8", "replace"))
 
     def test_without_a_base_url_every_step_is_unsupported(self) -> None:
-        surface = BrowserSurface(user_stories.browser_command("chromium"), "")
+        surface = BrowserSurface(browser_command("chromium"), "")
         self.addCleanup(surface.close)
         reply = surface.request({"op": "ui", "action": "open_docket", "device": "phone"})
         self.assertEqual((reply.status, reply.code), (0, "unsupported"))
@@ -198,7 +168,7 @@ class BrowserLane(unittest.TestCase):
         self.addCleanup(server.stop)
         loaded: JSON = json.loads(server.config_path.read_text(encoding="utf-8"))
         config = config_from_json(loaded, pathlib.Path(folder.name))
-        browser = user_stories.browser_command(self.engine)
+        browser = browser_command(self.engine)
         target = WireTarget(WireConfig(**{**config.__dict__, "browser_command": browser}))
         self.addCleanup(target.close)
         return target
@@ -223,7 +193,7 @@ class BrowserLane(unittest.TestCase):
         target = self.target()
         cards = vc.as_list(target.apply({"op": "fleets", "actor": vc.CAPTAIN}).body.get("cards"))
         card_id = vc.as_str(vc.as_dict(cards[0]).get("id"))
-        self.assertEqual(list(user_stories.VIEWPORTS), ["laptop", "tablet", "phone"])
+        self.assertEqual(list(user_stories.VIEWPORTS), list(COLUMNS))
         self.assertEqual(user_stories.VIEWPORTS["tablet"], [768, 1024])
         for device, viewport in user_stories.VIEWPORTS.items():
             with self.subTest(device=device):
@@ -231,7 +201,7 @@ class BrowserLane(unittest.TestCase):
                     {"op": "ui", "action": "open_docket", "device": device, "card_id": card_id, "viewport": viewport}
                 )
                 layout = vc.as_dict(vc.dig(docket.body, "docket", "layout"))
-                self.assertEqual(layout.get("columns"), 1 if device == "phone" else 2, layout)
+                self.assertEqual(layout.get("columns"), COLUMNS[device], layout)
                 self.assertIs(layout.get("overflow_x"), False, layout)
                 self.assertGreaterEqual(vc.as_int(layout.get("min_touch_px")), 44, layout)
                 self.assertGreaterEqual(vc.as_int(layout.get("composer_font_px")), 17 if device == "phone" else 15)
@@ -240,6 +210,39 @@ class BrowserLane(unittest.TestCase):
                 )
                 self.assertIs(vc.dig(chat.body, "layout", "overflow_x"), False, chat.body)
                 self.assertIs(vc.dig(chat.body, "composer", "enabled"), True, chat.body)
+
+    def test_message_text_is_drawn_as_text_and_every_row_has_its_controls(self) -> None:
+        target = self.target()
+        text = '<script>alert(1)</script><img src=x onerror="alert(2)"> [x](javascript:alert(3))'
+        for client_id in ("controls-one", "controls-two"):
+            sent = target.apply(
+                {"op": "chat_send", "actor": vc.CAPTAIN, "seat": vc.SEAT_C, "client_id": client_id, "text": text}
+            )
+            self.assertTrue(sent.accepted, sent)
+        said = target.apply(
+            {"op": "seat_reply", "actor": vc.SEAT_C, "seat": vc.SEAT_C, "client_id": "controls-reply", "text": text}
+        )
+        self.assertTrue(said.accepted, said)
+        chat = target.apply({"op": "ui", "action": "open_chat", "device": "laptop", "seat": vc.SEAT_C})
+        messages = [vc.as_dict(message) for message in vc.as_list(chat.body.get("messages"))]
+        self.assertEqual([message.get("side") for message in messages], ["right", "right", "left"])
+        self.assertEqual([(message.get("scripts"), message.get("live_links")) for message in messages], [(0, [])] * 3)
+        controls = vc.as_dict(chat.body.get("controls"))
+        per_message = ("message", "reply", "copy_message", "forward", "select")
+        self.assertEqual({name: controls.get(name) for name in per_message}, dict.fromkeys(per_message, 3))
+        self.assertEqual((controls.get("composer"), controls.get("composer_send")), (1, 1))
+        picked = target.apply(
+            {
+                "op": "ui",
+                "action": "select_messages",
+                "device": "laptop",
+                "seat": vc.SEAT_C,
+                "msg_ids": [messages[0].get("id")],
+            }
+        )
+        self.assertEqual((picked.code, picked.body.get("count")), ("selection", 1))
+        copied = target.apply({"op": "ui", "action": "copy_selection", "device": "laptop"})
+        self.assertEqual(copied.body.get("clipboard"), text)
 
     def test_a_header_theme_toggle_with_no_testid_fails_story_eight(self) -> None:
         receipt = self.receipt(8, self.target("header_theme_toggle"))

@@ -29,7 +29,7 @@ def run_regressions(folder: pathlib.Path, target: str) -> subprocess.CompletedPr
     return subprocess.run(command, capture_output=True, text=True, check=False, env=environment, timeout=120)
 
 
-class FuzzerSelfCheck(unittest.TestCase):
+class FuzzerSelfCheckTest(unittest.TestCase):
     seed: int
     cases: list[agent_fuzzer.Case]
     reports: dict[str, agent_fuzzer.FuzzReport]
@@ -120,10 +120,15 @@ class FuzzerSelfCheck(unittest.TestCase):
             fixed = run_regressions(pathlib.Path(folder), "reference")
             self.assertEqual(fixed.returncode, 0, fixed.stderr)
             fresh = {path.name: path.read_bytes() for path in pathlib.Path(folder).iterdir()}
+            planted = {
+                path.stem
+                for path in agent_fuzzer.REGRESSIONS_DIR.glob("*.json")
+                if any(name.startswith("reference:") for name in agent_fuzzer.found_on(path))
+            }
             kept = {
                 path.name: path.read_bytes()
                 for path in agent_fuzzer.REGRESSIONS_DIR.iterdir()
-                if path.is_file() and path.name != "__init__.py"
+                if path.is_file() and path.stem.removeprefix("test_regression_") in planted
             }
             self.assertEqual(sorted(fresh), sorted(kept))
             self.assertEqual(fresh, kept)

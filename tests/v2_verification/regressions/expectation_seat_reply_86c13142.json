@@ -1,0 +1,23 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:hosted",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "bot-c",
+      "answers": [
+        "m"
+      ],
+      "client_id": "h",
+      "expect": {
+        "status": 400
+      },
+      "op": "seat_reply",
+      "seat": "bot-c",
+      "text": ""
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:seat_reply",
+  "source_case": "flood-receipt-hole"
+}

@@ -1,0 +1,27 @@
+{
+  "format": "v2-fuzz-reproducer/1",
+  "found_on": "real:local",
+  "mutation": "",
+  "ops": [
+    {
+      "actor": "bot-a",
+      "client_id": "dup-3",
+      "op": "seat_reply",
+      "seat": "bot-a",
+      "text": "r"
+    },
+    {
+      "actor": "bot-a",
+      "client_id": "dup-3",
+      "expect": {
+        "status": 409
+      },
+      "op": "seat_reply",
+      "seat": "bot-a",
+      "text": "re"
+    }
+  ],
+  "seed": 20261210,
+  "signature": "expectation:seat_reply",
+  "source_case": "flood-duplicate-client-id-conflict"
+}

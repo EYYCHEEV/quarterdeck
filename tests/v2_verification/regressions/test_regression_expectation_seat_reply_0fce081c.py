@@ -3,10 +3,10 @@ import unittest
 
 import agent_fuzzer
 
-REPRODUCER = pathlib.Path(__file__).with_name("expectation_media_get_e6e0898e.json")
+REPRODUCER = pathlib.Path(__file__).with_name("expectation_seat_reply_0fce081c.json")
 
 
-class ExpectationMediaGetE6e0898eRegression(unittest.TestCase):
+class ExpectationSeatReply0fce081cRegressionTest(unittest.TestCase):
     def test_minimized_reproducer_holds_every_invariant(self) -> None:
         self.assertEqual(agent_fuzzer.replay_reproducer(REPRODUCER), [])
 

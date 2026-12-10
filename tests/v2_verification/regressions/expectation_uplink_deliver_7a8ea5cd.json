@@ -5,12 +5,16 @@
   "ops": [
     {
       "expect": {
-        "code": "unsigned"
+        "code": [
+          "signature_required"
+        ]
       },
       "forge": {
         "$forge": {
           "ask": "a43",
-          "fleet": "main"
+          "fleet": "main",
+          "option_key": "A",
+          "request_key": "r"
         }
       },
       "op": "uplink_deliver"

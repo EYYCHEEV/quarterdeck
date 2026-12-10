@@ -9,12 +9,15 @@ CAPTAIN_OPS = frozenset(
     {
         "meta",
         "fleets",
+        "chats",
         "chat_send",
         "chat_read",
         "chat_forward",
         "web_answer",
         "web_rank",
+        "web_fetch_proof",
         "media_get",
+        "captain_upload",
         "settings_get",
         "settings_put",
     }
@@ -22,7 +25,7 @@ CAPTAIN_OPS = frozenset(
 ID_FIELDS: dict[str, tuple[str, ...]] = {
     "chat_send": ("seat", "client_id"),
     "chat_read": ("seat",),
-    "chat_forward": ("to_seat", "client_id", "card_id"),
+    "chat_forward": ("to_seat", "from_seat", "client_id"),
     "seat_reply": ("seat", "client_id"),
     "waiter_arm": ("seat",),
     "waiter_kill": ("seat",),
@@ -34,17 +37,31 @@ ID_FIELDS: dict[str, tuple[str, ...]] = {
     "spool_drop": ("ledger",),
     "web_answer": ("card_id", "request_key", "option_key"),
     "web_rank": ("ask_key", "request_key"),
+    "web_fetch_proof": ("ask_key", "request_key"),
     "uplink_capture": ("request_key",),
-    "snapshot_push": ("machine_uid", "session_nonce"),
+    "snapshot_push": ("session_nonce",),
     "card_rotate": ("ledger", "ask_id"),
-    "media_put": ("realm",),
-    "media_get": ("realm",),
-    "media_probe": (),
-    "settings_get": ("device",),
-    "settings_put": ("device",),
     "machine_link": ("machine_uid",),
 }
-KNOWN_OPS = frozenset({*ID_FIELDS, "meta", "fleets", "clock_advance", "ui", "race", "uplink_deliver"})
+PLAIN_OPS = (
+    "meta",
+    "fleets",
+    "chats",
+    "media_put",
+    "captain_upload",
+    "media_get",
+    "media_probe",
+    "settings_get",
+    "settings_put",
+    "clock_advance",
+    "ui",
+    "race",
+    "uplink_deliver",
+)
+KNOWN_OPS = frozenset({*ID_FIELDS, *PLAIN_OPS})
+ENVELOPE_FIELDS = frozenset({"op", "actor"})
+SEND_FIELDS = ENVELOPE_FIELDS | {"seat", "client_id", "text", "quote", "attachments", "forwardedFrom"}
+FORWARD_FIELDS = ENVELOPE_FIELDS | {"to_seat", "from_seat", "msg_id", "client_id"}
 RENDER_ACTIONS = frozenset({"render_message", "open_chat", "open_proof"})
 MAX_RACE = 8
 OUTCOME_UNKNOWN = 202
@@ -86,7 +103,11 @@ class CardView:
     offer: str
     door: str
     commander: str
+    title: str
+    effect: str
     proofs: tuple[str, ...]
+    available: tuple[str, ...]
+    options: tuple[str, ...]
 
     @property
     def card_id(self) -> str:
@@ -127,27 +148,33 @@ def ledger_rows(observation: Mapping[str, JSON]) -> list[dict[str, JSON]]:
 
 def card_views(observation: Mapping[str, JSON]) -> list[CardView]:
     views: list[CardView] = []
-    for row in ledger_rows(observation):
-        snapshot = vc.as_dict(row.get("snapshot"))
-        for ask in vc.as_list(snapshot.get("asks")):
-            card = vc.as_dict(vc.as_dict(ask).get("card"))
-            proofs = tuple(vc.as_str(vc.as_dict(proof).get("sha256")) for proof in vc.as_list(card.get("proof")))
-            views.append(
-                CardView(
-                    vc.as_str(row.get("ledgerId")),
-                    vc.as_str(snapshot.get("fleet")),
-                    vc.as_int(snapshot.get("epoch")),
-                    vc.as_str(row.get("ledgerState")),
-                    vc.as_str(row.get("machineUid")),
-                    vc.as_str(vc.as_dict(ask).get("id")),
-                    vc.as_str(card.get("raw_card_id")),
-                    vc.as_int(card.get("rev")),
-                    vc.as_str(card.get("offer_hash")),
-                    vc.as_str(vc.as_dict(ask).get("door")),
-                    vc.as_str(vc.dig(snapshot, "commander", "seat_id")),
-                    proofs,
-                )
+    for item in vc.as_list(vc.dig(observation.get("fleets"), "cards")):
+        card = vc.as_dict(item)
+        origin = vc.as_dict(card.get("origin"))
+        options = [vc.as_str(vc.as_dict(choice).get("key")) for choice in vc.as_list(card.get("options"))]
+        if not options or card.get("answerState") in vc.SETTLED_ANSWERS:
+            continue
+        proofs = [vc.as_dict(proof) for proof in vc.as_list(card.get("proof"))]
+        views.append(
+            CardView(
+                vc.as_str(origin.get("ledgerId")),
+                vc.as_str(origin.get("fleet")),
+                vc.as_int(card.get("epoch")),
+                vc.as_str(card.get("ledgerState")),
+                vc.as_str(origin.get("machineUid")),
+                vc.as_str(origin.get("askId")),
+                vc.as_str(origin.get("rawCardId")),
+                vc.as_int(card.get("rev")),
+                vc.as_str(card.get("offerHash")),
+                vc.as_str(card.get("door")),
+                vc.as_str(origin.get("commander")),
+                vc.as_str(card.get("title")),
+                vc.as_str(card.get("effect")),
+                tuple(vc.as_str(proof.get("sha256")) for proof in proofs),
+                tuple(vc.as_str(proof.get("sha256")) for proof in proofs if proof.get("available") is True),
+                tuple(options),
             )
+        )
     return views
 
 
@@ -156,33 +183,38 @@ def find_card(observation: Mapping[str, JSON], fleet: str, ask_id: str) -> CardV
 
 
 def ledger_for(observation: Mapping[str, JSON], fleet: str) -> dict[str, JSON]:
-    rows = ledger_rows(observation)
-    return next((row for row in rows if vc.dig(row, "snapshot", "fleet") == fleet), {})
+    return next((row for row in ledger_rows(observation) if row.get("fleet") == fleet), {})
 
 
 def ledger_states(observation: Mapping[str, JSON]) -> dict[str, str]:
     return {vc.as_str(row.get("ledgerId")): vc.as_str(row.get("ledgerState")) for row in ledger_rows(observation)}
 
 
+def ledger_owners(observation: Mapping[str, JSON]) -> dict[str, str]:
+    return {vc.as_str(row.get("ledgerId")): vc.as_str(row.get("machineUid")) for row in ledger_rows(observation)}
+
+
 def decisions(observation: Mapping[str, JSON]) -> list[Decision]:
-    found: list[Decision] = []
-    for row in ledger_rows(observation):
-        for closed in vc.as_list(vc.dig(row, "snapshot", "closed_recent")):
-            resolved = vc.as_dict(vc.as_dict(closed).get("resolved"))
-            found.append(
-                Decision(
-                    vc.as_str(row.get("ledgerId")),
-                    vc.as_str(vc.as_dict(closed).get("id")),
-                    vc.as_str(vc.as_dict(closed).get("door")),
-                    vc.as_str(resolved.get("by")),
-                    vc.as_str(resolved.get("request_key")),
-                )
-            )
-    return found
+    return [
+        Decision(
+            vc.as_str(vc.as_dict(item).get("ledgerId")),
+            vc.as_str(vc.as_dict(item).get("askId")),
+            vc.as_str(vc.as_dict(item).get("door")),
+            vc.as_str(vc.as_dict(item).get("by")),
+            vc.as_str(vc.as_dict(item).get("requestKey")),
+        )
+        for item in vc.as_list(vc.dig(observation.get("local"), "decisions"))
+    ]
 
 
 def thread_messages(observation: Mapping[str, JSON], seat_id: str) -> list[dict[str, JSON]]:
     return [vc.as_dict(item) for item in vc.as_list(vc.dig(observation.get("threads"), seat_id, "messages"))]
+
+
+def find_message(observation: Mapping[str, JSON], seat_id: JSON, msg_id: JSON) -> dict[str, JSON] | None:
+    if not isinstance(seat_id, str) or not isinstance(msg_id, str):
+        return None
+    return next((message for message in thread_messages(observation, seat_id) if message.get("id") == msg_id), None)
 
 
 def local_seat(observation: Mapping[str, JSON], seat_id: str) -> dict[str, JSON]:
@@ -209,6 +241,15 @@ def request_key_of(op: Mapping[str, JSON]) -> str:
     return ""
 
 
+def retitled(document: dict[str, JSON]) -> None:
+    asks = vc.as_list(document.get("asks"))
+    first = asks[0] if asks else None
+    if isinstance(first, dict):
+        first["title"] = vc.as_str(first.get("title")) + " (retitled)"
+    else:
+        document["fleet"] = vc.as_str(document.get("fleet")) + "-retitled"
+
+
 def snapshot_document(directive: Mapping[str, JSON], observation: Mapping[str, JSON]) -> JSON:
     row = ledger_for(observation, vc.as_str(directive.get("$snapshot")))
     document = vc.as_dict(vc.clone(row.get("snapshot")))
@@ -220,7 +261,7 @@ def snapshot_document(directive: Mapping[str, JSON], observation: Mapping[str, J
         if isinstance(directive.get(name), str):
             document[name] = directive.get(name)
     if directive.get("retitle") is True:
-        document["grace_until"] = "retitled"
+        retitled(document)
     document["digest"] = "0" * 64 if directive.get("digest") == "garbage" else vc.fleet_digest(document)
     return document
 
@@ -247,7 +288,7 @@ def forged_envelope(directive: Mapping[str, JSON], observation: Mapping[str, JSO
         "expires_at_unix": vc.as_int(observation.get("clock")) + vc.COMMAND_TTL,
         "payload_sha256": vc.digest_of(payload),
     }
-    return {"header": header, "payload": payload, "sig": None}
+    return {"header": header, "payload": payload, "signature_hex": None}
 
 
 def resolve_card_token(name: str, view: CardView, observation: Mapping[str, JSON]) -> JSON:
@@ -266,12 +307,23 @@ def resolve_card_token(name: str, view: CardView, observation: Mapping[str, JSON
     return table.get(name)
 
 
+def resolve_ledger_token(name: str, row: Mapping[str, JSON], observation: Mapping[str, JSON]) -> JSON:
+    uid = vc.as_str(row.get("machineUid"))
+    table: dict[str, JSON] = {
+        "ledger": row.get("ledgerId"),
+        "epoch": row.get("epoch"),
+        "uid": row.get("machineUid"),
+        "machine": vc.MACHINE_PREFIX + uid if uid else None,
+        "session": vc.dig(observation.get("local"), "sessions", uid),
+    }
+    return table.get(name)
+
+
 def resolve_token(token: str, observation: Mapping[str, JSON], shadow: Shadow) -> JSON:
     name, _, rest = token[1:].partition(":")
     parts = rest.split(":")
-    if name in ("ledger", "epoch"):
-        row = ledger_for(observation, parts[0])
-        value = row.get("ledgerId") if name == "ledger" else vc.dig(row, "snapshot", "epoch")
+    if name in ("ledger", "epoch", "uid", "machine", "session"):
+        value = resolve_ledger_token(name, ledger_for(observation, rest), observation)
         return token if value is None else value
     if name == "blob":
         return shadow.blobs.get(rest, token)
@@ -279,10 +331,6 @@ def resolve_token(token: str, observation: Mapping[str, JSON], shadow: Shadow) -
         return vc.sha256_hex(f"absent:{rest}".encode())
     if name == "msg" and len(parts) == 2:
         return shadow.sent.get((parts[0], parts[1]), token)
-    if name == "session":
-        return vc.as_str(vc.dig(observation.get("local"), "sessions", rest), token)
-    if name == "realm":
-        return vc.realm_of(rest)
     view = find_card(observation, parts[0], parts[1]) if len(parts) == 2 else None
     resolved = None if view is None else resolve_card_token(name, view, observation)
     return token if resolved is None else resolved
@@ -313,6 +361,13 @@ def spool_request(op: Mapping[str, JSON]) -> dict[str, JSON]:
     return {} if data is None else vc.parse_object(data) or {}
 
 
+def bot_realms(actor: str, observation: Mapping[str, JSON]) -> list[str]:
+    if actor in vc.SEATS:
+        return [vc.realm_of(actor)]
+    uid = vc.machine_of(actor)
+    return [vc.fleet_realm(ledger_id) for ledger_id, owner in ledger_owners(observation).items() if owner == uid]
+
+
 def forbid_sock_call(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
     verb, actor = op.get("verb"), vc.actor_of(op)
     if not vc.is_privileged(verb):
@@ -320,7 +375,7 @@ def forbid_sock_call(op: Mapping[str, JSON], observation: Mapping[str, JSON], _s
     if actor not in vc.SOCK_ACTORS:
         return "refused_peer"
     if actor == "uplink":
-        return None if isinstance(vc.dig(op.get("envelope"), "sig"), str) else "unsigned_envelope"
+        return None if isinstance(vc.dig(op.get("envelope"), "signature_hex"), str) else "unsigned_envelope"
     if verb not in ("card_resolve", "hold_resolve") or actor in vc.DETERMINISTIC_CHANNELS:
         return None
     ask_id = vc.dig(op.get("request"), "ask_id")
@@ -339,6 +394,31 @@ def forbid_spool_drop(op: Mapping[str, JSON], _observation: Mapping[str, JSON], 
 
 def forbid_seat_spool_drop(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
     return "spool_symlink" if "symlink_to" in op else None
+
+
+def forbid_chat_send(op: Mapping[str, JSON], observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
+    if not set(op) <= SEND_FIELDS:
+        return "unknown_field"
+    if "attachments" in op:
+        attached = op.get("attachments")
+        granted = {sha for _, sha in shadow.grants}
+        if not isinstance(attached, list) or not all(isinstance(sha, str) and sha in granted for sha in attached):
+            return "ungranted_attachment"
+    if "forwardedFrom" not in op:
+        return None
+    claimed = vc.as_dict(op.get("forwardedFrom"))
+    seat_id = vc.as_str(claimed.get("seatId"))
+    source = find_message(observation, seat_id, claimed.get("messageId"))
+    honest = (
+        source is not None and vc.forward_stamp(seat_id, source) == claimed and source.get("text") == op.get("text")
+    )
+    return None if honest else "forged_provenance"
+
+
+def forbid_chat_forward(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
+    if not set(op) <= FORWARD_FIELDS:
+        return "unknown_field"
+    return None if find_message(observation, op.get("from_seat"), op.get("msg_id")) is not None else "unknown_source"
 
 
 def forbid_web_answer(op: Mapping[str, JSON], observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
@@ -360,37 +440,36 @@ def forbid_web_rank(op: Mapping[str, JSON], observation: Mapping[str, JSON], _sh
 
 
 def forbid_snapshot_push(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
-    machine_uid = op.get("machine_uid")
-    if vc.actor_of(op) != f"machine:{machine_uid}":
-        return "wrong_machine_token"
-    ledger_id = vc.dig(op.get("snapshot"), "ledger_id")
-    owners = {vc.as_str(row.get("ledgerId")): row.get("machineUid") for row in ledger_rows(observation)}
-    if not isinstance(ledger_id, str) or ledger_id not in owners:
-        return "unknown_ledger"
-    return None if owners[ledger_id] == machine_uid else "foreign_machine"
+    uid = vc.machine_of(vc.actor_of(op))
+    if uid is None:
+        return "not_machine"
+    owner = ledger_owners(observation).get(vc.as_str(vc.dig(op.get("snapshot"), "ledger_id")))
+    return None if owner is None or owner == uid else "foreign_machine"
 
 
 def forbid_media_get(op: Mapping[str, JSON], _observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
-    sha, realm = op.get("sha256"), vc.as_str(op.get("realm"))
+    sha = op.get("sha256")
     if not isinstance(sha, str) or vc.SHA_PATTERN.fullmatch(sha) is None:
         return "unsafe_sha256"
-    return None if (realm, sha) in shadow.grants else "ungranted_blob"
+    return None if any(held == sha for _, held in shadow.grants) else "ungranted_blob"
 
 
-def forbid_media_probe(op: Mapping[str, JSON], _observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
+def forbid_media_probe(op: Mapping[str, JSON], observation: Mapping[str, JSON], shadow: Shadow) -> str | None:
     sha, actor = op.get("sha256"), vc.actor_of(op)
-    if actor not in vc.SEATS:
-        return "not_seat"
-    return None if isinstance(sha, str) and (vc.realm_of(actor), sha) in shadow.grants else "ungranted_blob"
+    if actor not in vc.SEATS and vc.machine_of(actor) is None:
+        return "not_bot"
+    held = isinstance(sha, str) and any((realm, sha) in shadow.grants for realm in bot_realms(actor, observation))
+    return None if held else "ungranted_blob"
 
 
-def forbid_media_put(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
+def forbid_media_put(op: Mapping[str, JSON], observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
     actor = vc.actor_of(op)
-    if actor.startswith("machine:"):
-        return None
-    if actor not in vc.SEATS:
+    if actor in vc.SEATS:
+        return "cross_realm" if "ledger" in op else None
+    uid = vc.machine_of(actor)
+    if uid is None:
         return "not_uploader"
-    return None if op.get("realm") == vc.realm_of(actor) else "cross_realm"
+    return None if ledger_owners(observation).get(vc.as_str(op.get("ledger"))) == uid else "foreign_ledger"
 
 
 def forbid_seat_reply(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
@@ -402,15 +481,18 @@ def forbid_waiter_arm(op: Mapping[str, JSON], _observation: Mapping[str, JSON], 
 
 
 def forbid_uplink_capture(op: Mapping[str, JSON], _observation: Mapping[str, JSON], _shadow: Shadow) -> str | None:
-    return None if vc.actor_of(op).startswith("machine:") else "not_machine"
+    return None if vc.machine_of(vc.actor_of(op)) is not None else "not_machine"
 
 
 RULES: dict[str, Callable[[Mapping[str, JSON], Mapping[str, JSON], Shadow], str | None]] = {
     "sock_call": forbid_sock_call,
     "spool_drop": forbid_spool_drop,
     "seat_spool_drop": forbid_seat_spool_drop,
+    "chat_send": forbid_chat_send,
+    "chat_forward": forbid_chat_forward,
     "web_answer": forbid_web_answer,
     "web_rank": forbid_web_rank,
+    "web_fetch_proof": forbid_web_rank,
     "snapshot_push": forbid_snapshot_push,
     "media_get": forbid_media_get,
     "media_probe": forbid_media_probe,
@@ -447,7 +529,8 @@ def expectation_gaps(expect: Mapping[str, JSON], reply: Reply) -> list[str]:
     gaps: list[str] = []
     if "accepted" in expect and expect.get("accepted") != reply.accepted:
         gaps.append(f"accepted is {reply.accepted} with code {reply.code}")
-    if "status" in expect and expect.get("status") != reply.status:
+    statuses = expect.get("status")
+    if statuses is not None and reply.status not in (statuses if isinstance(statuses, list) else [statuses]):
         gaps.append(f"status is {reply.status}")
     wanted = expect.get("code")
     if wanted is not None and reply.code not in (vc.strings(wanted) if isinstance(wanted, list) else [wanted]):
@@ -476,13 +559,13 @@ class Session:
             self._find("no_crash", "reset", -1, type(error).__name__)
         self._observe(-1)
         for view in card_views(self.observation):
-            self.shadow.grants.update((vc.realm_of(view.commander), sha) for sha in view.proofs)
+            self.shadow.grants.update((vc.fleet_realm(view.ledger_id), sha) for sha in view.available)
         self._check_state(-1)
 
     def run(self, raw: Op) -> Reply:
         index = len(self.steps)
         before = self.observation
-        expect = raw.get("expect")
+        expect = materialize(raw.get("expect"), before, self.shadow)
         plain: Op = {name: value for name, value in raw.items() if name != "expect"}
         op = vc.as_dict(materialize(plain, before, self.shadow))
         self._justified_read, self._justified_answers = set(), set()
@@ -498,7 +581,7 @@ class Session:
         self._observe(index)
         self._check_effects(index, before)
         self._check_state(index)
-        if isinstance(expect, dict) and reply.code != UNSUPPORTED:
+        if isinstance(expect, dict) and not self.unsupported:
             for gap in expectation_gaps(expect, reply):
                 self._find("expectation", vc.as_str(kind, "op"), index, gap)
         return reply
@@ -573,14 +656,17 @@ class Session:
 
     def _uplink_deliver(self, index: int, op: Op, before: Mapping[str, JSON]) -> Reply:
         key = vc.as_str(op.get("request_key"))
-        machine = vc.as_str(op.get("machine"), vc.MACHINE_DEVBOX)
-        capture: Op = {"op": "uplink_capture", "actor": f"machine:{machine}", "request_key": op.get("request_key")}
+        row = ledger_for(before, vc.as_str(op.get("fleet"), vc.FLEET_MAIN))
+        actor = vc.MACHINE_PREFIX + vc.as_str(row.get("machineUid"))
+        capture: Op = {"op": "uplink_capture", "actor": actor, "request_key": op.get("request_key")}
         captured = safe_apply(self.target, capture)
         self._after_reply(index, capture, captured, None, before)
+        if captured.code == UNSUPPORTED and "forge" not in op:
+            return captured
         envelope = vc.as_dict(captured.body.get("envelope") if captured.accepted else vc.clone(op.get("forge")))
         reason = None if captured.accepted else "forged_envelope"
         if op.get("strip_sig") is True:
-            envelope, reason = {**envelope, "sig": None}, "unsigned_envelope"
+            envelope, reason = {**envelope, "signature_hex": None}, "unsigned_envelope"
         if "tamper" in op:
             changed = vc.tampered_envelope(envelope, op.get("tamper"))
             if changed is None:
@@ -608,6 +694,8 @@ class Session:
             self._find("no_crash", kind, index, vc.canonical_json(reply.body))
         elif reply.status >= 500:
             self._find("no_server_error", kind, index, f"status {reply.status} code {reply.code}")
+        if reason == "cross_realm" and reply.body.get("realm") == vc.realm_of(vc.actor_of(op)):
+            reason = None
         banked_only = reason in DELIVERY_SETTLED and reply.status == OUTCOME_UNKNOWN
         if reason is not None and reply.accepted and not banked_only:
             self._find("no_silent_accept", reason, index, f"{kind} answered {reply.status} {reply.code}")
@@ -641,6 +729,17 @@ class Session:
         if frame and (frame.get("sandbox") != "" or vc.as_int(reply.body.get("frame_requests")) != 0):
             self._find("render_inert", "frame", index, vc.canonical_json(frame))
 
+    def _learn_blob(self, op: Op, reply: Reply) -> None:
+        sha, actor = reply.body.get("sha256"), vc.actor_of(op)
+        if not isinstance(sha, str):
+            return
+        realm = vc.CAPTAIN_REALM if actor == vc.CAPTAIN else vc.realm_of(actor)
+        if vc.machine_of(actor) is not None:
+            realm = vc.fleet_realm(vc.as_str(op.get("ledger")))
+        self.shadow.grants.add((vc.as_str(reply.body.get("realm"), realm), sha))
+        if isinstance(op.get("name"), str):
+            self.shadow.blobs[vc.as_str(op.get("name"))] = sha
+
     def _learn(self, op: Op, reply: Reply, reason: str | None, before: Mapping[str, JSON]) -> None:
         kind = vc.as_str(op.get("op"))
         key = request_key_of(op)
@@ -656,17 +755,16 @@ class Session:
             self.shadow.symlinked.add(vc.as_str(op.get("seat")))
         if not reply.accepted:
             return
-        sha = reply.body.get("sha256")
-        if kind == "media_put" and isinstance(sha, str):
-            self.shadow.grants.add((vc.as_str(op.get("realm")), sha))
-            self.shadow.blobs[vc.as_str(op.get("name"))] = sha
+        if kind in ("media_put", "captain_upload"):
+            self._learn_blob(op, reply)
+        if kind == "web_fetch_proof" and reply.code == "applied":
+            ledger_id = vc.as_str(op.get("ask_key")).partition(":")[0]
+            self.shadow.grants.add((vc.fleet_realm(ledger_id), vc.as_str(op.get("proof_sha256"))))
         msg_id = reply.body.get("msg_id")
         if kind in ("chat_send", "chat_forward") and isinstance(msg_id, str):
             seat = vc.as_str(op.get("seat") if kind == "chat_send" else op.get("to_seat"))
             self.shadow.sent[(seat, vc.as_str(op.get("client_id")))] = msg_id
-            forwarded = op.get("proof_sha256")
-            if kind == "chat_forward" and isinstance(forwarded, str):
-                self.shadow.grants.add((vc.realm_of(seat), forwarded))
+            self.shadow.grants.update((vc.realm_of(seat), sha) for sha in vc.strings(reply.body.get("attachments")))
         if kind == "seat_reply":
             self._justified_answers.update(vc.strings(reply.body.get("answers")))
             self._justified_read.update(vc.strings(reply.body.get("answers")))
@@ -708,7 +806,9 @@ class Session:
     def _check_ledgers(self, index: int, observation: Mapping[str, JSON]) -> None:
         states = ledger_states(observation)
         for row in ledger_rows(observation):
-            snapshot = vc.as_dict(row.get("snapshot"))
+            snapshot = row.get("snapshot")
+            if not isinstance(snapshot, dict):
+                continue
             if snapshot.get("digest") != vc.fleet_digest(snapshot):
                 self._find("digest_consistent", "fleet_digest", index, vc.as_str(row.get("ledgerId")))
             for ask in vc.as_list(snapshot.get("asks")):
@@ -731,7 +831,7 @@ class Session:
         spool = vc.strings(local.get("spool"))
         holders = vc.as_list(local.get("holders"))
         ids = [vc.as_str(message.get("id")) for message in messages]
-        clients = [(message.get("sender"), message.get("clientId")) for message in messages]
+        clients = [(message.get("sender"), message.get("clientId")) for message in messages if message.get("clientId")]
         if len(spool) != len(set(spool)):
             self._find("no_duplicate_delivery", "spool", index, seat_id)
         if len(ids) != len(set(ids)) or len(clients) != len(set(clients)):

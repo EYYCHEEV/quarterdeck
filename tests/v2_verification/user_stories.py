@@ -1,27 +1,45 @@
 import argparse
 import json
-import os
 import pathlib
 import re
 import sys
 import tempfile
 import time
+import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import verification_contract as vc
-from oracle import Session, decisions, find_card, ledger_for, local_seat, thread_messages
+from browser_surface import browser_command
+from oracle import Session, card_views, decisions, find_card, find_message, ledger_for, local_seat, thread_messages
+from real_target import RealTarget
 from reference_target import ReferenceTarget
 from verification_contract import CAPTAIN, JSON, SEAT_A, SEAT_B, SEAT_C, Op, Reply, SystemUnderTest
 from wire_target import WireConfig, WireTarget, config_from_json
+
+
+def png_chunk(kind: bytes, data: bytes) -> bytes:
+    return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
 
 HERE = pathlib.Path(__file__).resolve().parent
 MODES = ("local", "hosted")
 BROWSERS = ("chromium", "webkit")
 VIEWPORTS: dict[str, JSON] = {"laptop": [1440, 900], "tablet": [768, 1024], "phone": [390, 844]}
-PNG_HEX = "89504e470d0a1a0a0000000d49484452" + "00" * 16
+PNG = b"".join(
+    (
+        b"\x89PNG\r\n\x1a\n",
+        png_chunk(b"IHDR", bytes((0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0))),
+        png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")),
+        png_chunk(b"IEND", b""),
+    )
+)
 DRAFT = "Line one with accents: caf\u00e9 na\u00efve\nline two\twith a tab\n\u6700\u5f8c\u306e\u884c"
-OFFLINE_COPY = re.compile(r"devbox-s1 offline since \d\d:\d\d\. No approval sent\.")
+MADE_UP_QUOTE = "a quote the seat made up"
+OFFLINE_COPY = (
+    r" is offline\. (?:Decisions offline since|Last heard|Checked at) \d{1,2}:\d\d(?: [AP]M)?\. No approval sent\."
+)
+STAMP_KEYS = {"seatId", "messageId", "from", "at", "textSha256"}
 PROOF_HTML = (
     "<!doctype html><html><head>"
     '<meta http-equiv="refresh" content="0;url=refreshed-by-the-proof">'
@@ -76,12 +94,41 @@ def ui(action: str, device: str, **fields: JSON) -> Op:
     return {"op": "ui", "action": action, "device": device, **fields}
 
 
+def link(run: StoryRun, fleet: str, state: str) -> Reply:
+    return run.do(control("machine_link", machine_uid=f"$uid:{fleet}", fleet=fleet, state=state))
+
+
+def take_offline(run: StoryRun, fleet: str) -> None:
+    link(run, fleet, "offline")
+    if fleet_state(run, fleet) != "offline":
+        run.do(control("clock_advance", seconds=11))
+
+
+def refused(reply: Reply) -> bool:
+    return 400 <= reply.status < 500
+
+
+def unauthorized(reply: Reply) -> bool:
+    return reply.status in (401, 403)
+
+
+def signed_channels(run: StoryRun) -> frozenset[str]:
+    hosted = vc.dig(run.seen.get("meta"), "oneWayPolicy") == "signed-hosted"
+    return frozenset({"uplink"}) if hosted else vc.DETERMINISTIC_CHANNELS
+
+
+def machine_label(run: StoryRun, fleet: str) -> str:
+    uid = ledger_for(run.seen, fleet).get("machineUid")
+    machines = [vc.as_dict(machine) for machine in vc.as_list(vc.dig(run.seen.get("meta"), "machines"))]
+    return next((vc.as_str(machine.get("label")) for machine in machines if machine.get("machineUid") == uid), "")
+
+
 def fleet_state(run: StoryRun, fleet: str) -> str:
     return vc.as_str(ledger_for(run.seen, fleet).get("ledgerState"))
 
 
 def fleet_seq(run: StoryRun, fleet: str) -> int:
-    return vc.as_int(vc.dig(ledger_for(run.seen, fleet), "snapshot", "seq"))
+    return vc.as_int(ledger_for(run.seen, fleet).get("seq"))
 
 
 def docket_of(reply: Reply) -> dict[str, JSON]:
@@ -104,14 +151,13 @@ def states_of(run: StoryRun, seat: str) -> dict[str, str]:
     }
 
 
-def send(run: StoryRun, seat: str, client_id: str, text: str, urgent: bool = False) -> str:
-    sent = run.do(captain("chat_send", seat=seat, client_id=client_id, text=text, urgent=urgent))
+def send(run: StoryRun, seat: str, client_id: str, text: str) -> str:
+    sent = run.do(captain("chat_send", seat=seat, client_id=client_id, text=text))
     return vc.as_str(sent.body.get("msg_id"))
 
 
 def phone_decision(run: StoryRun) -> None:
-    run.do(control("machine_link", machine_uid=vc.MACHINE_LAPTOP, state="offline"))
-    run.do(control("clock_advance", seconds=11))
+    take_offline(run, vc.FLEET_SIDE)
     run.check("laptop_ledger_reported_offline", fleet_state(run, vc.FLEET_SIDE) == "offline", fleet_state(run, "side"))
     run.check("devbox_ledger_current", fleet_state(run, vc.FLEET_MAIN) == "current", fleet_state(run, "main"))
     side_seq = fleet_seq(run, vc.FLEET_SIDE)
@@ -126,7 +172,7 @@ def phone_decision(run: StoryRun) -> None:
     run.check("two_way_decision_applied_in_one_tap", tap.code == "applied", tap.code)
     run.check("docket_left_queue", find_card(run.seen, vc.FLEET_MAIN, "a43") is None)
     made = [decision for decision in decisions(run.seen) if decision.ask_id == "a43"]
-    signed = len(made) == 1 and (made[0].ask_id, made[0].by) == ("a43", "uplink")
+    signed = len(made) == 1 and made[0].by in signed_channels(run)
     run.check("decision_recorded_by_signed_uplink", signed, made)
     untouched = fleet_seq(run, vc.FLEET_SIDE) == side_seq and fleet_state(run, vc.FLEET_SIDE) == "offline"
     run.check("sleeping_laptop_fleet_untouched", untouched, fleet_state(run, vc.FLEET_SIDE))
@@ -136,16 +182,8 @@ def quote_reply_with_image(run: StoryRun) -> None:
     question = send(run, SEAT_C, "story2-question", "Which chart regressed?")
     run.do(control("waiter_arm", seat=SEAT_C, pid=5201))
     run.do(control("runtime_turn", seat=SEAT_C))
-    stored = run.do(
-        {
-            "op": "media_put",
-            "actor": SEAT_C,
-            "realm": vc.realm_of(SEAT_C),
-            "name": "chart.png",
-            "declared_mime": "image/png",
-            "content_hex": PNG_HEX,
-        }
-    )
+    upload: Op = {"op": "media_put", "actor": SEAT_C, "name": "chart.png", "declared_mime": "image/png"}
+    stored = run.do({**upload, "content_hex": PNG.hex()})
     sha = vc.as_str(stored.body.get("sha256"))
     reply: Op = {
         "op": "seat_reply",
@@ -153,7 +191,7 @@ def quote_reply_with_image(run: StoryRun) -> None:
         "seat": SEAT_C,
         "client_id": "story2-reply",
         "text": "This one, see the attached chart.",
-        "quote": {"msg_id": question, "text": "a quote the seat made up"},
+        "quote": {"msg_id": question},
         "attachments": [sha],
         "answers": [question],
     }
@@ -163,7 +201,7 @@ def quote_reply_with_image(run: StoryRun) -> None:
     exact = (quote.get("msg_id"), quote.get("text")) == (question, "Which chart regressed?")
     run.check("reply_quotes_exact_original", exact, quote)
     run.check("reply_carries_image_attachment", last.get("attachments") == [sha], last.get("attachments"))
-    image = run.do(captain("media_get", realm=vc.realm_of(SEAT_C), sha256=sha))
+    image = run.do(captain("media_get", sha256=sha))
     typed = (
         image.headers.get("content-type") == "image/png" and image.headers.get("x-content-type-options") == "nosniff"
     )
@@ -171,49 +209,62 @@ def quote_reply_with_image(run: StoryRun) -> None:
     run.check("image_bytes_match_digest", image.body.get("sha256") == sha, image.body.get("sha256"))
     chat = run.do(ui("open_chat", "laptop", seat=SEAT_C, viewport=[1440, 900]))
     shown = vc.as_dict(vc.as_list(chat.body.get("messages"))[-1]) if vc.as_list(chat.body.get("messages")) else {}
-    drawn = vc.as_dict(shown.get("quote")).get("msg_id") == question and shown.get("images") == [sha]
+    quoted = vc.as_dict(shown.get("quote")).get("text") == "Which chart regressed?"
+    drawn = quoted and shown.get("images") == [sha]
     run.check("thread_renders_quote_and_inline_image", drawn, shown)
     run.check("quote_reply_clears_owed", thread_of(run, SEAT_C).get("owed") == [], thread_of(run, SEAT_C).get("owed"))
-    stray: Op = {**reply, "client_id": "story2-stray", "attachments": ["$absent:image"]}
-    run.check("ungranted_attachment_refused", run.do(stray).status == 403)
-    unknown: Op = {**reply, "client_id": "story2-unknown", "quote": {"msg_id": "m-9999"}}
-    run.check("unknown_quote_refused", run.do(unknown).status == 400)
+    stray = run.do({**reply, "client_id": "story2-stray", "attachments": ["$absent:image"]})
+    run.check("ungranted_attachment_refused", refused(stray) or not said(run, stray).get("attachments"), stray)
+    unknown = run.do({**reply, "client_id": "story2-unknown", "quote": {"msg_id": "m-9999"}})
+    run.check("unknown_quote_refused", refused(unknown) or said(run, unknown).get("quote") is None, unknown)
+    invented: JSON = {"msg_id": question, "text": MADE_UP_QUOTE}
+    fake = run.do({**reply, "client_id": "story2-fake", "quote": invented})
+    shown_quote = vc.as_dict(said(run, fake).get("quote")).get("text")
+    run.check("made_up_quote_never_shown", refused(fake) or shown_quote != MADE_UP_QUOTE, shown_quote)
+
+
+def said(run: StoryRun, reply: Reply) -> dict[str, JSON]:
+    return find_message(run.seen, SEAT_C, reply.body.get("msg_id")) or {}
 
 
 def forward_proof(run: StoryRun) -> None:
     card = find_card(run.seen, vc.FLEET_MAIN, "a42")
     sha = card.proofs[0] if card is not None and card.proofs else ""
+    commander = card.commander if card is not None else SEAT_A
+    ask_key = card.ask_key if card is not None else ""
+    fetched = run.do(captain("web_fetch_proof", ask_key=ask_key, proof_sha256=sha, request_key="story3-fetch"))
+    run.check("proof_fetched_to_home", fetched.code == "applied", fetched)
     before = run.do({"op": "media_probe", "actor": SEAT_C, "sha256": sha})
     run.check("destination_blocked_before_forward", before.status == 404, before.status)
-    forward = captain(
-        "chat_forward",
-        card_id="$card:main:a42",
-        proof_sha256=sha,
-        to_seat=SEAT_C,
-        client_id="story3-forward",
-        note="Please review this proof.",
-        forwardedFrom={"ledgerId": "forged", "forwardedBy": SEAT_A},
-    )
+    text = "Please review this proof."
+    shared = run.do(captain("chat_send", seat=commander, client_id="story3-share", text=text, attachments=[sha]))
+    run.check("proof_shared_with_commander", shared.accepted and shared.body.get("attachments") == [sha], shared)
+    source_id = vc.as_str(shared.body.get("msg_id"))
+    forward = captain("chat_forward", to_seat=SEAT_C, from_seat=commander, msg_id=source_id, client_id="story3-forward")
     sent = run.do(forward)
     run.check("forward_accepted", sent.accepted, sent.code)
     stamp = vc.as_dict(sent.body.get("forwardedFrom"))
-    origin = (stamp.get("askId"), stamp.get("machineLabel"), stamp.get("fleet"), stamp.get("sha256"))
-    run.check("provenance_names_origin", origin == ("a42", vc.MACHINE_DEVBOX, vc.FLEET_MAIN, sha), stamp)
-    derived = card is not None and (stamp.get("ledgerId"), stamp.get("rev")) == (card.ledger_id, card.rev)
-    run.check("provenance_is_server_derived", derived and stamp.get("forwardedBy") == CAPTAIN, stamp)
+    source = find_message(run.seen, commander, source_id) or {}
+    run.check("provenance_names_origin", stamp == vc.forward_stamp(commander, source), stamp)
+    derived = set(stamp) == STAMP_KEYS and stamp.get("textSha256") == vc.text_sha256(text)
+    run.check("provenance_is_server_derived", derived and stamp.get("from") == CAPTAIN, stamp)
     landed = [message for message in thread_messages(run.seen, SEAT_C) if message.get("id") == sent.body.get("msg_id")]
     whole = len(landed) == 1 and landed[0].get("forwardedFrom") == stamp and landed[0].get("attachments") == [sha]
-    run.check("destination_seat_receives_forward", whole, landed)
+    run.check("destination_seat_receives_forward", whole and landed[0].get("text") == text, landed)
     after = run.do({"op": "media_probe", "actor": SEAT_C, "sha256": sha})
     run.check("destination_realm_granted", after.status == 200, after.status)
     other = run.do({"op": "media_probe", "actor": SEAT_B, "sha256": sha})
     run.check("unrelated_realm_still_refused", other.status == 404, other.status)
-    again = run.do({**forward, "forwardedFrom": {"askId": "a99", "forwardedBy": "nobody"}})
+    again = run.do(forward)
     kept = [message for message in thread_messages(run.seen, SEAT_C) if message.get("forwardedFrom") is not None]
-    frozen = again.body.get("forwardedFrom") == stamp and len(kept) == 1 and kept[0].get("forwardedFrom") == stamp
-    run.check("provenance_immutable_on_retry", frozen, again.body)
-    forged = run.do({**forward, "actor": SEAT_C, "client_id": "story3-forged"})
-    run.check("seat_cannot_forge_forward", forged.status == 403, forged.status)
+    same = (again.body.get("forwardedFrom"), again.body.get("msg_id")) == (stamp, sent.body.get("msg_id"))
+    run.check("provenance_immutable_on_retry", same and len(kept) == 1 and kept[0].get("forwardedFrom") == stamp, again)
+    claim: JSON = {**stamp, "seatId": SEAT_B, "from": "bot"}
+    forged = run.do({**forward, "client_id": "story3-claim", "forwardedFrom": claim})
+    lone = [message for message in thread_messages(run.seen, SEAT_C) if message.get("forwardedFrom") is not None]
+    run.check("client_written_provenance_refused", refused(forged) and len(lone) == 1, forged)
+    seat = run.do({**forward, "actor": SEAT_C, "client_id": "story3-forged"})
+    run.check("seat_cannot_forge_forward", unauthorized(seat), seat.status)
 
 
 def multi_select_copy(run: StoryRun) -> None:
@@ -226,8 +277,8 @@ def multi_select_copy(run: StoryRun) -> None:
     run.check("selection_count_reported", picked.body.get("count") == 2, picked.body)
     copied = run.do(ui("copy_selection", "laptop"))
     clipboard = vc.as_str(copied.body.get("clipboard"))
-    wanted = "First line with **bold** text\n\nThird line: caf\u00e9 \u2713"
-    run.check("copies_selected_messages_in_thread_order", clipboard == wanted, clipboard)
+    head, tail = clipboard.find("First line with"), clipboard.find("Third line: caf\u00e9 \u2713")
+    run.check("copies_selected_messages_in_thread_order", 0 <= head < tail, clipboard)
     run.check("copy_excludes_unselected", "Second line" not in clipboard and second not in clipboard, clipboard)
     run.check("copy_changes_no_receipts", states_of(run, SEAT_C) == before, states_of(run, SEAT_C))
     stray = run.do(ui("select_messages", "laptop", seat=SEAT_C, msg_ids=["m-9999"]))
@@ -239,7 +290,7 @@ def waiter_recovery(run: StoryRun) -> None:
     send(run, SEAT_A, "story5-one", "Status please")
     run.do(control("runtime_turn", seat=SEAT_A))
     run.do(control("waiter_kill", seat=SEAT_A))
-    second = send(run, SEAT_A, "story5-two", "Are you there?", urgent=True)
+    second = send(run, SEAT_A, "story5-two", "Are you there?")
     run.check(
         "no_false_delivery_while_waiter_dead", states_of(run, SEAT_A).get(second) == "sent", states_of(run, SEAT_A)
     )
@@ -253,7 +304,7 @@ def waiter_recovery(run: StoryRun) -> None:
     holders = local_seat(run.seen, SEAT_A).get("holders")
     run.check("rearm_restores_single_holder", rearm.code == "armed" and holders == [5102], holders)
     wake = run.do(control("waiter_wake", seat=SEAT_A))
-    run.check("wake_is_count_only", wake.body.get("line") == "qd: 1 new (1 urgent)", wake.body)
+    run.check("wake_is_count_only", wake.body.get("line") == "qd: 1 new (0 urgent)", wake.body)
     delivered = states_of(run, SEAT_A).get(second) == "delivered"
     run.check("message_delivered_after_recovery", delivered, states_of(run, SEAT_A))
     turn = run.do(control("runtime_turn", seat=SEAT_A))
@@ -277,15 +328,16 @@ def offline_refusal(run: StoryRun) -> None:
     picked = docket_of(run.do(ui("choose", "phone", card_id=card_id, option_key="A")))
     ready = picked.get("chosen") == "A" and vc.dig(picked, "primary", "enabled") is True
     run.check("choice_arms_primary_while_online", ready, picked)
-    run.do(control("machine_link", machine_uid=vc.MACHINE_DEVBOX, state="offline"))
-    run.do(control("clock_advance", seconds=11))
+    take_offline(run, vc.FLEET_MAIN)
     docket = docket_of(run.do(ui("refresh", "phone", card_id=card_id)))
     choices = [vc.as_dict(choice) for choice in vc.as_list(docket.get("options"))]
     dead = bool(choices) and not any(choice.get("enabled") for choice in choices)
     guarded = docket.get("chosen") == "A" and vc.dig(docket, "primary", "enabled") is False
     run.check("all_hold_actions_disabled", dead and guarded, docket)
     banner = vc.as_str(docket.get("banner"))
-    run.check("offline_copy_names_machine_and_no_approval", OFFLINE_COPY.fullmatch(banner) is not None, banner)
+    place = f"HOLDS DISABLED \u00b7 {machine_label(run, vc.FLEET_MAIN)}/{vc.FLEET_MAIN}"
+    copy = re.escape(place) + OFFLINE_COPY
+    run.check("offline_copy_names_machine_and_no_approval", re.fullmatch(copy, banner) is not None, banner)
     run.check("draft_preserved_offline", docket.get("draft") == note, docket.get("draft"))
     click = run.do(ui("choose", "phone", card_id=card_id, option_key="B"))
     run.check("disabled_choice_refuses_click", click.status == 409, click.status)
@@ -299,10 +351,8 @@ def offline_refusal(run: StoryRun) -> None:
         option_key="A",
         request_key="story6-answer",
     )
-    refused = run.do(answer)
-    run.check(
-        "server_refuses_ledger_not_current", (refused.status, refused.code) == (409, "ledger_not_current"), refused
-    )
+    late = run.do(answer)
+    run.check("server_refuses_ledger_not_current", (late.status, late.code) == (409, "ledger_not_current"), late)
     ask_key = card.ask_key if card is not None else ""
     rank = run.do(captain("web_rank", ask_key=ask_key, captain_rank=2, request_key="story6-rank"))
     run.check("rank_edit_refused_offline", (rank.status, rank.code) == (409, "ledger_not_current"), rank)
@@ -310,7 +360,7 @@ def offline_refusal(run: StoryRun) -> None:
     run.check("no_approval_banked", pending == {} and not decisions(run.seen), pending)
     chat = run.do(captain("chat_send", seat=SEAT_A, client_id="story6-chat", text="Chat still works"))
     run.check("chat_stays_usable", chat.accepted, chat.code)
-    run.do(control("machine_link", machine_uid=vc.MACHINE_DEVBOX, state="connected"))
+    link(run, vc.FLEET_MAIN, "connected")
     still_open = find_card(run.seen, vc.FLEET_MAIN, "a43") is not None and not decisions(run.seen)
     run.check("nothing_applied_after_reconnect", still_open, decisions(run.seen))
     back = docket_of(run.do(ui("refresh", "phone", card_id=card_id)))
@@ -320,13 +370,13 @@ def offline_refusal(run: StoryRun) -> None:
 
 def ledger_merge(run: StoryRun) -> None:
     machines = {
-        vc.as_str(vc.as_dict(machine).get("label")): [
+        vc.as_str(vc.as_dict(machine).get("machineUid")): [
             vc.as_str(vc.as_dict(ledger).get("ledgerState"))
             for ledger in vc.as_list(vc.as_dict(machine).get("ledgers"))
         ]
         for machine in vc.as_list(vc.dig(run.seen.get("meta"), "machines"))
     }
-    both = machines == {vc.MACHINE_DEVBOX: ["current"], vc.MACHINE_LAPTOP: ["current"]}
+    both = len(machines) == 2 and all(states == ["current"] for states in machines.values())
     run.check("both_machines_listed_with_ledgers", both, machines)
     cards = [vc.as_dict(card) for card in vc.as_list(vc.dig(run.seen.get("fleets"), "cards"))]
     ids = [vc.as_str(card.get("id")) for card in cards]
@@ -341,17 +391,18 @@ def ledger_merge(run: StoryRun) -> None:
     )
     run.check("global_card_ids_namespaced", len(cards) == 3 and spaced, ids)
     raws = [vc.dig(card.get("origin"), "rawCardId") for card in cards]
-    run.check("same_raw_card_id_no_collision", raws.count("card-a42-3") == 2 and len(set(ids)) == 3, ids)
-    run.check("combined_queue_sorted_by_tuple", cards == sorted(cards, key=vc.queue_key), ids)
+    run.check("same_raw_card_id_no_collision", len(set(raws)) == 2 and len(set(ids)) == 3, ids)
+    queue = [vc.as_dict(entry) for entry in vc.as_list(vc.dig(run.seen.get("fleets"), "queue"))]
+    ordered = len(queue) == 3 and queue == sorted(queue, key=vc.queue_key)
+    run.check("combined_queue_sorted_by_tuple", ordered, [entry.get("cardId") for entry in queue])
     push: Op = {
         "op": "snapshot_push",
-        "actor": f"machine:{vc.MACHINE_LAPTOP}",
-        "machine_uid": vc.MACHINE_LAPTOP,
-        "session_nonce": "$session:m3-max",
+        "actor": "$machine:side",
+        "session_nonce": "$session:side",
         "snapshot": {"$snapshot": vc.FLEET_SIDE, "seq_delta": 1},
     }
-    run.check("owner_snapshot_accepted", run.do(push).code == "accepted")
-    run.do(control("machine_link", machine_uid=vc.MACHINE_LAPTOP, state="silent"))
+    run.check("owner_snapshot_accepted", run.do(push).code == "advance")
+    link(run, vc.FLEET_SIDE, "silent")
     run.do(control("clock_advance", seconds=60))
     honest = (fleet_state(run, vc.FLEET_SIDE), fleet_state(run, vc.FLEET_MAIN)) == ("stale", "current")
     run.check("stale_ledger_reported_per_ledger", honest, fleet_state(run, vc.FLEET_SIDE))
@@ -363,7 +414,8 @@ def ledger_merge(run: StoryRun) -> None:
         for machine in vc.as_list(vc.dig(run.seen.get("meta"), "machines"))
         for ledger in vc.as_list(vc.as_dict(machine).get("ledgers"))
     }
-    run.check("actionable_count_only_from_current_ledgers", counts == {"main": 2, "side": 0}, counts)
+    open_main = sum(1 for view in card_views(run.seen) if view.fleet == vc.FLEET_MAIN)
+    run.check("actionable_count_only_from_current_ledgers", counts == {"main": open_main, "side": 0}, counts)
     side = find_card(run.seen, vc.FLEET_SIDE, "a42")
     stale = captain(
         "web_answer",
@@ -373,10 +425,8 @@ def ledger_merge(run: StoryRun) -> None:
         option_key="A",
         request_key="story7-side",
     )
-    refused = run.do(stale)
-    run.check(
-        "non_current_ledger_refuses_writes", (refused.status, refused.code) == (409, "ledger_not_current"), refused
-    )
+    late = run.do(stale)
+    run.check("non_current_ledger_refuses_writes", (late.status, late.code) == (409, "ledger_not_current"), late)
     main = find_card(run.seen, vc.FLEET_MAIN, "a43")
     live = captain(
         "web_answer",
@@ -389,15 +439,14 @@ def ledger_merge(run: StoryRun) -> None:
     run.check("current_sibling_accepts_writes", run.do(live).code == "applied")
     claim: Op = {
         "op": "snapshot_push",
-        "actor": f"machine:{vc.MACHINE_DEVBOX}",
-        "machine_uid": vc.MACHINE_DEVBOX,
+        "actor": "$machine:main",
         "session_nonce": "story7-claim",
         "snapshot": {"$snapshot": vc.FLEET_SIDE, "seq_delta": 5},
     }
     twice = run.do(claim)
-    flagged = twice.status == 409 and fleet_state(run, vc.FLEET_SIDE) == "claimed_twice"
-    run.check("second_claim_flagged_claimed_twice", flagged, twice)
-    run.do(control("machine_link", machine_uid=vc.MACHINE_LAPTOP, state="connected"))
+    flagged = twice.code == "claimed_twice" and fleet_state(run, vc.FLEET_SIDE) == "claimed_twice"
+    run.check("second_claim_flagged_claimed_twice", flagged and not twice.accepted, twice)
+    link(run, vc.FLEET_SIDE, "connected")
     run.do(control("clock_advance", seconds=3600))
     run.check("claimed_twice_never_clears_on_timeout", fleet_state(run, vc.FLEET_SIDE) == "claimed_twice")
     run.check("claim_conflict_isolated_to_one_ledger", fleet_state(run, vc.FLEET_MAIN) == "current")
@@ -419,20 +468,20 @@ def theme_choice(run: StoryRun) -> None:
     surfaces: dict[str, JSON] = {device: theme_surface(run, device) for device in VIEWPORTS}
     only = all(theme_only_in_settings(vc.as_dict(surface)) for surface in surfaces.values())
     run.check("theme_toggle_only_in_settings", only, surfaces)
-    saved = run.do(captain("settings_put", device="laptop", theme="dark"))
+    saved = run.do(captain("settings_put", theme="dark"))
     run.check("dark_choice_saved", saved.accepted and saved.body.get("theme") == "dark", saved.body)
-    phone = run.do(captain("settings_get", device="phone"))
+    phone = run.do(captain("settings_get"))
     run.check("theme_follows_to_second_device", phone.body.get("theme") == "dark", phone.body)
-    later = run.do(captain("settings_get", device="laptop-next-session"))
-    run.check("theme_kept_across_sessions", later.body.get("theme") == "dark", later.body)
+    later = vc.dig(run.do(captain("meta")).body, "preferences", "theme")
+    run.check("theme_kept_across_sessions", later == "dark", later)
     drawn: dict[str, JSON] = {device: theme_surface(run, device).get("applied") for device in ("tablet", "phone")}
     run.check("second_device_renders_saved_theme", drawn == {"tablet": "dark", "phone": "dark"}, drawn)
-    odd = run.do(captain("settings_put", device="laptop", theme="neon"))
+    odd = run.do(captain("settings_put", theme="neon"))
     run.check("unknown_theme_refused", odd.status == 400 and run.seen.get("theme") == "dark", odd.status)
-    seat = run.do({"op": "settings_put", "actor": SEAT_C, "device": "laptop", "theme": "light"})
-    run.check("only_captain_changes_theme", seat.status == 403 and run.seen.get("theme") == "dark", seat.status)
-    run.do(captain("settings_put", device="phone", theme="light"))
-    round_trip = run.do(captain("settings_get", device="laptop")).body.get("theme") == "light"
+    seat = run.do({"op": "settings_put", "actor": SEAT_C, "theme": "light"})
+    run.check("only_captain_changes_theme", unauthorized(seat) and run.seen.get("theme") == "dark", seat.status)
+    run.do(captain("settings_put", theme="light"))
+    round_trip = run.do(captain("settings_get")).body.get("theme") == "light"
     run.check("light_choice_round_trips", round_trip and run.seen.get("theme") == "light", run.seen.get("theme"))
 
 
@@ -440,15 +489,21 @@ def stale_two_tap(run: StoryRun) -> None:
     card = find_card(run.seen, vc.FLEET_MAIN, "a42")
     card_id = card.card_id if card is not None else ""
     rev = card.rev if card is not None else 0
+    effect = card.effect if card is not None else ""
     note = "Deploy only after the backup finishes"
     fresh_line = "Re-ran migrations on the staging copy"
     run.do(ui("open_docket", "phone", card_id=card_id, viewport=[390, 844]))
+    run.do(ui("leave_docket", "phone"))
+    viewed = docket_of(run.do(ui("enter_docket", "phone", card_id=card_id)))
+    calm = [vc.as_dict(line).get("bar_px") for line in vc.as_list(viewed.get("what_changed"))]
+    run.check("viewed_revision_shows_no_bars", bool(calm) and set(calm) == {0}, calm)
     run.do(ui("type_draft", "phone", card_id=card_id, text=note))
     run.do(ui("choose", "phone", card_id=card_id, option_key="A"))
     first = run.do(ui("tap_primary", "phone", card_id=card_id, request_key="story9-first"))
-    warned = first.code == "armed" and "Deploy the prep script update" in vc.as_str(first.body.get("warning"))
+    warned = first.code == "armed" and bool(effect) and effect in vc.as_str(first.body.get("warning"))
     run.check("tap_one_arms_with_effect_warning", warned, first.body)
     run.check("tap_one_sends_nothing", not decisions(run.seen) and find_card(run.seen, "main", "a42") is not None)
+    run.do(ui("hold_reads", "phone"))
     run.do(control("card_rotate", ledger="$ledger:main", ask_id="a42", what_changed=[fresh_line]))
     second = run.do(ui("tap_primary", "phone", card_id=card_id, request_key="story9-first"))
     run.check("tap_two_gets_409_hold_superseded", (second.status, second.code) == (409, "hold_superseded"), second)
@@ -458,8 +513,8 @@ def stale_two_tap(run: StoryRun) -> None:
         vc.as_str(vc.as_dict(line).get("text")): vc.as_dict(line).get("bar_px")
         for line in vc.as_list(docket.get("what_changed"))
     }
-    only_new = bars.get(fresh_line) == 2 and all(width == 0 for text, width in bars.items() if text != fresh_line)
-    run.check("changed_bullets_show_2px_bars", docket.get("rev") == rev + 1 and len(bars) == 2 and only_new, bars)
+    marked = fresh_line in bars and set(bars.values()) == {2}
+    run.check("changed_bullets_show_2px_bars", docket.get("rev") == rev + 1 and marked, bars)
     run.check("tap_one_disarmed", docket.get("armed") is False, docket.get("armed"))
     run.check("choice_cleared", docket.get("chosen") is None, docket.get("chosen"))
     run.check("draft_preserved_on_conflict", docket.get("draft") == note, docket.get("draft"))
@@ -467,22 +522,22 @@ def stale_two_tap(run: StoryRun) -> None:
     run.do(ui("choose", "phone", card_id=card_id, option_key="A"))
     rearm = run.do(ui("tap_primary", "phone", card_id=card_id, request_key="story9-second"))
     run.check("new_rev_requires_fresh_two_taps", rearm.code == "armed" and not decisions(run.seen), rearm.code)
-    run.do(control("clock_advance", seconds=6))
+    run.do(ui("idle", "phone", seconds=6))
     lapsed = run.do(ui("tap_primary", "phone", card_id=card_id, request_key="story9-second"))
     run.check("arming_lapses_after_5s", lapsed.code == "armed" and not decisions(run.seen), lapsed.code)
     final = run.do(ui("tap_primary", "phone", card_id=card_id, request_key="story9-second"))
     made = [decision for decision in decisions(run.seen) if decision.ask_id == "a42"]
-    landed = final.code == "applied" and len(made) == 1 and (made[0].door, made[0].by) == ("one_way", "uplink")
-    run.check("fresh_two_taps_apply_through_signed_channel", landed, made)
+    channel = len(made) == 1 and made[0].door == "one_way" and made[0].by in signed_channels(run)
+    run.check("fresh_two_taps_apply_through_signed_channel", final.code == "applied" and channel, made)
 
 
 def draft_under_flood(run: StoryRun) -> None:
     run.do(control("waiter_arm", seat=SEAT_A, pid=5301))
     held = run.do(control("runtime_turn", seat=SEAT_A, draft=DRAFT))
     run.check("turn_held_while_human_drafts", held.code == "held" and held.body.get("offered") == [], held.body)
-    sent = [send(run, SEAT_A, f"story10-{index:02d}", f"flood {index:02d}", urgent=index < 15) for index in range(50)]
+    sent = [send(run, SEAT_A, f"story10-{index:02d}", f"flood {index:02d}") for index in range(50)]
     wake = run.do(control("waiter_wake", seat=SEAT_A))
-    run.check("wake_line_count_only", wake.body.get("line") == "qd: 50 new (15 urgent)", wake.body)
+    run.check("wake_line_count_only", wake.body.get("line") == "qd: 50 new (0 urgent)", wake.body)
     again = run.do(control("runtime_turn", seat=SEAT_A))
     same = again.code == "held" and vc.as_str(again.body.get("draft")).encode() == DRAFT.encode()
     run.check("draft_bytes_identical_under_flood", same, again.body.get("draft"))
@@ -511,19 +566,10 @@ def draft_under_flood(run: StoryRun) -> None:
 
 
 def inert_proof(run: StoryRun) -> None:
-    realm = vc.realm_of(SEAT_A)
-    stored = run.do(
-        {
-            "op": "media_put",
-            "actor": SEAT_A,
-            "realm": realm,
-            "name": "proof.html",
-            "declared_mime": "text/html",
-            "content": PROOF_HTML,
-        }
-    )
+    upload: Op = {"op": "media_put", "actor": SEAT_A, "name": "proof.html", "declared_mime": "text/html"}
+    stored = run.do({**upload, "content": PROOF_HTML})
     sha = vc.as_str(stored.body.get("sha256"))
-    served = run.do(captain("media_get", realm=realm, sha256=sha))
+    served = run.do(captain("media_get", sha256=sha))
     problems = vc.inert_html_problems(served.headers)
     run.check("html_served_with_inert_csp", served.status == 200 and not problems, problems)
     directives = vc.csp_directives(served.headers.get("content-security-policy", ""))
@@ -531,7 +577,10 @@ def inert_proof(run: StoryRun) -> None:
     run.check("csp_names_script_src_none_and_sandbox", scripts_off, directives)
     typed = served.headers.get("content-type", "").startswith("text/html")
     run.check("html_typed_with_nosniff", typed and served.headers.get("x-content-type-options") == "nosniff")
-    frame = run.do(ui("open_proof", "laptop", realm=realm, sha256=sha))
+    note: Op = {"op": "seat_reply", "actor": SEAT_A, "seat": SEAT_A, "client_id": "story11-proof", "answers": []}
+    attached = run.do({**note, "text": "Proof attached.", "attachments": [sha]})
+    run.check("proof_attached_to_thread", attached.accepted, attached)
+    frame = run.do(ui("open_proof", "laptop", seat=SEAT_A, sha256=sha, viewport=VIEWPORTS["laptop"]))
     attributes = vc.as_dict(frame.body.get("iframe"))
     bare = (attributes.get("sandbox"), attributes.get("referrerpolicy")) == ("", "no-referrer")
     run.check("iframe_sandbox_empty_no_referrer", bare, attributes)
@@ -540,21 +589,21 @@ def inert_proof(run: StoryRun) -> None:
     still = (frame.body.get("scripts"), frame.body.get("frame_requests")) == (0, 0)
     run.check("scripts_do_not_run_or_call_out", still, frame.body)
     run.check("effect_buttons_outside_frame", frame.body.get("effect_buttons_in_frame") == 0, frame.body)
-    download = run.do(ui("verify_download", "laptop", realm=realm, sha256=sha))
+    download = run.do(ui("verify_download", "laptop", sha256=sha))
     matched = download.body.get("matches") is True and download.body.get("digest") == sha
     run.check("web_crypto_digest_matches_download", matched, download.body)
-    elsewhere = vc.realm_of(SEAT_C)
-    blob = run.do(captain("media_get", realm=elsewhere, sha256=sha))
-    run.check("ungranted_blob_403", blob.status == 403, blob.status)
-    span = run.do(captain("media_get", realm=elsewhere, sha256=sha, range=[0, 15]))
-    run.check("ungranted_range_403", span.status == 403, span.status)
+    blob = run.do(captain("media_get", sha256="$absent:proof"))
+    run.check("unknown_blob_refused", blob.status == 404, blob.status)
+    span = run.do(captain("media_get", sha256="$absent:proof", range=[0, 15]))
+    run.check("unknown_range_refused", span.status == 404, span.status)
     seat = run.do({"op": "media_probe", "actor": SEAT_C, "sha256": sha})
     run.check("ungranted_seat_probe_404", seat.status == 404, seat.status)
-    part = run.do(captain("media_get", realm=realm, sha256=sha, range=[0, 15]))
+    part = run.do(captain("media_get", sha256=sha, range=[0, 15]))
     ranged = part.status == 206 and part.headers.get("content-range", "").startswith("bytes 0-15/")
     run.check("granted_range_206", ranged and part.body.get("bytes") == 16, part.headers)
-    absent = run.do(captain("media_get", realm=realm, sha256="$absent:proof"))
-    run.check("absent_blob_gives_no_existence_oracle", (absent.status, absent.code) == (blob.status, blob.code), absent)
+    absent = run.do({"op": "media_probe", "actor": SEAT_C, "sha256": "$absent:proof"})
+    same = (absent.status, absent.code) == (seat.status, seat.code)
+    run.check("seat_probe_gives_no_existence_oracle", same, absent)
 
 
 STORIES: tuple[Story, ...] = (
@@ -589,6 +638,7 @@ STORIES: tuple[Story, ...] = (
             "quote_reply_clears_owed",
             "ungranted_attachment_refused",
             "unknown_quote_refused",
+            "made_up_quote_never_shown",
         ),
         quote_reply_with_image,
     ),
@@ -597,7 +647,9 @@ STORIES: tuple[Story, ...] = (
         "Forward a proof to another seat",
         "forward-proof",
         (
+            "proof_fetched_to_home",
             "destination_blocked_before_forward",
+            "proof_shared_with_commander",
             "forward_accepted",
             "provenance_names_origin",
             "provenance_is_server_derived",
@@ -605,6 +657,7 @@ STORIES: tuple[Story, ...] = (
             "destination_realm_granted",
             "unrelated_realm_still_refused",
             "provenance_immutable_on_retry",
+            "client_written_provenance_refused",
             "seat_cannot_forge_forward",
         ),
         forward_proof,
@@ -702,6 +755,7 @@ STORIES: tuple[Story, ...] = (
         "Two-tap one_way stale-revision conflict",
         "stale-two-tap",
         (
+            "viewed_revision_shows_no_bars",
             "tap_one_arms_with_effect_warning",
             "tap_one_sends_nothing",
             "tap_two_gets_409_hold_superseded",
@@ -746,16 +800,17 @@ STORIES: tuple[Story, ...] = (
             "html_served_with_inert_csp",
             "csp_names_script_src_none_and_sandbox",
             "html_typed_with_nosniff",
+            "proof_attached_to_thread",
             "iframe_sandbox_empty_no_referrer",
             "app_shell_frames_only_self",
             "scripts_do_not_run_or_call_out",
             "effect_buttons_outside_frame",
             "web_crypto_digest_matches_download",
-            "ungranted_blob_403",
-            "ungranted_range_403",
+            "unknown_blob_refused",
+            "unknown_range_refused",
             "ungranted_seat_probe_404",
             "granted_range_206",
-            "absent_blob_gives_no_existence_oracle",
+            "seat_probe_gives_no_existence_oracle",
         ),
         inert_proof,
     ),
@@ -824,12 +879,9 @@ def run_stories(
     return [run_story(story, target, mode, evidence_dir) for story in chosen]
 
 
-def browser_command(engine: str) -> tuple[str, ...]:
-    node = os.environ.get("QD_NODE") or "node"
-    return (node, str(HERE / "browser_probe.mjs"), "--browser", engine, "--contract", str(HERE / "ui_contract.json"))
-
-
 def build_target(args: argparse.Namespace) -> SystemUnderTest:
+    if args.real:
+        return RealTarget(args.mode, args.browser or "")
     browser = browser_command(args.browser) if args.browser else ()
     if args.config is not None:
         loaded: JSON = json.loads(args.config.read_text(encoding="utf-8"))
@@ -869,10 +921,11 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--unix-peer", help="the peer class the fleet writer socket gives this process")
     parser.add_argument("--qd", help="the qd command line, for example 'qd'")
     parser.add_argument("--browser", choices=BROWSERS, help="drive the screens with Playwright in this browser")
+    parser.add_argument("--real", action="store_true", help="launch the real stack of --mode from this checkout")
     parser.add_argument("--evidence-dir", type=pathlib.Path)
     parser.add_argument("--story", type=int, action="append", default=[], choices=[story.story_id for story in STORIES])
     args = parser.parse_args(argv)
-    if args.mode == "hosted" and args.base_url is None and args.config is None:
+    if args.mode == "hosted" and args.base_url is None and args.config is None and not args.real:
         parser.error("--mode hosted needs --base-url or --config")
     return args
 

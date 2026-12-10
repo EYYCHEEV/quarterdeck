@@ -21,10 +21,17 @@ const canary = contract.proof_canary;
 const devices = new Map();
 const activity = new WeakMap();
 const quietMs = Number(contract.settle_ms ?? 150);
+const readyMs = Number(contract.ready_ms ?? 15000);
+const refreshMs = Number(contract.refresh_ms ?? 6000);
+const calmMs = Number(contract.calm_ms ?? 1000);
+const superseded = new RegExp(contract.superseded_notice, "i");
+const streams = (contract.stream_paths ?? []).map((source) => new RegExp(source));
+const readRoutes = new Set(contract.read_paths ?? []);
+const answerPath = new RegExp(contract.answer_path ?? "^$");
 let browser = null;
 
 function loadPlaywright() {
-  const roots = [process.env.QD_PLAYWRIGHT, path.resolve(here, "../../apps/web/package.json")];
+  const roots = [process.env.QD_PLAYWRIGHT, path.resolve(here, "../../apps/quarterdeck/package.json"), path.resolve(here, "../../apps/web/package.json")];
   for (const root of roots) {
     for (const name of ["playwright", "playwright-core"]) {
       try {
@@ -51,7 +58,7 @@ async function launch() {
   }
   const playwright = loadPlaywright();
   if (!playwright) {
-    throw new Error("unsupported: Playwright is not installed; run npm ci in apps/web or set QD_PLAYWRIGHT");
+    throw new Error("unsupported: Playwright is not installed; run npm ci in apps/quarterdeck or set QD_PLAYWRIGHT");
   }
   const chromium = engineName !== "webkit";
   const binary = process.env[chromium ? "QD_CHROME" : "QD_WEBKIT"];
@@ -69,12 +76,10 @@ async function device(op) {
   let held = devices.get(name);
   if (!held) {
     const context = await (await launch()).newContext({ viewport: size ?? { width: 1440, height: 900 } });
-    const cookies = [{ name: contract.device_cookie, value: name, url: base }];
     const [cookieName, ...rest] = sessionCookie.split("=");
     if (cookieName && rest.length > 0) {
-      cookies.push({ name: cookieName, value: rest.join("="), url: base });
+      await context.addCookies([{ name: cookieName, value: rest.join("="), url: base }]);
     }
-    await context.addCookies(cookies);
     await context.addInitScript(() => {
       window.qdCopied = null;
       const writeText = async (text) => {
@@ -91,7 +96,10 @@ async function device(op) {
     };
     held.page.on("request", (request) => {
       held.requests.push(request);
-      if (request.resourceType() !== "eventsource") {
+      const pathname = new URL(request.url()).pathname;
+      const parked = Boolean(held.gate) && readRoutes.has(pathname);
+      const streamed = streams.some((pattern) => pattern.test(pathname));
+      if (request.resourceType() !== "eventsource" && !streamed && !parked) {
         seen.pending.add(request);
       }
       seen.last = Date.now();
@@ -123,6 +131,13 @@ async function settle(page) {
   }
 }
 
+async function visit(page, address) {
+  const response = await page.goto(address);
+  await page.waitForSelector(selectors.ready, { timeout: readyMs });
+  await settle(page);
+  return response;
+}
+
 async function readDocket(page) {
   return page.evaluate(
     ({ selectors: pick, attributes: names, prefix }) => {
@@ -132,14 +147,14 @@ async function readDocket(page) {
       }
       const visible = (node) => node.getClientRects().length > 0;
       const usable = (node) => Boolean(node) && !node.disabled && node.getAttribute("aria-disabled") !== "true";
+      const text = (node) => (node ? node.textContent.trim() : null);
       const lefts = new Set([...document.querySelectorAll(pick.pane)].filter(visible).map((node) => Math.round(node.getBoundingClientRect().left)));
-      const controls = [...root.querySelectorAll(`${pick.option}, ${pick.primary}`)].filter(visible);
+      const controls = [...document.querySelectorAll(`${pick.option}, ${pick.primary}`)].filter(visible);
       const sizes = controls.map((node) => Math.min(node.getBoundingClientRect().width, node.getBoundingClientRect().height));
-      const draft = root.querySelector(pick.draft);
-      const primary = root.querySelector(pick.primary);
-      const banner = root.querySelector(pick.banner);
-      const warning = root.querySelector(pick.warning);
-      const options = [...root.querySelectorAll(pick.option)].map((node) => ({
+      const draft = document.querySelector(pick.draft);
+      const primary = document.querySelector(pick.primary);
+      const resolved = document.querySelector(pick.resolved);
+      const options = [...document.querySelectorAll(pick.option)].map((node) => ({
         key: (node.getAttribute("data-testid") ?? "").slice(prefix.length),
         door: node.getAttribute(names.option_door),
         enabled: usable(node),
@@ -147,18 +162,21 @@ async function readDocket(page) {
       }));
       const chosen = options.find((option) => option.selected);
       return {
+        card_id: root.getAttribute(names.card_id),
         rev: Number(root.getAttribute(names.rev)),
-        armed: root.getAttribute(names.armed) === "true",
-        answer_state: root.getAttribute(names.answer_state) ?? "",
-        what_changed: [...root.querySelectorAll(pick.change)].map((node) => ({
-          text: node.textContent.trim(),
-          bar_px: Math.round(Number.parseFloat(getComputedStyle(node).borderLeftWidth)),
-        })),
+        armed: Boolean(primary) && primary.getAttribute(names.armed) === "true",
+        answer_state: resolved ? (resolved.getAttribute(names.answer_state) ?? "") : "",
+        what_changed: [...root.querySelectorAll(pick.change)].map((node) => {
+          const changed = node.getAttribute(names.changed) === "true";
+          const width = Math.round(Number.parseFloat(getComputedStyle(node).borderLeftWidth));
+          return { text: node.textContent.trim(), changed, bar_px: changed ? width : 0, rule_px: width };
+        }),
         options,
         primary: { enabled: usable(primary), lit: usable(primary) },
-        banner: banner ? banner.textContent.trim() : null,
+        banner: text(document.querySelector(pick.banner)),
+        notice: text(document.querySelector(pick.notice)),
         draft: draft ? draft.value : "",
-        warning: warning ? warning.textContent.trim() : null,
+        warning: text(document.querySelector(pick.warning)),
         chosen: chosen ? chosen.key : null,
         layout: {
           columns: lefts.size,
@@ -172,17 +190,85 @@ async function readDocket(page) {
   );
 }
 
+async function awaitDocket(page, cardId) {
+  const wanted = `${selectors.docket}[${attributes.card_id}="${String(cardId)}"]`;
+  const found = await page
+    .waitForSelector(`${wanted}, ${selectors.docket_missing}`, { timeout: readyMs })
+    .then(() => true)
+    .catch(() => false);
+  if (!found || (await page.locator(wanted).count()) === 0) {
+    return null;
+  }
+  await settle(page);
+  return readDocket(page);
+}
+
 async function openDocket(op) {
   const { page } = await device(op);
-  await page.goto(route("docket", op));
+  await visit(page, route("docket", op));
+  const docket = await awaitDocket(page, op.card_id);
+  return docket ? answer(200, "docket", { docket }) : answer(404, "unknown_card");
+}
+
+async function leaveDocket(op) {
+  const { page } = await device(op);
+  const exits = page.locator(selectors.leave_docket);
+  const count = await exits.count();
+  for (let index = 0; index < count; index += 1) {
+    if (await exits.nth(index).isVisible()) {
+      await exits.nth(index).click();
+      await page.waitForSelector(selectors.docket, { state: "detached", timeout: readyMs });
+      await settle(page);
+      return answer(200, "left");
+    }
+  }
+  return answer(404, "no_exit");
+}
+
+async function enterDocket(op) {
+  const { page } = await device(op);
+  const row = page.locator(`${selectors.docket_row}[${attributes.card_id}="${String(op.card_id)}"]`);
+  if ((await row.count()) === 0) {
+    return answer(404, "unknown_card");
+  }
+  await row.first().click();
+  const docket = await awaitDocket(page, op.card_id);
+  return docket ? answer(200, "docket", { docket }) : answer(404, "unknown_card");
+}
+
+function facts(docket) {
+  return JSON.stringify(docket ? [docket.rev, docket.banner, docket.notice, docket.answer_state, docket.options.map((option) => option.enabled)] : null);
+}
+
+async function refresh(op) {
+  const { page } = await device(op);
+  const deadline = Date.now() + refreshMs;
+  let last = facts(await readDocket(page));
+  let moved = 0;
+  while (Date.now() < deadline && (moved === 0 || Date.now() - moved < calmMs)) {
+    await page.waitForTimeout(100);
+    const now = facts(await readDocket(page));
+    if (now !== last) {
+      last = now;
+      moved = Date.now();
+    }
+  }
   await settle(page);
   const docket = await readDocket(page);
   return docket ? answer(200, "docket", { docket }) : answer(404, "unknown_card");
 }
 
+async function idle(op) {
+  const { page } = await device(op);
+  await page.waitForTimeout(Math.max(0, Math.min(Number(op.seconds ?? 0), 30)) * 1000);
+  const docket = await readDocket(page);
+  return answer(200, "idle", docket ? { docket } : {});
+}
+
 async function typeDraft(op) {
   const { page } = await device(op);
   await page.locator(selectors.draft).fill(String(op.text ?? ""));
+  await page.waitForTimeout(450);
   await settle(page);
   return answer(200, "docket", { docket: await readDocket(page) });
 }
@@ -201,6 +287,22 @@ async function choose(op) {
   return answer(200, "docket", { docket: await readDocket(page) });
 }
 
+async function outcome(page, before) {
+  const deadline = Date.now() + refreshMs;
+  let docket = await readDocket(page);
+  while (Date.now() < deadline) {
+    const settled = docket && docket.answer_state !== "" && docket.answer_state !== "open";
+    const noted = docket && docket.notice !== null && docket.notice !== before.notice;
+    const moved = !docket || settled || noted || (docket.armed && !before.armed);
+    if (moved) {
+      break;
+    }
+    await page.waitForTimeout(50);
+    docket = await readDocket(page);
+  }
+  return docket;
+}
+
 async function tapPrimary(op) {
   const { page } = await device(op);
   const before = await readDocket(page);
@@ -208,14 +310,34 @@ async function tapPrimary(op) {
     return answer(404, "missing_docket");
   }
   if (!before.primary.enabled) {
-    const idle = before.chosen === null && before.options.some((option) => option.enabled);
-    return answer(409, idle ? "no_choice" : "disabled", { docket: before });
+    const idleDeck = before.chosen === null && before.options.some((option) => option.enabled);
+    return answer(409, idleDeck ? "no_choice" : "disabled", { docket: before });
   }
+  const answers = [];
+  const note = (response) => {
+    if (response.request().method() === "POST" && answerPath.test(new URL(response.url()).pathname)) {
+      answers.push(response);
+    }
+  };
+  page.on("response", note);
   await page.locator(selectors.primary).click();
+  let docket = await outcome(page, before);
+  await releaseGate(await device(op));
   await settle(page);
-  const docket = await readDocket(page);
+  page.off("response", note);
+  docket = (await readDocket(page)) ?? docket;
   if (!docket) {
-    return answer(404, "missing_docket");
+    const sent = answers.length > 0 ? await answers[answers.length - 1].json().catch(() => null) : null;
+    const applied = sent !== null && sent.answerState === "applied";
+    return applied ? answer(200, "applied", { answer_state: "applied", docket_left: true }) : answer(404, "missing_docket");
+  }
+  if (docket.notice !== null && superseded.test(docket.notice)) {
+    const deadline = Date.now() + refreshMs;
+    while (Date.now() < deadline && docket && docket.rev === before.rev) {
+      await page.waitForTimeout(100);
+      docket = await readDocket(page);
+    }
+    return docket ? answer(409, "hold_superseded", { current_rev: docket.rev, docket }) : answer(404, "missing_docket");
   }
   if (docket.answer_state === "applied") {
     return answer(200, "applied", { answer_state: "applied" });
@@ -223,36 +345,83 @@ async function tapPrimary(op) {
   if (docket.answer_state === "superseded") {
     return answer(409, "hold_superseded", { current_rev: docket.rev, docket });
   }
+  if (docket.answer_state === "unknown" || docket.answer_state === "pending") {
+    return answer(202, "unknown", { answer_state: docket.answer_state, docket });
+  }
+  if (docket.answer_state !== "" && docket.answer_state !== "open") {
+    return answer(409, docket.answer_state, { answer_state: docket.answer_state, docket });
+  }
   if (docket.armed && !before.armed) {
     return answer(200, "armed", { warning: docket.warning, armed: true });
+  }
+  if (docket.banner !== null && !docket.primary.enabled) {
+    return answer(409, "disabled", { docket });
   }
   return answer(200, docket.armed ? "armed" : "docket", { warning: docket.warning, armed: docket.armed, docket });
 }
 
+function readPath(url) {
+  return readRoutes.has(url.pathname);
+}
+
+async function holdReads(op) {
+  const held = await device(op);
+  if (!held.gate) {
+    const waiting = [];
+    const hold = (intercepted) => {
+      activity.get(held.page).pending.delete(intercepted.request());
+      waiting.push(intercepted);
+    };
+    held.gate = { waiting, hold };
+    await held.page.route(readPath, hold);
+  }
+  return answer(200, "held");
+}
+
+async function releaseGate(held) {
+  if (!held.gate) {
+    return;
+  }
+  const { waiting, hold } = held.gate;
+  held.gate = null;
+  await held.page.unroute(readPath, hold);
+  for (const intercepted of waiting) {
+    await intercepted.continue().catch(() => {});
+  }
+}
+
 async function scroll(op) {
   const { page } = await device(op);
+  const pane = page.locator(selectors.scroller);
+  if ((await pane.count()) > 0) {
+    await pane.first().hover();
+  }
   await page.mouse.wheel(0, 400);
   await settle(page);
   return answer(200, "docket", { docket: await readDocket(page) });
 }
 
-async function openChat(op) {
-  const { page } = await device(op);
-  await page.goto(route("chat", op));
-  await settle(page);
-  const chat = await page.evaluate(
-    ({ selectors: pick, attributes: names, controls }) => {
+async function readChat(page) {
+  return page.evaluate(
+    ({ selectors: pick, attributes: names, controls, checks }) => {
       const messages = [...document.querySelectorAll(pick.message)].map((node) => {
         const quote = node.querySelector(pick.quote);
+        const mark = quote ? (quote.querySelector(pick.quote_text) ?? quote) : null;
         const body = node.querySelector(pick.message_body) ?? node;
+        const receipt = node.querySelector(pick.receipt);
+        const state = receipt ? (receipt.getAttribute(names.receipt_state) ?? "") : "";
+        const mine = node.getAttribute(names.message_sender) === "captain";
         const handlers = [...body.querySelectorAll("*")].filter((inner) => [...inner.attributes].some((attribute) => attribute.name.startsWith("on")));
+        const sha = (image) => (new URL(image.getAttribute("src") ?? "", document.baseURI).pathname.split("/").pop() ?? "");
         return {
           id: node.getAttribute(names.message_id),
-          side: node.getAttribute(names.message_side),
-          checks: Number(node.getAttribute(names.message_checks) ?? 0),
-          lit: node.getAttribute(names.message_lit) === "true",
-          quote: quote ? { msg_id: quote.getAttribute(names.quote_id) } : null,
-          images: [...node.querySelectorAll(pick.image)].map((image) => image.getAttribute(names.image_sha)),
+          side: mine ? "right" : "left",
+          receipt: state,
+          checks: mine ? (checks[state] ?? 0) : 0,
+          lit: mine && state === "read",
+          quote: quote ? { text: mark.textContent.trim() } : null,
+          images: [...node.querySelectorAll(pick.image)].map(sha),
+          files: [...node.querySelectorAll(pick.file)].map((file) => file.textContent.trim()),
           forged_pill: Boolean(node.querySelector(pick.forged)),
           scripts: body.querySelectorAll("script, iframe, object, embed, meta").length + handlers.length,
           live_links: [...body.querySelectorAll("a[href]")].map((link) => link.getAttribute("href")),
@@ -265,16 +434,30 @@ async function openChat(op) {
       });
       return {
         messages,
-        banner: health ? health.getAttribute(names.health_kind) : null,
+        banner: health ? (health.getAttribute(names.health_kind) ?? health.textContent.trim()) : null,
         composer: { enabled: ready },
         controls: Object.fromEntries(controls.map((name) => [name, document.querySelectorAll(pick[name]).length])),
         scripts: 0,
         layout: { overflow_x: document.documentElement.scrollWidth > document.documentElement.clientWidth },
       };
     },
-    { selectors, attributes, controls: contract.chat_controls },
+    { selectors, attributes, controls: contract.chat_controls, checks: contract.receipt_checks },
   );
-  return answer(200, "chat", chat);
+}
+
+async function showChat(page, op) {
+  await visit(page, route("chat", op));
+  await page.waitForSelector(`${selectors.chat}, ${selectors.chat_missing}`, { timeout: readyMs }).catch(() => null);
+  await settle(page);
+  return (await page.locator(selectors.chat).count()) > 0;
+}
+
+async function openChat(op) {
+  const { page } = await device(op);
+  if (!(await showChat(page, op))) {
+    return answer(404, "unknown_seat");
+  }
+  return answer(200, "chat", await readChat(page));
 }
 
 async function selectionCount(page) {
@@ -285,15 +468,20 @@ async function selectionCount(page) {
 
 async function selectMessages(op) {
   const { page } = await device(op);
+  if (page.url() !== route("chat", op) && !(await showChat(page, op))) {
+    return answer(404, "unknown_seat");
+  }
   for (const id of Array.isArray(op.msg_ids) ? op.msg_ids : []) {
     const row = page.locator(`${selectors.message}[${attributes.message_id}="${String(id)}"]`);
     if ((await row.count()) === 0) {
       return answer(400, "unknown_message");
     }
     const pick = row.locator(selectors.select);
-    if (!(await pick.isVisible())) {
-      await row.hover();
+    if ((await pick.count()) === 0) {
+      return answer(0, "unsupported", { reason: "this layout has no per-message select control" });
     }
+    await row.scrollIntoViewIfNeeded();
+    await row.hover();
     await pick.click();
   }
   return answer(200, "selection", { count: await selectionCount(page) });
@@ -302,6 +490,7 @@ async function selectMessages(op) {
 async function copySelection(op) {
   const { page } = await device(op);
   await page.locator(selectors.copy).click();
+  await page.waitForTimeout(100);
   const clipboard = await page.evaluate(() => window.qdCopied);
   if (typeof clipboard !== "string") {
     return answer(409, "nothing_copied");
@@ -328,16 +517,23 @@ async function themeControls(op) {
   const { page } = await device(op);
   const standalone = [];
   for (const view of contract.main_views) {
-    await page.goto(route(view, op));
-    await settle(page);
+    await visit(page, route(view, op));
     standalone.push(...(await standaloneThemeControls(page)).map((name) => `${view}: ${name}`));
   }
   const scanned = { main_ui_toggles: standalone.length, standalone, views_scanned: contract.main_views };
-  const opener = page.locator(selectors.open_settings);
-  if ((await opener.count()) === 0) {
+  const openers = page.locator(selectors.open_settings);
+  const count = await openers.count();
+  let opened = false;
+  for (let index = 0; index < count && !opened; index += 1) {
+    if (await openers.nth(index).isVisible()) {
+      await openers.nth(index).click();
+      opened = true;
+    }
+  }
+  if (!opened) {
     return answer(404, "no_settings_control", scanned);
   }
-  await opener.first().click();
+  await page.waitForSelector(selectors.settings_panel, { timeout: readyMs });
   await settle(page);
   const settings = await page.locator(selectors.theme_option).evaluateAll((nodes, prefix) => nodes.map((node) => (node.getAttribute("data-testid") ?? "").slice(prefix.length)), prefixes.theme_option);
   const applied = await page.evaluate((name) => document.documentElement.getAttribute(name), attributes.theme);
@@ -359,18 +555,34 @@ function frameOf(request) {
   }
 }
 
-async function measureProof(held, op, address) {
-  const shell = await held.page.goto(address);
+async function measureProof(held, op) {
+  const address = route("chat", op);
+  const shell = await visit(held.page, address);
+  await held.page.waitForSelector(selectors.chat, { timeout: readyMs }).catch(() => null);
   await settle(held.page);
-  const element = await held.page.$(selectors.proof_frame);
-  if (!element) {
+  const tiles = held.page.locator(selectors.file);
+  const tile = op.name ? tiles.filter({ hasText: String(op.name) }) : tiles;
+  if ((await tile.count()) === 0) {
+    return answer(404, "no_proof_tile");
+  }
+  held.requests.length = 0;
+  held.commits.length = 0;
+  held.dialogs = 0;
+  await tile.last().locator(selectors.file_open).first().click();
+  const shown = await held.page
+    .waitForSelector(selectors.proof_frame, { timeout: readyMs })
+    .then(() => true)
+    .catch(() => false);
+  if (!shown) {
     return answer(404, "no_proof_frame");
   }
+  await settle(held.page);
+  const element = await held.page.$(selectors.proof_frame);
   const frame = await element.contentFrame();
   const framed = held.requests.filter((request) => frameOf(request) === frame && request.failure()?.errorText !== "csp");
   const asked = framed.filter((request) => request.isNavigationRequest()).length;
   const landed = held.commits.filter((moved) => moved === frame).length;
-  const left = held.page.url() === address ? 0 : 1;
+  const left = new URL(held.page.url()).pathname === new URL(address).pathname ? 0 : 1;
   const marked = await within(frame.locator(`[${canary.attribute}]`).count(), 0);
   const flagged = await within(
     frame.evaluate((name) => window[name] === true, canary.global),
@@ -382,6 +594,7 @@ async function measureProof(held, op, address) {
     iframe: {
       sandbox: await element.getAttribute("sandbox"),
       referrerpolicy: await element.getAttribute("referrerpolicy"),
+      src: await element.getAttribute("src"),
     },
     scripts: held.dialogs + marked + (flagged ? 1 : 0),
     frame_requests: framed.length - asked + Math.max(asked, landed, 1) - 1 + left,
@@ -399,12 +612,9 @@ async function openProof(op) {
     const foreign = frameOf(request) !== held.page.mainFrame() && new URL(request.url()).origin !== origin;
     return foreign ? intercepted.abort("aborted") : intercepted.continue();
   };
-  held.requests.length = 0;
-  held.commits.length = 0;
-  held.dialogs = 0;
   await held.page.route("**/*", guard);
   try {
-    return await measureProof(held, op, route("proof", op));
+    return await measureProof(held, op);
   } finally {
     await held.page.unroute("**/*", guard);
   }
@@ -413,10 +623,10 @@ async function openProof(op) {
 async function verifyDownload(op) {
   const { page } = await device(op);
   if (page.url() === "about:blank") {
-    await page.goto(route("home", op));
+    await visit(page, route("home", op));
   }
   const result = await page.evaluate(async (url) => {
-    const response = await fetch(url, { credentials: "include" });
+    const response = await fetch(url, { credentials: "same-origin" });
     const bytes = await response.arrayBuffer();
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     return {
@@ -433,10 +643,14 @@ async function verifyDownload(op) {
 
 const actions = {
   open_docket: openDocket,
-  refresh: openDocket,
+  leave_docket: leaveDocket,
+  enter_docket: enterDocket,
+  refresh,
+  idle,
   type_draft: typeDraft,
   choose,
   scroll,
+  hold_reads: holdReads,
   tap_primary: tapPrimary,
   open_chat: openChat,
   select_messages: selectMessages,
