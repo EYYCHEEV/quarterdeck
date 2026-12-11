@@ -254,7 +254,7 @@ export const createWorld = (options: WorldOptions): World => {
       if (ledgerState !== "current") return { outcome: "ledger_not_current", ledgerState };
       if (card.answerState === "applied") return { outcome: "already_resolved", resolution: card.resolution };
       const option = card.options.find((item) => item.key === request.optionKey);
-      if (option === undefined) return { outcome: "refused", state: "rejected" };
+      if (option === undefined) return { outcome: "refused", state: "rejected", reason: "" };
       if (card.origin.kind === "fleet" && (request.rev !== card.rev || request.offerHash !== card.offerHash)) {
         return { outcome: "hold_superseded", currentRev: card.rev };
       }
@@ -417,9 +417,9 @@ export const createExampleClient = (world: World): QdClient => {
     answer: async (card, request) => world.answer(card.id, request) ?? { outcome: "unknown" },
     rankAsk: async (askId, captainRank) => world.rank(askId, captainRank) ?? { outcome: "unknown" },
     fetchProof: async (card, sha256) =>
-      world.fetchProof(card.id, sha256) ? { outcome: "applied" } : { outcome: "refused", state: "rejected" },
+      world.fetchProof(card.id, sha256) ? { outcome: "applied" } : { outcome: "refused", state: "rejected", reason: "" },
     fenceMachine: async (machineUid) =>
-      world.fence(machineUid) ? { outcome: "applied" } : { outcome: "refused", state: "rejected" },
+      world.fence(machineUid) ? { outcome: "applied" } : { outcome: "refused", state: "rejected", reason: "" },
     putTheme: async (theme) => world.setTheme(theme),
     mediaUrl: (sha256, realm, download) => EXAMPLE_FILES[sha256] ?? mediaPath(sha256, realm, download),
     subscribe: (onEvent, onLink) => {

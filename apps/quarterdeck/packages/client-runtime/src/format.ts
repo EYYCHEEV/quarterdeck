@@ -1,4 +1,4 @@
-import type { Ask, Card, LedgerState, Machine, Mode, OneWayPolicy, SeatHealth } from "@quarterdeck/contracts";
+import type { Ask, Card, LastAttempt, LedgerState, Machine, Mode, OneWayPolicy, SeatHealth } from "@quarterdeck/contracts";
 
 const two = (value: number): string => String(value).padStart(2, "0");
 
@@ -136,6 +136,17 @@ export const askRefusal = (card: Card, mode: Mode, seatKnown: boolean): string |
   if (plain || mode !== "hosted" || card.origin.asker?.home === "hosted") return null;
   const where = card.origin.machineLabel === "" ? "its own machine" : card.origin.machineLabel;
   return `Commander chat lives locally on ${where}`;
+};
+
+const ATTEMPT_WORDS: Readonly<Record<LastAttempt["state"], readonly [string, string]>> = {
+  rejected: ["was rejected", "Fix the issue and try again."],
+  voided: ["was voided", "Try again when ready."],
+  expired: ["expired before delivery", "Try again."],
+};
+
+export const lastAttemptWords = (attempt: LastAttempt): string => {
+  const [what, next] = ATTEMPT_WORDS[attempt.state];
+  return `Last attempt ${what}${attempt.reason === "" ? "" : ` (${attempt.reason})`}. Nothing was applied. ${next}`;
 };
 
 const HEALTH_WORDS: Readonly<Record<SeatHealth["kind"], string>> = {

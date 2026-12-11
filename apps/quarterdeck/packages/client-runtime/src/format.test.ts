@@ -13,6 +13,7 @@ import {
   healthIsRed,
   healthLine,
   holdRefusal,
+  lastAttemptWords,
   looksLikeSender,
   plainTime,
   rankRefusal,
@@ -172,6 +173,16 @@ describe("small labels", () => {
     expect(sizeOf(900)).toBe("900 B");
     expect(sizeOf(1536)).toBe("1.5 KB");
     expect(plainTime(null)).toBe("an unknown time");
+  });
+
+  it("says what became of the last attempt, with the ledger's reason when it gave one", () => {
+    expect(lastAttemptWords({ state: "rejected", reason: "signature_required" })).toBe(
+      "Last attempt was rejected (signature_required). Nothing was applied. Fix the issue and try again.",
+    );
+    expect(lastAttemptWords({ state: "voided", reason: "" })).toBe("Last attempt was voided. Nothing was applied. Try again when ready.");
+    expect(lastAttemptWords({ state: "expired", reason: "" })).toBe(
+      "Last attempt expired before delivery. Nothing was applied. Try again.",
+    );
   });
 
   it("spots message text that imitates a sender label", () => {

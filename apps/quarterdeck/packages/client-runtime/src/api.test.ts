@@ -343,7 +343,7 @@ describe("the HTTP client", () => {
     expect(await fetched(200, "pending")).toEqual({ outcome: "pending" });
     expect(await fetched(200, "unknown")).toEqual({ outcome: "pending" });
     expect(await fetched(200, "applied")).toEqual({ outcome: "applied" });
-    expect(await fetched(200, "rejected")).toEqual({ outcome: "refused", state: "rejected" });
+    expect(await fetched(200, "rejected")).toEqual({ outcome: "refused", state: "rejected", reason: "" });
     expect(await fetched(503, "unknown")).toEqual({ outcome: "unknown" });
   });
 

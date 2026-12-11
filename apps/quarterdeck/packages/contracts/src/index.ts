@@ -24,6 +24,7 @@ export type AnswerState =
   | "rejected"
   | "unknown"
   | "unverifiable";
+export type RetryableState = "expired" | "voided" | "rejected";
 export type HealthKind = "waiter_down" | "not_delivered" | "delivered_unread" | "quiet";
 
 export interface Ledger {
@@ -182,6 +183,11 @@ export interface Resolution {
   readonly at: string;
 }
 
+export interface LastAttempt {
+  readonly state: RetryableState;
+  readonly reason: string;
+}
+
 export interface Card {
   readonly id: string;
   readonly origin: CardOrigin;
@@ -201,6 +207,7 @@ export interface Card {
   readonly answerState: AnswerState;
   readonly ledgerState: LedgerState;
   readonly resolution: Resolution | null;
+  readonly lastAttempt: LastAttempt | null;
   readonly asOf: string | null;
 }
 
@@ -261,7 +268,7 @@ export type AnswerOutcome =
   | { readonly outcome: "hold_superseded"; readonly currentRev: number | null }
   | { readonly outcome: "ledger_not_current"; readonly ledgerState: LedgerState | null }
   | { readonly outcome: "read_only" }
-  | { readonly outcome: "refused"; readonly state: AnswerState }
+  | { readonly outcome: "refused"; readonly state: RetryableState | "unverifiable"; readonly reason: string }
   | { readonly outcome: "pending" }
   | { readonly outcome: "key_conflict" }
   | { readonly outcome: "step_up_required"; readonly href: string }
@@ -550,6 +557,14 @@ const answerStateFromWire = (value: unknown): AnswerState => {
   return state === "pending" ? "open" : state;
 };
 
+const isRetryable = (value: unknown): value is RetryableState =>
+  value === "expired" || value === "voided" || value === "rejected";
+
+const lastAttemptFromWire = (from: Bag): LastAttempt | null => {
+  const state = from.answerState;
+  return isRetryable(state) ? { state, reason: text(bag(bag(from.answer)?.detail)?.reason) } : null;
+};
+
 const resolutionFromWire = (value: unknown): Resolution | null => {
   const from = bag(value);
   if (from === null) return null;
@@ -567,7 +582,8 @@ const fleetCardFromWire = (value: unknown, projects: ReadonlyMap<string, string>
   const ledgerId = text(origin.ledgerId);
   const epoch = count(from.epoch);
   const askId = text(origin.askId);
-  const answerState = answerStateFromWire(from.answerState);
+  const lastAttempt = lastAttemptFromWire(from);
+  const answerState = lastAttempt === null ? answerStateFromWire(from.answerState) : "open";
   return {
     id,
     origin: {
@@ -597,6 +613,7 @@ const fleetCardFromWire = (value: unknown, projects: ReadonlyMap<string, string>
     answerState,
     ledgerState: oneOf(from.ledgerState, LEDGER_STATES, "syncing"),
     resolution: answerState === "open" ? null : resolutionFromWire(from.answer),
+    lastAttempt,
     asOf: sourceTime(from),
   };
 };
@@ -636,6 +653,7 @@ const seatCardFromWire = (value: unknown): Card | null => {
     answerState,
     ledgerState: "current",
     resolution: answerState === "open" ? null : { by: "", option: "", at: "" },
+    lastAttempt: null,
     asOf: sourceTime(from),
   };
 };
@@ -736,7 +754,7 @@ export const answerFromWire = (status: number, value: unknown): AnswerOutcome =>
   if (state === "already_resolved") return { outcome: "already_resolved", resolution: resolutionFromWire(from) };
   if (state === "superseded") return { outcome: "hold_superseded", currentRev: null };
   if (state === "unknown") return { outcome: "unknown" };
-  return { outcome: "refused", state };
+  return { outcome: "refused", state, reason: text(bag(from.detail)?.reason) };
 };
 
 export const eventFromWire = (name: string, value: unknown): QdEvent | null => {

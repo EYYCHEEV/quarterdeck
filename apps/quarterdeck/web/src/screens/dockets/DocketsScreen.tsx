@@ -1,4 +1,14 @@
-import { askRefusal, cardHeader, cardTime, cardTimeWords, fleetRealm, isArmed, sizeOf, stamp } from "@quarterdeck/client-runtime";
+import {
+  askRefusal,
+  cardHeader,
+  cardTime,
+  cardTimeWords,
+  fleetRealm,
+  isArmed,
+  lastAttemptWords,
+  sizeOf,
+  stamp,
+} from "@quarterdeck/client-runtime";
 import { type Ask, type Card, type ProofItem, RISK_AXES, type RiskRow } from "@quarterdeck/contracts";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -377,6 +387,11 @@ function ActionDeck(props: { readonly card: Card; readonly nextId: string | null
         {refusal === null ? null : (
           <p className="qd-note" data-tone="stop" data-testid="docket-refusal" role="status">
             <b>HOLDS DISABLED</b> · {refusal}
+          </p>
+        )}
+        {card.lastAttempt === null ? null : (
+          <p className="qd-note" data-tone="wait" data-testid="docket-last-attempt" data-state={card.lastAttempt.state} role="status">
+            {lastAttemptWords(card.lastAttempt)}
           </p>
         )}
         {deck.notice === null ? null : (

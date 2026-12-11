@@ -10,6 +10,7 @@ import {
   createHttpClient,
   createWorld,
   EXAMPLE_MEDIA,
+  exampleAsks,
   exampleCards,
   exampleMachines,
   LEDGER_MAIN,
@@ -89,6 +90,68 @@ const wireCard = (card: Card, times: Readonly<Record<string, number>>): Readonly
   ledgerState: card.ledgerState,
   ...times,
 });
+
+interface WireReply {
+  readonly answerState: string;
+  readonly detail: Readonly<Record<string, unknown>>;
+}
+
+const LOCAL_META = { mode: "local", auth: "loopback-cookie", oneWayPolicy: "deterministic-local", machines: [], features: [], preferences: { theme: "dark" } };
+const HOSTED_META = { mode: "hosted", auth: "oidc-cookie", oneWayPolicy: "signed-hosted", machines: [], features: [], preferences: { theme: "dark" } };
+
+const wireLedger = (meta: Readonly<Record<string, unknown>>, card: Card, held: string, replies: ReadonlyArray<WireReply>) => {
+  const sent: Array<Readonly<Record<string, unknown>>> = [];
+  let events: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let answer: Readonly<Record<string, unknown>> | null =
+    held === "pending" ? null : { requestKey: "rk-earlier", commandKind: "card_resolve", answerState: held, detail: {}, at: 1796847000 };
+  const reply = (value: unknown): Response =>
+    new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
+  const fleets = (): Readonly<Record<string, unknown>> => {
+    const answerState = answer === null ? "pending" : answer.answerState;
+    const entry = { cardId: card.id, kind: "fleet", sort: card.sort, askId: card.origin.askRef, ledgerId: card.origin.ledgerId, actionable: true };
+    return {
+      machines: exampleMachines(),
+      asks: exampleAsks().filter((ask) => ask.cardId === card.id),
+      queue: answerState === "applied" || answerState === "already_resolved" ? [] : [entry],
+      cards: [{ ...wireCard(card, {}), answerState, answer }],
+    };
+  };
+  const client = createHttpClient({
+    fetch: async (path, init) => {
+      if (path === "/captain/events") {
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            events = controller;
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }
+      if (init?.method === "POST" && path.endsWith("/answer")) {
+        const body = JSON.parse(String(init.body)) as Readonly<Record<string, unknown>>;
+        const next = replies[sent.length];
+        if (next === undefined) throw new Error("the ledger was asked more often than the test allows");
+        sent.push(body);
+        answer = { requestKey: body.requestKey, commandKind: "card_resolve", ...next, at: 1796847000 };
+        return reply({ requestKey: body.requestKey, ...next });
+      }
+      if (path === "/captain/api/meta") return reply(meta);
+      if (path === "/captain/fleets") return reply(fleets());
+      return reply(path === "/captain/cards" ? { cards: [] } : []);
+    },
+    online: () => true,
+    onOnline: () => () => undefined,
+    later: () => () => undefined,
+    bootstrap: null,
+  });
+  return {
+    client,
+    sent,
+    settle: (answerState: string): void => {
+      answer = { ...answer, answerState };
+      events?.enqueue(new TextEncoder().encode(`event: answer\ndata: ${JSON.stringify({ answerState })}\n\n`));
+    },
+  };
+};
 
 const pause = (ms: number): Promise<void> => {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -583,6 +646,118 @@ it("step-up: an answer that needs a fresh sign-in offers the sign-in page and ke
   expect((await one("docket-notice")).textContent).toMatch(/fresh sign-in is needed.*Nothing was sent/);
   expect(note.value).toBe("Keep this note");
   expect(world.fleets().cards.find((item) => item.id === CARD_RETRY)?.answerState).toBe("open");
+});
+
+const RETRY_PATH = `/queue/${encodeURIComponent(CARD_RETRY)}`;
+const DECISION_CONTROLS = ["docket-option-A", "docket-option-B", "docket-option-C", "docket-option-D", "docket-more-input", "docket-submit"];
+
+const retryCard = (): Card => {
+  const card = exampleCards().find((item) => item.id === CARD_RETRY);
+  if (card === undefined) throw new Error("the fixture has no retry docket");
+  return card;
+};
+
+const leave = (item: Running): void => {
+  running.splice(running.indexOf(item), 1);
+  stop(item);
+};
+
+const standing = async () => {
+  const list = await one("docket-list");
+  return {
+    state: all("docket-row", list).find((row) => row.dataset.cardId === CARD_RETRY)?.dataset.state,
+    answered: (list.textContent ?? "").includes("Answered"),
+    waiting: all("dockets-count").map((count) => count.textContent),
+    controls: DECISION_CONTROLS.filter((testId) => all(testId).length > 0),
+  };
+};
+
+const expectOpenToRetry = async (): Promise<void> => {
+  expect(await standing()).toEqual({ state: "open", answered: false, waiting: ["1"], controls: DECISION_CONTROLS });
+  expect(document.querySelector('[data-testid="docket-row"] [data-tone="moving"], [data-testid="action-deck"] [data-tone="moving"]')).toBeNull();
+  expect(all("docket-resolved")).toEqual([]);
+};
+
+const noteShown = async (): Promise<string> => ((await one("docket-more-input")) as HTMLTextAreaElement).value;
+
+it("refused decision: a rejected answer leaves the docket open with the reason and the note, and a retry under a new request key applies", async () => {
+  const words = "Last attempt was rejected (signature_required). Nothing was applied. Fix the issue and try again.";
+  const ledger = wireLedger(LOCAL_META, retryCard(), "pending", [
+    { answerState: "rejected", detail: { result: "rejected", reason: "signature_required" } },
+    { answerState: "applied", detail: {} },
+  ]);
+  const first = await start(RETRY_PATH, { wrap: () => ledger.client });
+  await userEvent.click(await one("docket-more-input"));
+  await userEvent.keyboard("Use the fixed delay");
+  await userEvent.click(await one("docket-option-B"));
+  await userEvent.click(await one("docket-submit"));
+  const refused = await one("docket-last-attempt");
+  expect([refused.textContent, refused.dataset.tone, refused.dataset.state]).toEqual([words, "wait", "rejected"]);
+  expect(await noteShown()).toBe("Use the fixed delay");
+  leave(first);
+  await start(RETRY_PATH, { wrap: () => ledger.client });
+  expect((await one("docket-last-attempt")).textContent).toBe(words);
+  await expectOpenToRetry();
+  expect(await noteShown()).toBe("Use the fixed delay");
+  await userEvent.click(await one("docket-option-B"));
+  await userEvent.click(await one("docket-submit"));
+  expect((await one("docket-resolved")).dataset.state).toBe("applied");
+  expect(all("docket-last-attempt")).toEqual([]);
+  expect(ledger.sent.map((body) => [body.pick, body.note, body.rev])).toEqual([
+    ["B", "Use the fixed delay", 1],
+    ["B", "Use the fixed delay", 1],
+  ]);
+  expect(new Set(ledger.sent.map((body) => body.requestKey)).size).toBe(2);
+});
+
+it("refused decision in hosted mode: an answer in flight locks the docket, and one the machine voided reopens it for a retry", async () => {
+  const ledger = wireLedger(HOSTED_META, retryCard(), "pending", [
+    { answerState: "unknown", detail: {} },
+    { answerState: "applied", detail: {} },
+  ]);
+  await start(RETRY_PATH, { wrap: () => ledger.client });
+  await userEvent.click(await one("docket-more-input"));
+  await userEvent.keyboard("Keep the soak short");
+  await userEvent.click(await one("docket-option-A"));
+  await userEvent.click(await one("docket-submit"));
+  expect((await one("docket-resolved")).dataset.state).toBe("unknown");
+  expect(await standing()).toEqual({ state: "unknown", answered: true, waiting: [], controls: [] });
+  ledger.settle("voided");
+  expect((await one("docket-last-attempt")).textContent).toBe("Last attempt was voided. Nothing was applied. Try again when ready.");
+  await expectOpenToRetry();
+  expect(all("docket-notice")).toEqual([]);
+  expect(await noteShown()).toBe("Keep the soak short");
+  await userEvent.click(await one("docket-option-A"));
+  await userEvent.click(await one("docket-submit"));
+  expect((await one("docket-resolved")).dataset.state).toBe("applied");
+  expect(ledger.sent.map((body) => [body.pick, body.note])).toEqual([
+    ["A", "Keep the soak short"],
+    ["A", "Keep the soak short"],
+  ]);
+  expect(new Set(ledger.sent.map((body) => body.requestKey)).size).toBe(2);
+});
+
+it("loaded dockets: an attempt that did not apply is open to a retry, and a settled or unclear answer offers no decision controls", async () => {
+  const refused = {
+    rejected: "Last attempt was rejected. Nothing was applied. Fix the issue and try again.",
+    voided: "Last attempt was voided. Nothing was applied. Try again when ready.",
+    expired: "Last attempt expired before delivery. Nothing was applied. Try again.",
+  };
+  for (const [held, words] of Object.entries(refused)) {
+    const ledger = wireLedger(HOSTED_META, retryCard(), held, []);
+    const item = await start(RETRY_PATH, { wrap: () => ledger.client });
+    expect((await one("docket-last-attempt")).textContent).toBe(words);
+    await expectOpenToRetry();
+    leave(item);
+  }
+  for (const held of ["applied", "already_resolved", "unknown", "unverifiable"]) {
+    const ledger = wireLedger(HOSTED_META, retryCard(), held, []);
+    const item = await start(RETRY_PATH, { wrap: () => ledger.client });
+    expect((await one("docket-resolved")).dataset.state).toBe(held);
+    expect(await standing()).toEqual({ state: held, answered: true, waiting: [], controls: [] });
+    expect(all("docket-last-attempt")).toEqual([]);
+    leave(item);
+  }
 });
 
 it("rank: a normal ask can be raised to first and lowered to later, and an offline ledger says why it cannot move", async () => {

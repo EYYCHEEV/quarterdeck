@@ -1,3 +1,4 @@
+import { fleetsFromWire } from "@quarterdeck/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { exampleAsks, exampleCards } from "./fixture.ts";
@@ -33,5 +34,22 @@ describe("the queue order", () => {
     const answered = cards.map((card, index) => (index === 0 ? { ...card, answerState: "applied" as const } : card));
     expect(waitingOnCaptain(queue, answered)).toBe(2);
     expect(waitingOnCaptain([], cards)).toBe(0);
+  });
+
+  it("keeps a docket waiting after an attempt that did not apply, and never one that is settled or unclear", () => {
+    const states = ["rejected", "voided", "expired", "applied", "already_resolved", "unknown", "unverifiable"];
+    const fleets = fleetsFromWire(
+      {
+        queue: states.map((state) => ({ cardId: `fleet:l1:3:${state}`, kind: "fleet", actionable: true })),
+        cards: states.map((state) => ({ id: `fleet:l1:3:${state}`, origin: {}, ledgerState: "current", answerState: state })),
+      },
+      null,
+    );
+    const open = fleets.cards.filter((card) => card.answerState === "open");
+    const closed = fleets.cards.filter((card) => card.answerState !== "open");
+    expect(open.map((card) => card.lastAttempt?.state)).toEqual(["rejected", "voided", "expired"]);
+    expect(closed.map((card) => card.answerState)).toEqual(["applied", "already_resolved", "unknown", "unverifiable"]);
+    expect(waitingOnCaptain(fleets.queue, fleets.cards)).toBe(3);
+    expect(waitingOnCaptain(fleets.queue, closed)).toBe(0);
   });
 });

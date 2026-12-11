@@ -258,8 +258,39 @@ describe("reading home-api/2 replies", () => {
     expect(answerFromWire(409, { error: "key_conflict" })).toEqual({ outcome: "key_conflict" });
     expect(answerFromWire(200, { answerState: "pending" })).toEqual({ outcome: "pending" });
     expect(answerFromWire(200, { answerState: "unknown" })).toEqual({ outcome: "unknown" });
-    expect(answerFromWire(200, { answerState: "voided" })).toEqual({ outcome: "refused", state: "voided" });
+    expect(answerFromWire(200, { answerState: "voided" })).toEqual({ outcome: "refused", state: "voided", reason: "" });
+    expect(answerFromWire(200, { answerState: "rejected", detail: { result: "rejected", reason: "signature_required" } })).toEqual({
+      outcome: "refused",
+      state: "rejected",
+      reason: "signature_required",
+    });
     expect(answerFromWire(200, null)).toEqual({ outcome: "unknown" });
+  });
+
+  it("keeps a fleet card open after an attempt that did not apply and says why, and leaves a withdrawn seat card closed", () => {
+    const fleets = fleetsFromWire(
+      {
+        cards: [
+          {
+            id: "fleet:l1:3:c1",
+            origin: {},
+            answerState: "rejected",
+            answer: { answerState: "rejected", detail: { result: "rejected", reason: "signature_required" }, at: 1796847000 },
+          },
+          { id: "fleet:l1:3:c2", origin: {}, answerState: "voided", answer: { answerState: "voided", detail: {}, at: 1796847000 } },
+          { id: "fleet:l1:3:c3", origin: {}, answerState: "expired" },
+          { id: "fleet:l1:3:c4", origin: {}, answerState: "unverifiable", answer: { detail: { reason: "owner_fenced" }, at: 1796847000 } },
+        ],
+      },
+      { cards: [{ id: "card-7", seatId: "bot-a", answerState: "voided" }] },
+    );
+    expect(fleets.cards.map((card) => [card.answerState, card.lastAttempt, card.resolution === null])).toEqual([
+      ["open", { state: "rejected", reason: "signature_required" }, true],
+      ["open", { state: "voided", reason: "" }, true],
+      ["open", { state: "expired", reason: "" }, true],
+      ["unverifiable", null, false],
+      ["voided", null, false],
+    ]);
   });
 
   it("keeps the revision of a hosted seat card, the Unix time of a recorded answer, and an upload reply", () => {

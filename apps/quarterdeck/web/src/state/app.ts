@@ -405,8 +405,10 @@ export const createApp = (options: AppOptions): App => {
     const deck = get().deck;
     const card = deck === null ? undefined : cards.find((item) => item.id === deck.cardId);
     if (deck === null || card === undefined) return;
-    const step = reduceDeck(deck.state, { t: "rev", rev: card.rev });
-    if (step.state !== deck.state) set({ deck: { ...deck, state: step.state } });
+    const state = reduceDeck(deck.state, { t: "rev", rev: card.rev }).state;
+    const closed = card.answerState !== "open";
+    if (state === deck.state && !(closed && deck.notice !== null)) return;
+    set({ deck: { ...deck, state, notice: closed ? null : deck.notice, stepUp: closed ? null : deck.stepUp } });
   };
 
   const noteLedgers = (before: ReadonlyArray<Card>, cards: ReadonlyArray<Card>): void => {
@@ -739,11 +741,12 @@ export const createApp = (options: AppOptions): App => {
           ...card,
           answerState: "applied",
           resolution: { by: "web", option: optionKey, at: new Date().toISOString() },
+          lastAttempt: null,
         });
         settle(null);
         return;
       case "already_resolved":
-        putCard({ ...card, answerState: "already_resolved", resolution: outcome.resolution });
+        putCard({ ...card, answerState: "already_resolved", resolution: outcome.resolution, lastAttempt: null });
         settle(null);
         return;
       case "hold_superseded": {
@@ -761,7 +764,12 @@ export const createApp = (options: AppOptions): App => {
         settle("One-way holds are read-only here. Confirm at the machine. No approval sent.");
         return;
       case "refused":
-        settle(`The ledger answered ${outcome.state.replace("_", " ")}. Nothing was applied. Your note is kept.`);
+        if (card.origin.kind === "seat" || outcome.state === "unverifiable") {
+          settle(`The ledger answered ${outcome.state}. Nothing was applied. Your note is kept.`);
+          return;
+        }
+        putCard({ ...card, lastAttempt: { state: outcome.state, reason: outcome.reason } });
+        settle(null);
         return;
       case "pending":
         settle("Sent. The machine has not confirmed it yet. This docket updates when it does. Do not send it again.");

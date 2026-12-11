@@ -283,6 +283,7 @@ export const exampleCards = (): ReadonlyArray<Card> => [
     answerState: "open",
     ledgerState: "current",
     resolution: null,
+    lastAttempt: null,
     asOf: at(0),
   },
   {
@@ -317,6 +318,7 @@ export const exampleCards = (): ReadonlyArray<Card> => [
     answerState: "open",
     ledgerState: "current",
     resolution: null,
+    lastAttempt: null,
     asOf: at(-4),
   },
   {
@@ -351,6 +353,7 @@ export const exampleCards = (): ReadonlyArray<Card> => [
     answerState: "open",
     ledgerState: "current",
     resolution: null,
+    lastAttempt: null,
     asOf: at(-9),
   },
   {
@@ -383,6 +386,7 @@ export const exampleCards = (): ReadonlyArray<Card> => [
     answerState: "open",
     ledgerState: "offline",
     resolution: null,
+    lastAttempt: null,
     asOf: at(-22),
   },
 ];
