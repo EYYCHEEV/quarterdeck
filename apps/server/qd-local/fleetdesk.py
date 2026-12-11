@@ -320,7 +320,7 @@ class FleetDesk:
         with self._commands:
             fleet = FLEET_CARD.fullmatch(card_id)
             if fleet is not None:
-                return self._answer_fleet(fleet, request_key, asked)
+                return self._answer_fleet(fleet, request_key, asked, note)
             if SEAT_CARD.fullmatch(card_id) is None:
                 raise RefusedError(404, "not_found")
             return self._answer_seat(card_id, request_key, asked, note)
@@ -414,7 +414,7 @@ class FleetDesk:
         )
         return answer
 
-    def _answer_fleet(self, fleet: re.Match[str], request_key: str, asked: Json) -> Json:
+    def _answer_fleet(self, fleet: re.Match[str], request_key: str, asked: Json, note: str) -> Json:
         card_id, ledger_id, raw_card_id = fleet.group(0), fleet.group(1), fleet.group(3)
         stored = self._store.card(card_id)
         unsettled: Card | None = None
@@ -470,6 +470,7 @@ class FleetDesk:
             "expected_offer_hash": asked["offerHash"],
             "local_hold_token": token,
             "option_key": asked["pick"],
+            "note": note,
             "note_sha256": asked["noteSha256"],
             "request_key": request_key,
         }

@@ -106,6 +106,7 @@ class Seat:
     offered: set[str] = field(default_factory=set)
     holder: int | None = None
     down_since: int | None = None
+    watched_down: int | None = None
     lock_symlink: bool = False
     draft: str | None = None
     pty_writes: int = 0
@@ -412,6 +413,7 @@ class ReferenceTarget:
             "settings_put": self._settings_put,
             "clock_advance": self._clock_advance,
             "machine_link": self._machine_link,
+            "watchdog_tick": self._watchdog_tick,
             "ui": self._ui,
         }
         self._ui_actions: dict[str, Callable[[Device, Op], Reply]] = {
@@ -428,6 +430,7 @@ class ReferenceTarget:
             "open_chat": self._ui_open_chat,
             "select_messages": self._ui_select_messages,
             "copy_selection": self._ui_copy_selection,
+            "copy_recovery": self._ui_copy_recovery,
             "render_message": self._ui_render_message,
             "theme_controls": self._ui_theme_controls,
             "open_proof": self._ui_open_proof,
@@ -979,6 +982,8 @@ class ReferenceTarget:
         for seat in self._seats.values():
             last = seat.messages[-1] if seat.messages else None
             alerts = self._alerts(seat)
+            if seat.watched_down is not None:
+                alerts = {**alerts, "waiterDown": {"since": iso(seat.watched_down)}}
             marks = [(m.msg_id, m.delivered_at, m.read_at, m.answered) for m in seat.messages]
             rows.append(
                 {
@@ -1199,6 +1204,15 @@ class ReferenceTarget:
         if seat.holder is not None:
             seat.holder, seat.down_since = None, self._clock
         return Reply(200, "killed")
+
+    def _watchdog_tick(self, op: Op) -> Reply:
+        fleet = need_id(op, "fleet")
+        commanders = [ledger.commander_seat for ledger in self._ledgers.values() if ledger.fleet == fleet]
+        seat = self._seats.get(commanders[0]) if commanders else None
+        if seat is None:
+            raise not_found()
+        seat.watched_down = seat.down_since if seat.holder is None else None
+        return Reply(200, "ticked", {"commander_waiter": "up" if seat.watched_down is None else "down"})
 
     def _unoffered(self, seat: Seat) -> list[Message]:
         return [m for m in seat.messages if m.msg_id in seat.spool and m.msg_id not in seat.offered]
@@ -2059,6 +2073,12 @@ class ReferenceTarget:
         blocks = [f"{m.sender} \u00b7 {clock_label(m.sent_at)}\n{m.text}" for m in picked]
         clipboard = picked[0].text if len(picked) == 1 else "\n\n".join(blocks)
         return Reply(200, "copied", {"clipboard": clipboard, "count": len(picked)})
+
+    def _ui_copy_recovery(self, _device: Device, op: Op) -> Reply:
+        seat = self._seat(op)
+        if seat.watched_down is None:
+            raise RefusalError(404, "no_recovery_control")
+        return Reply(200, "copied", {"clipboard": f"qd seat arm --seat {seat.seat_id}", "confirmation": "Copied"})
 
     def _ui_render_message(self, _device: Device, op: Op) -> Reply:
         text = need_text(op, "text", vc.CHAT_LIMIT)

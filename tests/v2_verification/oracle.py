@@ -54,6 +54,7 @@ PLAIN_OPS = (
     "settings_get",
     "settings_put",
     "clock_advance",
+    "watchdog_tick",
     "ui",
     "race",
     "uplink_deliver",

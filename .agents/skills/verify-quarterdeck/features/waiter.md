@@ -14,7 +14,7 @@
 
 ## How to get to it (user POV)
 
-The agent starts `qd seat arm` as a background task once per turn, told to by the `PreInvocation` reminder or by the `Stop` hook's `{"decision":"continue","reason":"Start background qd seat arm once before idling."}`. A person looks at `qd seat status`.
+The agent starts `qd seat arm` as a background task once per turn, first, before it composes or sends a reply. The `PreInvocation` reminder tells it to, or the `Stop` hook's `{"decision":"continue","reason":"Start background qd seat arm once before idling."}`. A person looks at `qd seat status`.
 
 ## Driving it with the `qd` command
 

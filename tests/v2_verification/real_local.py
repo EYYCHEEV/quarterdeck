@@ -18,7 +18,7 @@ import zlib
 from collections.abc import Callable, Mapping
 
 import verification_contract as vc
-from real_fleet import FLEETS, SfleetHome, SfleetRefusedError
+from real_fleet import COMMANDERS, FLEETS, SfleetHome, SfleetRefusedError
 from real_seat import SeatRuntime
 from verification_contract import JSON, Op, Reply
 
@@ -38,6 +38,7 @@ PLAIN_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
 WORD = re.compile(r"[a-z_]{1,60}")
 SETTLED_WORDS = {"hold_superseded": 409, "already_resolved": 409, "key_conflict": 409, "expired": 410, "voided": 410}
 BAD_WORDS = ("unknown_op", "command_mismatch", "command_kind_mismatch", "note_hash_mismatch")
+MORE_INPUT = "Use the staging bucket first.\nDo not touch prod \u2713"
 SEAT_STATUS = {
     "attachment": 422,
     "quote": 422,
@@ -168,6 +169,7 @@ class LocalStack:
             "media_put": self._media_put,
             "media_probe": self._media_probe,
             "clock_advance": self._clock_advance,
+            "watchdog_tick": self._watchdog_tick,
         }
 
     def reset(self, seed: int) -> None:
@@ -646,6 +648,17 @@ class LocalStack:
         self._settle()
         return Reply(200, "clock", {"now": int(time.time())})
 
+    def _watchdog_tick(self, op: Op) -> Reply:
+        fleet = op.get("fleet")
+        if not isinstance(fleet, str) or fleet not in FLEETS:
+            return refused(404, "not_found", "no such fleet")
+        seat_dir = self._seats().seat_dir(COMMANDERS[fleet])
+        seen = None if seat_dir is None else self._home().watch(fleet, seat_dir)
+        if seen is None:
+            return refused(409, "not_watched", "the sfleet watchdog tick did not report the commander's waiter")
+        self._settle()
+        return Reply(200, "ticked", {"commander_waiter": seen})
+
 
 class SelfCheck:
     def __init__(self, stack: LocalStack) -> None:
@@ -671,12 +684,14 @@ class SelfCheck:
                 return vc.as_dict(card)
         return {}
 
-    def answer(self, card: Mapping[str, JSON], key: str) -> tuple[int, dict[str, JSON]]:
+    def answer(
+        self, card: Mapping[str, JSON], key: str, pick: str = "A", note: str = ""
+    ) -> tuple[int, dict[str, JSON]]:
         body: dict[str, JSON] = {
             "rev": card.get("rev"),
             "offerHash": card.get("offerHash"),
-            "pick": "A",
-            "note": "",
+            "pick": pick,
+            "note": note,
             "requestKey": key,
         }
         return self.call("POST", f"/captain/cards/{card.get('id')}/answer", body)
@@ -693,7 +708,7 @@ class SelfCheck:
         status, fleets = self.call("GET", "/captain/fleets")
         cards = [vc.as_str(vc.as_dict(card).get("id")) for card in vc.as_list(fleets.get("cards"))]
         self.note("fleets", status == 200 and len(cards) == len(set(cards)) == 3, [status, vc.jlist(cards)])
-        status, applied = self.answer(self.card("a43"), "self-check-a43")
+        status, applied = self.answer(self.card("a43"), "self-check-a43", note=MORE_INPUT)
         by = [vc.as_dict(row).get("by") for row in vc.as_list(vc.dig(self.stack.observe(), "local", "decisions"))]
         self.note("answer_a43", (status, applied.get("answerState"), by) == (200, "applied", ["web"]), [applied, by])
         stale = self.card("a42")
@@ -808,6 +823,17 @@ class SelfCheck:
             [base, status, page, served.get("content-type")],
         )
 
+    def more_input(self) -> None:
+        status, revised = self.answer(self.card("a42"), "self-check-a42-revise", pick="B", note=MORE_INPUT)
+        kept = self.stack._home().notes("main")
+        self.note(
+            "more_input_note_in_ledger",
+            (status, revised.get("answerState")) == (200, "applied")
+            and ["a43", "hold_resolved", MORE_INPUT] in kept
+            and ["a42", "plan_revision_requested", MORE_INPUT] in kept,
+            [status, revised, vc.jlist([vc.jlist(row) for row in kept])],
+        )
+
 
 def self_check() -> int:
     stack = LocalStack()
@@ -824,6 +850,7 @@ def self_check() -> int:
         check.chat()
         check.proof()
         check.browser()
+        check.more_input()
     finally:
         stack.close()
     summary["checks"] = check.held

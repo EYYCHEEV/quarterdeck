@@ -145,6 +145,7 @@ The seat runtime is a script made of real product commands. It is not an agent i
 - `runtime_turn` runs the hooks the way the `agy` hook pack does and writes the offered rows to a transcript file. No model reads them. `read` and `done` are what the seat journal records.
 - A draft is text the script holds. `pty_writes` is always 0, because there is no terminal. The three draft and terminal checks of story 10 prove the script, not a pane.
 - A seat health alert comes from `qd seat status`: `waiter_down` with the `recovery` command it names.
+- `watchdog_tick` runs the real `sfleet up <fleet> --tick` against the seat folder of that fleet's commander, named in `SFLEET_COMMANDER_SEAT_DIR`, with `SFLEET_WAITER_DOWN_DEBOUNCE_SECONDS=0` so one tick is enough to report a let-go lock. It ticks until the projection shows what the tick saw, five times at most. That is what puts `waiterDown` on the commander's chat row and on its ledger; no other step runs the watchdog, so the fleet reports `unconfirmed` until this step.
 - On the hosted home a refused bot mail gets no answer on the wire: the home leaves it out of the thread. `seat_reply` then asks the product's own rule, `cards.bot_chat_refusal`, why, and reports 413 `too_large` or 400 `bad_request`; any other missing mail is 403 `forbidden`.
 
 The Captain's client reads a file through the realm that holds it. The wire client does the same: it remembers the realm of each file from the step that stored it (`seat:<id>` for a seat's upload, `fleet:<ledger>` for a fetched proof or a machine's upload) and names it on `media_get`, on the attachment look-up and in the browser probe. A verified download also asks for `download=1`, because an HTML file shown inline is served with its refresh tags renamed.
@@ -158,7 +159,7 @@ What the real stacks cannot stage, and where they differ from the reference cont
 A step the stack cannot perform is never faked.
 
 The browser and the wire client sign in as two Captain sessions. A home keeps only the newest eight CSRF words of a session, so one shared session would make the suite's own reads spend the page's word.
-`test_real_target.py` runs all 11 stories on both homes in Chromium and WebKit when the two needs above are met, and names every story as passing or blocked. All 11 pass on the hosted home. On the local home 10 pass and story 7 is blocked, because it needs two machines.
+`test_real_target.py` runs all 11 stories on both homes in Chromium and WebKit when the two needs above are met, and names every story as passing or blocked. All 11 pass on the hosted home. On the local home 10 pass and story 7 is blocked, because it needs two machines. It also runs `real_local.py --self-check`, which answers the `needs_human` card `a43` and the `revise_plan` option of `a42` with a "More input" note and reads both notes back from the `hold_resolved` and `plan_revision_requested` events in the fleet's `ledger.db`.
 
 ## Running against a real deployment
 
@@ -221,7 +222,7 @@ A seat's realm is `seat:<seat>`, a fleet's is `fleet:<ledgerId>`, and the Captai
 
 ### The control plane
 
-The control steps change things a remote client cannot change: the clock, a machine link, a waiter process, files in a spool, a card revision, a captured uplink command. They are `uplink_capture`, `waiter_arm`, `waiter_kill`, `waiter_wake`, `runtime_turn`, `seat_spool_drop`, `fs_symlink`, `spool_drop`, `card_rotate`, `clock_advance`, `machine_link`, and `ui` when no browser is given.
+The control steps change things a remote client cannot change: the clock, a machine link, a waiter process, the fleet watchdog, files in a spool, a card revision, a captured uplink command. They are `uplink_capture`, `waiter_arm`, `waiter_kill`, `waiter_wake`, `runtime_turn`, `seat_spool_drop`, `fs_symlink`, `spool_drop`, `card_rotate`, `clock_advance`, `watchdog_tick`, `machine_link`, and `ui` when no browser is given.
 
 `WireTarget(config, control=...)` takes any object with `reset(seed)`, `apply(op)`, `observe()` and `close()`. `apply` returns `None` for a step it does not own, so the step goes on to its HTTP route. A real stack supplies its own control plane; it may also own `sock_call`, `seat_reply`, `media_put` and `media_probe` when the stack has no route for them.
 With `control_token` in the config and no `control` argument, the steps go to `POST /__verify/op`, with `/__verify/reset` and `/__verify/observe`. Only the reference server offers these routes.
@@ -234,14 +235,14 @@ Without a control plane every control step is `unsupported`, so the stories that
 
 ## Browser path
 
-`--browser chromium` or `--browser webkit` makes `user_stories.py` perform the `ui` steps of stories 1, 2, 4, 6, 8, 9 and 11 in a real browser. The probe measures the rendered page: column count, touch target size, note field font size, change bar width, iframe attributes, the Web Crypto digest of a download, and whether a proof ran a script or called out.
+`--browser chromium` or `--browser webkit` makes `user_stories.py` perform the `ui` steps of stories 1, 2, 4, 5, 6, 8, 9 and 11 in a real browser. The probe measures the rendered page: column count, touch target size, note field font size, change bar width, iframe attributes, the Web Crypto digest of a download, what a copy control put on the clipboard, and whether a proof ran a script or called out.
 
 `ui_contract.json` names the routes, selectors and attributes the probe uses. It is written against the real app (Component 6). Change that file, not the probe, when the app's markup differs.
 The app is one page on the routes `/queue`, `/queue/{card id}`, `/projects`, `/chat/{seat}` and `/settings`. A card id is percent-encoded in the route.
 The docket is `docket-detail` with `data-card-id` and `data-rev`. Its controls are `docket-option-A` to `docket-option-D` (`aria-pressed` when chosen), `docket-submit` (`data-armed` while a one-way choice is armed) and `docket-more-input`. `docket-refusal`, `docket-notice`, `docket-armed` and `docket-resolved` carry the refusal, the conflict note, the one-way warning and the outcome. Each `what-changed` line has `data-changed`.
-The chat is `chat` with `msg-row` rows (`data-id`, `data-sender`), `receipt`, `quote-ref`, `attachment-image`, `attachment-file`, `sender-like`, the row tools `msg-action-reply`, `msg-action-copy`, `msg-action-forward` and `msg-action-select`, the selection bar `bulk-count`, `bulk-copy`, `bulk-forward` and `bulk-clear`, and `composer-input` with `composer-send`. The theme controls are `open-settings` and `theme-option-light`, `theme-option-dark` and `theme-option-system`.
+The chat is `chat` with `msg-row` rows (`data-id`, `data-sender`), `receipt`, `quote-ref`, `attachment-image`, `attachment-file`, `sender-like`, the row tools `msg-action-reply`, `msg-action-copy`, `msg-action-forward` and `msg-action-select`, the selection bar `bulk-count`, `bulk-copy`, `bulk-forward` and `bulk-clear`, the alert `seat-health` with `copy-recovery-command` inside it while the seat's waiter is down, and `composer-input` with `composer-send`. The theme controls are `open-settings` and `theme-option-light`, `theme-option-dark` and `theme-option-system`.
 
-The `ui` steps are `open_docket`, `leave_docket`, `enter_docket`, `type_draft`, `choose`, `tap_primary`, `refresh`, `idle`, `hold_reads`, `scroll`, `open_chat`, `select_messages`, `copy_selection`, `theme_controls`, `open_proof` and `verify_download`.
+The `ui` steps are `open_docket`, `leave_docket`, `enter_docket`, `type_draft`, `choose`, `tap_primary`, `refresh`, `idle`, `hold_reads`, `scroll`, `open_chat`, `select_messages`, `copy_selection`, `copy_recovery`, `theme_controls`, `open_proof` and `verify_download`.
 `open_docket` loads the page afresh. `leave_docket` and `enter_docket` move inside the app, which is what marks a revision as viewed. `refresh` waits for the page to show a change the home made; it never reloads. `idle` waits real seconds, for the 5 second one-way window.
 
 Story 9 opens the one-way docket, leaves and comes back, so the revision is viewed and no line carries a change bar. It types a note, picks A and taps once to arm. `hold_reads` then parks the page's own reads of `/captain/fleets`, the card moves to a new revision, and the second tap sends the old one. The home answers 409 `hold_superseded`. The probe lets the reads go and checks the replacement card: the new revision, a 2 px bar on its lines, no choice, no arming, and the note still in `docket-more-input`.
@@ -250,6 +251,8 @@ A change bar is the left border of a line whose `data-changed` is `true`. The ap
 Story 8 runs at three sizes: 1440x900, 768x1024 and 390x844. At each size the probe opens every view in `main_views` and counts theme controls outside Settings. A control counts when its `data-testid` matches `theme_control.testids`, or when it is a button, switch or checkbox whose accessible name matches `theme_control.name`. A header button with only an `aria-label` is found this way. The probe then opens Settings with `open-settings` and reads the theme options.
 
 Story 11 uploads a proof whose script sets `window.__pwned`, marks the page with `data-pwned`, calls another host and carries a meta refresh. A seat attaches it to a chat message, and the probe opens it from that message, as the Captain would. The probe counts a dialog, either mark, every request and navigation of the proof frame after its first load, and a page that left the chat. A request that the proof's own policy blocked is not counted. While the proof is open the probe aborts every request the frame makes to another origin, so a proof that calls out is counted and reaches nobody. It also reads the app page's `Content-Security-Policy`: frames must be limited to `'self'` by `frame-src`, or by `child-src` or `default-src` when `frame-src` is absent.
+
+Story 5 kills the waiter of `bot-a`, the commander of fleet `main`, lets the fleet watchdog tick, opens that chat afresh and clicks `copy-recovery-command` on the "Waiter down" alert. The clipboard must hold exactly the command `qd seat status` names, `qd seat arm --seat bot-a`, and the button must then read "Copied". The probe replaces `navigator.clipboard.writeText` with a recorder before the page loads, so it reads what the page wrote in either browser.
 
 Story 6 picks an option while the machine is online and only then takes it offline, so a disabled primary action is the offline guard at work and not an empty choice.
 

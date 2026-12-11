@@ -843,6 +843,7 @@ class HostedStack:
             "spool_drop": self._spool_drop,
             "card_rotate": self._card_rotate,
             "clock_advance": self._clock_advance,
+            "watchdog_tick": self._watchdog_tick,
             "machine_link": self._machine_link,
             "seat_reply": self._seat_reply,
         }
@@ -965,6 +966,17 @@ class HostedStack:
         with self._refresh:
             run.updates.check_once()
         return Reply(200, "clock", {"now": int(self._clock())})
+
+    def _watchdog_tick(self, run: Run, op: Op) -> Reply:
+        fleet = need_text(op, "fleet")
+        if fleet not in real_fleet.FLEETS:
+            raise RefusedError(404, "not_found")
+        seat_dir = run.seats.seat_dir(real_fleet.COMMANDERS[fleet])
+        seen = None if seat_dir is None else run.home.watch(fleet, seat_dir)
+        if seen is None:
+            raise RefusedError(409, "not_watched")
+        run.links.sync()
+        return Reply(200, "ticked", {"commander_waiter": seen})
 
     def _machine_link(self, run: Run, op: Op) -> Reply:
         uid, state = op.get("machine_uid"), op.get("state")

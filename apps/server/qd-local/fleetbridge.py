@@ -476,6 +476,14 @@ def _plain(value: object) -> str | int | None:
     return value
 
 
+def _reason(reply: Json) -> Json:
+    detail = reply.get("detail")
+    reason = detail.get("reason") if isinstance(detail, dict) else None
+    if isinstance(reason, str) and RESULT_WORD.fullmatch(reason) is not None:
+        return {"reason": reason}
+    return {}
+
+
 def outcome_of(reply: Json) -> Outcome:
     result = reply.get("result")
     if result in ("applied", "expired", "voided"):
@@ -489,8 +497,8 @@ def outcome_of(reply: Json) -> Outcome:
     if result == "key_conflict":
         return Outcome("rejected", {"result": "key_conflict"}, conflict=True)
     if isinstance(result, str) and RESULT_WORD.fullmatch(result) is not None:
-        return Outcome("rejected", {"result": result})
-    return Outcome("rejected", {})
+        return Outcome("rejected", {"result": result, **_reason(reply)})
+    return Outcome("rejected", _reason(reply))
 
 
 def command(transport: Transport, fleet_dir: Path, request: Json) -> Outcome:

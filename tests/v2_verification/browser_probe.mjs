@@ -510,6 +510,38 @@ async function copySelection(op) {
   return answer(200, "copied", { clipboard, count: await selectionCount(page) });
 }
 
+async function copyRecovery(op) {
+  const { page } = await device(op);
+  if (!(await showChat(page, op))) {
+    return answer(404, "unknown_seat");
+  }
+  const control = page.locator(selectors.copy_recovery);
+  const shown = await control
+    .waitFor({ state: "visible", timeout: refreshMs })
+    .then(() => true)
+    .catch(() => false);
+  if (!shown) {
+    return answer(404, "no_recovery_control", { banner: (await readChat(page)).banner });
+  }
+  const label = ((await control.textContent()) ?? "").trim();
+  await page.evaluate(() => {
+    window.qdCopied = null;
+  });
+  await control.click();
+  const deadline = Date.now() + calmMs;
+  let clipboard = null;
+  let confirmation = label;
+  while (Date.now() < deadline && (typeof clipboard !== "string" || confirmation === label)) {
+    await page.waitForTimeout(25);
+    clipboard = await page.evaluate(() => window.qdCopied);
+    confirmation = ((await control.textContent()) ?? "").trim();
+  }
+  if (typeof clipboard !== "string") {
+    return answer(409, "nothing_copied", { label });
+  }
+  return answer(200, "copied", { clipboard, label, confirmation });
+}
+
 async function standaloneThemeControls(page) {
   const named = new RegExp(contract.theme_control.name, "i");
   let found = page.locator(contract.theme_control.testids);
@@ -667,6 +699,7 @@ const actions = {
   open_chat: openChat,
   select_messages: selectMessages,
   copy_selection: copySelection,
+  copy_recovery: copyRecovery,
   theme_controls: themeControls,
   open_proof: openProof,
   verify_download: verifyDownload,

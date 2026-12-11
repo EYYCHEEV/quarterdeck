@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 import agent_fuzzer
+import real_local
 import real_target
 import test_browser_surface as lane
 import user_stories
@@ -154,6 +155,16 @@ class HostedWebKitTest(RealLane):
 
 
 del RealLane
+
+
+@unittest.skipUnless(READY, NEEDS_REAL)
+class LocalSelfCheckTest(unittest.TestCase):
+    def test_a_more_input_note_reaches_the_real_fleet_ledger_word_for_word(self) -> None:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+            code = real_local.self_check()
+        checks = vc.as_dict(vc.as_dict(json.loads(printed.getvalue())).get("checks"))
+        self.assertEqual((code, checks.get("more_input_note_in_ledger")), (0, True), checks)
 
 
 @unittest.skipUnless(ready("chromium"), NEEDS_REAL)

@@ -104,6 +104,7 @@
     "spool_drop",
     "card_rotate",
     "clock_advance",
+    "watchdog_tick",
     "machine_link",
     "ui"
   ]

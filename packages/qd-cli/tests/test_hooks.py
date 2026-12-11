@@ -332,6 +332,11 @@ class PreInvocationTest(HookCase):
         world = self.world
         world.session_start()
         self.assertEqual(injected(world.pre()), [ARM_REMINDER])
+        self.assertEqual(
+            ARM_REMINDER,
+            "Quarterdeck seat waiter is not armed. First, before you compose or send any reply, "
+            "start `qd seat arm` as a background task once in this turn.",
+        )
         self.assertEqual(injected(world.pre(inv=1)), [])
         world.stop()
         self.arm()

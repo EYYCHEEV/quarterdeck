@@ -16,6 +16,21 @@ The Local mode home store for Quarterdeck. It serves the same Captain API as the
 - `--bundle DIR` serves the built web app from `DIR`. Without it `/` answers 404.
 - `--read-only-decisions` refuses `one_way` card options in the browser. Answer those in a terminal.
 
+## Fleet writes need a registered bridge
+
+qd-local answers a fleet Decision Card, edits a rank and settles an unsure answer over the fleet's own socket. sfleet takes those writes only from the process it has pinned as the fleet's bridge, which it stamps `web`. A `qd-local` started on its own (a service, a Herdr pane, a background job) is not pinned, so every fleet write comes back `rejected`.
+
+Pin the running server once for each fleet. Start `serve` first, then run this from an ssh or console login, not from a pane, a pipe or a script:
+
+```sh
+sfleet ops bridge-register <fleet>
+```
+
+- It reads the process id from `server.json` in `~/.quarterdeck/local`. For another home folder, set `QD_LOCAL_DIR` to it or pass `--pid`.
+- The pin names one process. Run the command again after `qd-local` restarts.
+- A refused write is answered 200 with `answerState` `rejected`, and `detail.reason` holds the word sfleet gave: `actor_refused` when this server is not the pinned bridge, `signature_required` when the fleet has a Hosted command key (`command-keys.json`) and takes only signed writes. Nothing else from the socket reply is copied.
+- The note typed under "More input" goes to the fleet word for word as `note`, beside its `note_sha256`.
+
 ## What is in the home folder
 
 | Path | What it is |

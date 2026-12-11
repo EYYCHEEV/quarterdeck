@@ -370,6 +370,7 @@ class AnswerTest(DeskCase):
                     "expected_offer_hash": self.card["offer_hash"],
                     "local_hold_token": TOKEN,
                     "option_key": "A",
+                    "note": "ship it",
                     "note_sha256": hashlib.sha256(b"ship it").hexdigest(),
                     "request_key": KEY,
                 }
@@ -391,6 +392,33 @@ class AnswerTest(DeskCase):
         self._answer()
         self.assertIsNone(self.home.transport.calls[0]["local_hold_token"])
         self.assertIn("local_hold_token", self.home.transport.calls[0])
+
+    def test_the_more_input_note_reaches_the_fleet_socket_word_for_word(self) -> None:
+        note = "Use the staging bucket first.\nDo not touch prod \u2713"
+        held = (
+            ("plan_propose", support.card(), "A"),
+            ("needs_human", support.card("card-a42-4", 4, door="two_way"), "B"),
+        )
+        for number, (kind, card, pick) in enumerate(held):
+            with self.subTest(kind):
+                self.card = card
+                self._project(seq=10 + number)
+                self._plan({"result": "applied"})
+                card_id = f"fleet:{support.LEDGER_A}:3:{card['raw_card_id']}"
+                reply = self._answer(pick, f"request-key-2{number:03d}", rev=card["rev"], note=note, card_id=card_id)
+                self.assertEqual((reply.status, reply.json["answerState"]), (200, "applied"))
+                sent = self.home.transport.calls[-1]
+                self.assertEqual((sent["op"], sent["raw_card_id"]), ("card_resolve", card["raw_card_id"]))
+                self.assertEqual((sent["option_key"], sent["note"]), (pick, note))
+                self.assertEqual(sent["note_sha256"], hashlib.sha256(note.encode("utf-8")).hexdigest())
+
+    def test_a_refusal_keeps_the_reason_the_fleet_gave(self) -> None:
+        refusal = {"ok": False, "error": "actor_refused", "result": "rejected", "detail": {"reason": "actor_refused"}}
+        self._plan(refusal)
+        reply = self._answer()
+        self.assertEqual((reply.status, reply.json["answerState"]), (200, "rejected"))
+        self.assertEqual(reply.json["detail"], {"result": "rejected", "reason": "actor_refused"})
+        self.assertEqual(self._fleets()["cards"][0]["answer"]["detail"], reply.json["detail"])
 
     def test_a_one_way_answer_is_refused_when_the_token_file_cannot_be_trusted(
         self,

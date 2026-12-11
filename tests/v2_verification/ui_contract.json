@@ -71,6 +71,7 @@
     "receipt": "[data-testid='receipt']",
     "forged": "[data-testid='sender-like']",
     "health": "[data-testid='seat-health']",
+    "copy_recovery": "[data-testid='seat-health'] [data-testid='copy-recovery-command']",
     "reply": "[data-testid='msg-action-reply']",
     "copy_message": "[data-testid='msg-action-copy']",
     "forward": "[data-testid='msg-action-forward']",

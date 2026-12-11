@@ -44,7 +44,12 @@ def started(pid: int) -> str:
         with open(f"/proc/{pid}/stat", "rb") as source:
             return source.read().rsplit(b")", 1)[1].split()[19].decode("ascii")
     except FileNotFoundError:
-        listed = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, check=True)
+        listed = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            check=True,
+        )
         return " ".join(listed.stdout.decode("utf-8").split())
 
 

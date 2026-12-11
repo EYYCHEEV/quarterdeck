@@ -315,6 +315,11 @@ def waiter_recovery(run: StoryRun) -> None:
     run.check("waiter_down_alert_with_recovery_command", named, down)
     run.do(control("clock_advance", seconds=61))
     run.check("not_delivered_alert_after_60s", "not_delivered" in alerts(run, SEAT_A), alerts(run, SEAT_A))
+    run.do(control("watchdog_tick", fleet=vc.FLEET_MAIN))
+    copied = run.do(ui("copy_recovery", "laptop", seat=SEAT_A, viewport=VIEWPORTS["laptop"]))
+    exact = named and copied.body.get("clipboard") == recovery[0] == f"qd seat arm --seat {SEAT_A}"
+    run.check("recovery_command_copied_from_waiter_down_banner", exact, copied.to_json())
+    run.check("copy_confirmed_on_the_button", copied.body.get("confirmation") == "Copied", copied.to_json())
     rearm = run.do(control("waiter_arm", seat=SEAT_A, pid=5102))
     holders = local_seat(run.seen, SEAT_A).get("holders")
     run.check("rearm_restores_single_holder", rearm.code == "armed" and holders == [5102], holders)
@@ -702,6 +707,8 @@ STORIES: tuple[Story, ...] = (
             "no_false_delivery_while_waiter_dead",
             "waiter_down_alert_with_recovery_command",
             "not_delivered_alert_after_60s",
+            "recovery_command_copied_from_waiter_down_banner",
+            "copy_confirmed_on_the_button",
             "rearm_restores_single_holder",
             "wake_is_count_only",
             "message_delivered_after_recovery",

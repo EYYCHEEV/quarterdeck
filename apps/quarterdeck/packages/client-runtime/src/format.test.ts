@@ -18,6 +18,7 @@ import {
   rankRefusal,
   sizeOf,
   waiterDownLine,
+  waiterRecoveryCommand,
 } from "./format.ts";
 
 const card = (id: string) => {
@@ -126,6 +127,14 @@ describe("small labels", () => {
       false,
       false,
     ]);
+  });
+
+  it("names the command that re-arms a seat's waiter, and none for a seat id a shell could misread", () => {
+    expect(waiterRecoveryCommand("bot-a")).toBe("qd seat arm --seat bot-a");
+    expect(waiterRecoveryCommand("Seat_7.b")).toBe("qd seat arm --seat Seat_7.b");
+    for (const unsafe of ["", "-rf", "bot a", "bot;date", "$(date)", "bot\nb", "a".repeat(65)]) {
+      expect(waiterRecoveryCommand(unsafe)).toBeNull();
+    }
   });
 
   it("writes the card header with door, place and revision", () => {

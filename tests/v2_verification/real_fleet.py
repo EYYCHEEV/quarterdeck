@@ -33,6 +33,10 @@ COALESCE_SECONDS = 0.25
 QUIET_SECONDS = COALESCE_SECONDS + 0.2
 SETTLE_SECONDS = 10.0
 CALL_SECONDS = 10.0
+TICK_SECONDS = 60
+WATCH_TICKS = 5
+WATCH_ENV = {"SFLEET_WAITER_DOWN_DEBOUNCE_SECONDS": "0"}
+SEAT_DIR_ENV = "SFLEET_COMMANDER_SEAT_DIR"
 ASK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,28}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SPOOL_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
@@ -425,6 +429,17 @@ class SfleetHome:
                 open_rows[ask_id] = found
         return rows
 
+    def notes(self, fleet: str) -> list[list[str]]:
+        source = f"file:{self._dir(fleet) / 'ledger.db'}?mode=ro"
+        with contextlib.closing(sqlite3.connect(source, uri=True, timeout=5.0)) as ledger:
+            events = ledger.execute("SELECT ask_id, kind, payload_json FROM events ORDER BY seq").fetchall()
+        kept: list[list[str]] = []
+        for ask_id, kind, raw in events:
+            note = _payload(raw).get("note")
+            if isinstance(note, str) and note:
+                kept.append([str(ask_id), str(kind), note])
+        return kept
+
     def proof_path(self, fleet: str, ask_id: str, sha256: str) -> pathlib.Path | None:
         if fleet not in FLEETS or ASK_ID.fullmatch(ask_id) is None or SHA256.fullmatch(sha256) is None:
             return None
@@ -506,6 +521,34 @@ class SfleetHome:
     def detached(self) -> frozenset[str]:
         return frozenset(self._detached)
 
+    def watch(self, fleet: str, seat_dir: pathlib.Path) -> str | None:
+        if fleet not in FLEETS or fleet in self._detached:
+            return None
+        environment = {**self._environment(), **WATCH_ENV, SEAT_DIR_ENV: str(seat_dir)}
+        for _ in range(WATCH_TICKS):
+            done = subprocess.run(
+                [sys.executable, "-B", str(self._checkout / "bin" / "sfleet"), "up", fleet, "--tick"],
+                env=environment,
+                cwd=str(self._root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=TICK_SECONDS,
+                check=False,
+            )
+            try:
+                ticked: JSON = json.loads(done.stdout)
+            except ValueError:
+                return None
+            health = ticked.get("health") if isinstance(ticked, dict) else None
+            seen = health.get("commander_waiter") if isinstance(health, dict) else None
+            if not isinstance(seen, str):
+                return None
+            self._marks.pop(fleet, None)
+            exported = self.snapshot(fleet).get("health")
+            if isinstance(exported, dict) and exported.get("commander_waiter") == seen:
+                return seen
+        return None
+
     def _dir(self, fleet: str) -> pathlib.Path:
         return self._root / "fleets" / fleet
 
@@ -525,12 +568,7 @@ class SfleetHome:
         os.chmod(path, mode)
 
     def _launch(self, fleet: str) -> None:
-        environment = {
-            "PATH": os.environ.get("PATH", os.defpath),
-            "HOME": str(self._root),
-            "SFLEET_HOME": str(self._root),
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
+        environment = self._environment()
         done = subprocess.run(
             [sys.executable, "-B", str(self._checkout / "bin" / "sfleet"), "up", fleet, "--no-herdr"],
             env=environment,
@@ -548,6 +586,14 @@ class SfleetHome:
             raise RuntimeError(f"sfleet up {fleet} left no writer: {done.stderr.strip()[:400]}") from None
         if done.returncode != 0:
             raise RuntimeError(f"sfleet up {fleet} failed: {done.stderr.strip()[:400]}")
+
+    def _environment(self) -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self._root),
+            "SFLEET_HOME": str(self._root),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
 
     def _halt(self, fleet: str) -> None:
         held = self._writers.pop(fleet, None)

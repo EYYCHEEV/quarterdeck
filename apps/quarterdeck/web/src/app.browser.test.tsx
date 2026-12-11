@@ -832,6 +832,15 @@ it("waiter down: a fleets event puts Waiter down on the seat and on its ledger w
   flip(true);
   const banner = await one("seat-health");
   expect([banner.textContent?.startsWith(line), banner.dataset.tone]).toEqual([true, "stop"]);
+  const copied: Array<string> = [];
+  vi.spyOn(navigator.clipboard, "writeText").mockImplementation(async (text) => {
+    copied.push(text);
+  });
+  const copyHere = await one("copy-recovery-command", banner);
+  expect(copyHere.textContent).toBe("Copy recovery command");
+  await userEvent.click(copyHere);
+  await until("the banner to say Copied", () => copyHere.textContent === "Copied");
+  expect(copied).toEqual(["qd seat arm --seat alba"]);
   const seatRow = all("chat-row").find((node) => node.dataset.seatId === "alba");
   expect([seatRow?.getAttribute("aria-description"), seatRow?.querySelectorAll('[data-testid="seat-broken"]').length]).toEqual(["Waiter down", 1]);
   expect(threadsAsked()).toBe(before);
@@ -846,12 +855,17 @@ it("waiter down: a fleets event puts Waiter down on the seat and on its ledger w
   await one("settings-incidents");
   expect(all("incident").map((node) => [node.dataset.kind, node.textContent])).toEqual([
     ["waiter", `devbox-s1/main · ${line}`],
-    ["seat", `Alba · ${line}`],
+    ["seat", `Alba · ${line}Copy recovery command`],
   ]);
+  const copyThere = await one("copy-recovery-command", await one("settings-incidents"));
+  await userEvent.click(copyThere);
+  await until("the incident row to say Copied", () => copyThere.textContent === "Copied");
+  expect(copied).toEqual(["qd seat arm --seat alba", "qd seat arm --seat alba"]);
 
   flip(false);
   await one("no-incidents");
   expect(all("incident")).toEqual([]);
+  expect(all("copy-recovery-command")).toEqual([]);
   await until("the rail's attention mark to clear", () => pillTones()[0] === undefined);
   await userEvent.click(await one("settings-nav-machines"));
   await one("ledger-row");

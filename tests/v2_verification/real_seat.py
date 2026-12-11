@@ -142,6 +142,10 @@ class SeatRuntime:
                 }
         return seen
 
+    def seat_dir(self, name: str) -> pathlib.Path | None:
+        seat = self._seat(name)
+        return None if seat is None else seat.path
+
     def close(self) -> None:
         with self._gate:
             seats, self._seats = list(self._seats.values()), {}

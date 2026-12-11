@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { Composer } from "../../components/chat/Composer.tsx";
 import { copyText } from "../../state/app.ts";
 import { useApp, useAppState } from "../../state/context.tsx";
+import { CopyRecovery } from "../../ui/CopyRecovery.tsx";
 import { focusComposer, Icon } from "../../ui/kit.tsx";
 import { forwardKeys, quoteOfRow } from "./actions.ts";
 import { bodyOf, modelOf, offsetsIn, paint, rangeIn, ROW, rowOf } from "./dom.ts";
@@ -341,6 +342,7 @@ function Thread(props: { readonly seatId: string }) {
           <span>
             {healthLine(health)} ({age(health.since, now)})
           </span>
+          {health.kind === "waiter_down" ? <CopyRecovery seatId={seat.seatId} /> : null}
         </div>
       )}
       {linkDownSince === null ? null : (

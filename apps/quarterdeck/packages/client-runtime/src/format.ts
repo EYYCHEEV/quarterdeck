@@ -150,6 +150,11 @@ export const healthLine = (health: SeatHealth): string =>
 
 export const waiterDownLine = (since: string): string => `${HEALTH_WORDS.waiter_down} since ${plainTime(since)}`;
 
+const SHELL_SAFE_SEAT = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+
+export const waiterRecoveryCommand = (seatId: string): string | null =>
+  SHELL_SAFE_SEAT.test(seatId) ? `qd seat arm --seat ${seatId}` : null;
+
 export const healthIsRed = (health: SeatHealth): boolean =>
   health.kind === "waiter_down" || health.kind === "not_delivered";
 

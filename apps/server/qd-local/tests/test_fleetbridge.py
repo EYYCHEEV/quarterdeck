@@ -409,6 +409,18 @@ class OutcomeTest(unittest.TestCase):
         done = outcome_of({"result": "already_resolved", "by": {"token": "secret"}})
         self.assertEqual(done.detail, {"by": None, "option": None, "at": None})
 
+    def test_a_refusal_keeps_its_reason_word_and_nothing_else(self) -> None:
+        signed = {"ok": False, "error": "signature_required", "result": "rejected"}
+        refused = outcome_of({**signed, "actor": "web", "detail": {"reason": "signature_required", "pid": 4242}})
+        self.assertEqual(refused.state, "rejected")
+        self.assertEqual(refused.detail, {"result": "rejected", "reason": "signature_required"})
+        self.assertEqual(outcome_of({"detail": {"reason": "actor_refused"}}).detail, {"reason": "actor_refused"})
+        bare = {"result": "rejected"}
+        for odd in ("Odd Words here", {"token": "secret"}, 5, None, "x" * 41):
+            with self.subTest(reason=odd):
+                self.assertEqual(outcome_of({**bare, "detail": {"reason": odd}}).detail, bare)
+        self.assertEqual(outcome_of({**bare, "detail": "actor_refused"}).detail, bare)
+
     def test_a_dropped_call_is_fenced_once(self) -> None:
         transport = support.Transport()
         transport.replies = [SockFailedError("dropped"), {"result": "voided"}]

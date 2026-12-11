@@ -6,6 +6,7 @@ import { type KeyboardEvent, useState } from "react";
 import { ShortcutList } from "../../shell/Overlays.tsx";
 import type { Notice } from "../../state/app.ts";
 import { useApp, useAppState } from "../../state/context.tsx";
+import { CopyRecovery } from "../../ui/CopyRecovery.tsx";
 import { StepUpLink } from "../../ui/kit.tsx";
 
 const SECTIONS = [
@@ -228,6 +229,7 @@ function Incidents() {
               <span className="grow">
                 <b>{seat.name}</b> · {healthLine(seat.health)}
               </span>
+              {seat.health.kind === "waiter_down" ? <CopyRecovery seatId={seat.seatId} /> : null}
             </li>
           ),
         )}

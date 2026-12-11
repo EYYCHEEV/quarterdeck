@@ -410,6 +410,14 @@ function rowOf(message) {
     tools,
   );
 }
+function recoveryCopy(seat) {
+  const button = el("button", { type: "button", "data-testid": "copy-recovery-command" }, "Copy recovery command");
+  button.addEventListener("click", async () => {
+    await navigator.clipboard.writeText(`qd seat arm --seat ${seat}`);
+    button.textContent = "Copied";
+  });
+  return button;
+}
 function chatView(at) {
   if (at.id === null || at.id === "~") {
     const rows = state.seats.map((row) => link("chat-row", `/chat/${encodeURIComponent(row.bot.id)}`, row.bot.name || row.bot.id, { class: "seat", "data-seat-id": row.bot.id }));
@@ -420,7 +428,7 @@ function chatView(at) {
   }
   const thread = state.thread;
   const row = state.seats.find((item) => item.bot.id === thread.bot.id) || {};
-  const health = row.undelivered ? "not_delivered" : row.deliveredUnread ? "delivered_unread" : row.quiet ? "quiet" : null;
+  const health = row.waiterDown ? "waiter_down" : row.undelivered ? "not_delivered" : row.deliveredUnread ? "delivered_unread" : row.quiet ? "quiet" : null;
   const picked = thread.messages.filter((message) => state.selection.has(message.id));
   const input = el("textarea", { "data-testid": "composer-input", "aria-label": `Message ${thread.bot.id}`, rows: 2 });
   const post = async () => {
@@ -438,7 +446,7 @@ function chatView(at) {
       "div",
       { class: "col", "data-testid": "chat", "data-seat-id": thread.bot.id },
       el("header", {}, state.layout === "phone" ? link("chat-back", "/chat/~", "Back") : null, el("span", { "data-testid": "chat-title" }, thread.bot.name || thread.bot.id)),
-      health === null ? null : el("p", { "data-testid": "seat-health", "data-tone": health }, health),
+      health === null ? null : el("p", { "data-testid": "seat-health", "data-tone": health }, health, row.waiterDown ? recoveryCopy(thread.bot.id) : null),
       picked.length === 0
         ? null
         : el(

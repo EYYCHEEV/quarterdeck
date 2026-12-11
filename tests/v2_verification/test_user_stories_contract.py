@@ -79,6 +79,18 @@ def chatty_wake_line(op: Op, reply: Reply) -> Reply:
     return with_body(reply, line=vc.as_str(reply.body.get("line")) + " Are you there?")
 
 
+def copies_another_seats_command(op: Op, reply: Reply) -> Reply:
+    if op.get("action") != "copy_recovery":
+        return reply
+    return with_body(reply, clipboard=f"qd seat arm --seat {vc.SEAT_B}")
+
+
+def copies_without_a_word(op: Op, reply: Reply) -> Reply:
+    if op.get("action") != "copy_recovery":
+        return reply
+    return with_body(reply, confirmation="Copy recovery command")
+
+
 def banks_offline_approval(_op: Op, reply: Reply) -> Reply:
     return Reply(202, "unknown") if reply.code == "ledger_not_current" else reply
 
@@ -209,6 +221,13 @@ FAULTS: tuple[tuple[int, str, Callable[[], ReferenceTarget], tuple[str, ...]], .
     (3, "client written provenance", planted(client_written_provenance), ("client_written_provenance_refused",)),
     (4, "copies everything", planted(copies_everything), ("copy_excludes_unselected",)),
     (5, "chatty wake line", planted(chatty_wake_line), ("wake_is_count_only",)),
+    (
+        5,
+        "another seat's recovery command copied",
+        planted(copies_another_seats_command),
+        ("recovery_command_copied_from_waiter_down_banner",),
+    ),
+    (5, "no word that the copy happened", planted(copies_without_a_word), ("copy_confirmed_on_the_button",)),
     (6, "server banks offline", planted(banks_offline_approval), ("server_refuses_ledger_not_current",)),
     (6, "offline primary tap after a choice", OfflineTapBanks, ("offline_primary_tap_refused", "no_approval_banked")),
     (6, "no pending ledger to read", NoPendingLedger, ("no_approval_banked",)),
@@ -346,9 +365,9 @@ class StoryContractTest(unittest.TestCase):
     def test_a_target_that_cannot_run_a_step_is_blocked_never_passed(self) -> None:
         receipts = user_stories.run_stories(FaultyTarget(without_screens), "hosted", self.evidence)
         statuses = {vc.as_int(receipt["story_id"]): receipt["status"] for receipt in receipts}
-        self.assertEqual({statuses[story_id] for story_id in (1, 4, 6, 8, 9, 11)}, {"blocked"})
-        self.assertNotIn("pass", {statuses[story_id] for story_id in (1, 2, 4, 6, 8, 9, 11)})
-        self.assertEqual({statuses[story_id] for story_id in (3, 5, 7, 10)}, {"pass"})
+        self.assertEqual({statuses[story_id] for story_id in (1, 4, 5, 6, 8, 9, 11)}, {"blocked"})
+        self.assertNotIn("pass", {statuses[story_id] for story_id in (1, 2, 4, 5, 6, 8, 9, 11)})
+        self.assertEqual({statuses[story_id] for story_id in (3, 7, 10)}, {"pass"})
 
     def test_cli_prints_eleven_receipts_and_exits_zero(self) -> None:
         printed = io.StringIO()
