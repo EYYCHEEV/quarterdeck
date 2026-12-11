@@ -134,9 +134,7 @@ class HostedCase(unittest.TestCase):
         self.gate = self.new_gate()
         self.environment: dict[str, str] = dict(self.storage)
         if self.signing:
-            path = self.root / "signing"
-            path.write_bytes(support.SEED.hex().encode() + b"\n")
-            os.chmod(path, 0o400)
+            path = support.write_signing_key(self.root / "signing")
             self.environment[v2_http.SIGNING_KEY_FILE] = str(path)
         self.config = server.RuntimeConfig(
             8080,
@@ -355,9 +353,7 @@ class WiringTests(HostedCase):
         self.assertIsNone(v2_http.load_signer({}))
         absent = {v2_http.SIGNING_KEY_FILE: str(self.root / "absent")}
         self.assertIsNone(v2_http.load_signer(absent))
-        loose = self.root / "loose"
-        loose.write_bytes(support.SEED.hex().encode() + b"\n")
-        os.chmod(loose, 0o644)
+        loose = support.write_signing_key(self.root / "loose", 0o644)
         with self.assertRaises(support.signer.SignerRefusedError):
             v2_http.load_signer({v2_http.SIGNING_KEY_FILE: str(loose)})
 
@@ -517,7 +513,7 @@ class BotHttpTests(HostedCase):
         kind, data = self.frame(commands).split("\n", 1)
         sent = json.loads(data.removeprefix("data: "))
         self.assertEqual(kind, "event: command")
-        self.assertTrue(support.signer.verify_command(support.signer.public_key(support.SEED), sent["command"]))
+        self.assertTrue(support.signer.verify_command(support.public_key(), sent["command"]))
         self.assertEqual(sent["note"], "Go")
         receipt = support.answer_receipt("req-0001", "applied")
         self.assertEqual(

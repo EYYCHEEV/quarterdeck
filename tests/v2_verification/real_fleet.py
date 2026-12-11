@@ -305,7 +305,7 @@ class SfleetHome:
         self,
         *,
         bridge_pid: int | None,
-        command_key: tuple[str, str] | None,
+        command_key: tuple[str, str, str] | None,
         machines: Mapping[str, str],
         commander_home: str = "local",
     ) -> None:
@@ -552,13 +552,15 @@ class SfleetHome:
     def _dir(self, fleet: str) -> pathlib.Path:
         return self._root / "fleets" / fleet
 
-    def _prepare(self, fleet: str, config: Mapping[str, JSON], command_key: tuple[str, str] | None) -> None:
+    def _prepare(self, fleet: str, config: Mapping[str, JSON], command_key: tuple[str, str, str] | None) -> None:
         folder = self._dir(fleet)
         folder.mkdir(mode=0o700)
         os.chmod(folder, 0o700)
         self._write(folder / "fleet.json", json.dumps(dict(config)).encode("utf-8"), 0o600)
         if command_key is not None:
-            keys = {"format": "command-keys/1", "keys": [{"key_id": command_key[0], "public_key": command_key[1]}]}
+            key_id, alg, public_key = command_key
+            entry = {"key_id": key_id, "alg": alg, "public_key": public_key}
+            keys = {"format": "command-keys/2", "keys": [entry]}
             self._write(folder / KEYS_FILE, json.dumps(keys).encode("utf-8"), 0o444)
 
     def _write(self, path: pathlib.Path, data: bytes, mode: int) -> None:

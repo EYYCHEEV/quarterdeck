@@ -1220,7 +1220,7 @@ class PackagePlanTests(unittest.TestCase):
             definition["volumes"][-1], "${QD_ROOT}/secrets/qd-web-signing:/run/quarterdeck-qd-web-signing:ro"
         )
         self.assertEqual(
-            definition["environment"]["QD_SIGNING_KEY_FILE"], "/run/quarterdeck-qd-web-signing/ed25519.key"
+            definition["environment"]["QD_SIGNING_KEY_FILE"], "/run/quarterdeck-qd-web-signing/command.key"
         )
         self.assertEqual(definition["environment"]["QD_SIGNING_KEY_ID"], "qd-web-1")
 

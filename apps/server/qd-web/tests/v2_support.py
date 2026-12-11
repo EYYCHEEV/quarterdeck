@@ -1,5 +1,8 @@
+import functools
 import hashlib
 import importlib
+import json
+import os
 import shutil
 import sys
 import tempfile
@@ -25,6 +28,8 @@ captain_v2: Any = importlib.import_module("captain_v2")
 LEDGER = "00000000-0000-4000-8000-000000000001"
 SIBLING = "00000000-0000-4000-8000-000000000002"
 SEED = bytes(range(32))
+P384_DER_HEAD = bytes.fromhex("303e0201010430")
+P384_DER_TAIL = bytes.fromhex("a00706052b81040022")
 SIGNER_ID = "qd-web-1"
 START = 1_800_000_000.0
 PROOF_BYTES = b"pytest 99/99 passed\n"
@@ -171,8 +176,32 @@ def seat(store: Any, seat_id: str, tier: str = "A") -> str:
     return str(bearer)
 
 
+def signing_key(first: int = 1) -> bytes:
+    return bytes(range(first - 1, first + 31)) + P384_DER_HEAD + bytes(range(first, first + 48)) + P384_DER_TAIL
+
+
+SIGNING_KEY = signing_key()
+
+
+@functools.cache
+def public_key() -> bytes:
+    return bytes(signer.public_key(SIGNING_KEY))
+
+
+def write_signing_key(path: Path, mode: int = 0o400, private_key: bytes = SIGNING_KEY, **changes: Any) -> Path:
+    document = {
+        "format": signer.SIGNING_KEY_FORMAT,
+        "alg": signer.ALG_COMPOSITE,
+        "private_key_hex": private_key.hex(),
+        **changes,
+    }
+    path.write_text(json.dumps(document) + "\n", encoding="ascii")
+    os.chmod(path, mode)
+    return path
+
+
 def command_signer() -> Any:
-    return signer.CommandSigner(SEED, SIGNER_ID)
+    return signer.CommandSigner(SIGNING_KEY, SIGNER_ID)
 
 
 def resolve_payload(option: str = "A") -> dict[str, Any]:
