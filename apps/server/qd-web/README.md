@@ -124,7 +124,7 @@ One line each to stderr. None carries message text, a client id, a cookie, a tok
 - Start is refused when the folder is missing, has no `index.html`, or breaks a size limit (4096 files, 16 MiB a file, 128 MiB in all).
 - Skipped and listed, not served: links, dot files and folders, names with characters outside `A-Z a-z 0-9 . _ ~ @ + = -`, anything under `captain/`, and extensions outside a short allow-list.
 - `index.html` and the app pages get `Cache-Control: no-store` and no `ETag`. Hashed files under `/assets/` (a name, a hyphen, eight characters of `A-Z a-z 0-9 _ -` and an extension) get `public, max-age=31536000, immutable`. Everything else gets `no-cache` with a strong `ETag` and `304`.
-- Content-Security-Policy: `default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Each inline script in `index.html` is hashed at start and added as `script-src 'self' 'sha256-...'`. With `QD_MEDIA_BACKEND=s3` the one origin of the object store is added to `img-src`, `media-src` and `connect-src`, and nothing else is.
+- Content-Security-Policy: `default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Each inline script in `index.html` is hashed at start and added as `script-src 'self' 'sha256-...'`. With `QD_MEDIA_BACKEND=s3` the one origin of the object store is added to `img-src`, `media-src` and `connect-src`, and nothing else is. That origin is sent only with `index.html` and the app pages, and only to a request whose `__Host-qd-approval` session the sign-in service accepts. A request with no session, or a refused one, still gets the page, with the policy that names no object store. No other file names it for anyone.
 
 ## Runtime config
 

@@ -19,6 +19,8 @@ import approval_app
 import bundle
 
 CONTRACT_CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+ACCOUNT = "0123456789abcdef0123456789abcdef"
+ACCOUNT_STORE = f"https://{ACCOUNT}.r2.cloudflarestorage.com"
 INLINE = "(function () { var look = 'dark'; document.documentElement.setAttribute('data-appearance', look); })();"
 INDEX = (
     f'<!doctype html><html><head><meta charset="utf-8"><script>\n{INLINE}\n</script>'
@@ -286,10 +288,53 @@ class HeaderTests(Folder):
         self.put({"index.html": b"<html><body></body></html>"})
         site = bundle.Bundle.load(str(self.root), media_origin="https://r2.example.test")
         self.assertEqual(
-            site.csp,
+            site.media_csp,
             "default-src 'self'; img-src 'self' https://r2.example.test; media-src 'self' https://r2.example.test; "
             "connect-src 'self' https://r2.example.test; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         )
+        self.assertEqual((site.csp, site.has_media_origin), (CONTRACT_CSP, True))
+
+    def test_a_bundle_with_no_object_store_has_one_policy_whoever_asks(self) -> None:
+        site = self.load()
+        self.assertEqual((site.media_csp, site.has_media_origin), (site.csp, False))
+        response = site.serve(request("GET", "/"), include_media=True)
+        assert response is not None
+        self.assertEqual(header(response, "Content-Security-Policy"), site.csp)
+
+    def test_the_object_store_is_named_only_on_a_page_and_only_when_the_caller_asks_for_it(self) -> None:
+        files = {
+            "index.html": INDEX,
+            "app.css": b"body{}",
+            "assets/chunk-ABCD1234.js": b"export{};",
+            "favicon.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+            "site.webmanifest": b"{}",
+            "fonts/text.woff2": b"wOF2",
+        }
+        self.put(files)
+        site = bundle.Bundle.load(str(self.root), media_origin=ACCOUNT_STORE)
+        pages = ("/", "/index.html", "/queue", "/chat/bot-a")
+        assets = tuple("/" + name for name in files if name != "index.html")
+        self.assertEqual([site.is_page(path) for path in pages], [True] * len(pages))
+        self.assertEqual([site.is_page(path) for path in assets], [False] * len(assets))
+        self.assertFalse(site.is_page("/absent.js"))
+        for method in ("GET", "HEAD"):
+            for path in (*pages, *assets):
+                with self.subTest(method=method, path=path):
+                    policy = header(served(site, method, path), "Content-Security-Policy")
+                    assert policy is not None
+                    self.assertEqual(policy, site.csp)
+                    self.assertNotIn("r2.cloudflarestorage.com", policy)
+                    self.assertNotIn(ACCOUNT, policy)
+                    asked = site.serve(request(method, path), include_media=True)
+                    assert asked is not None
+                    wanted = site.media_csp if path in pages else site.csp
+                    self.assertEqual(header(asked, "Content-Security-Policy"), wanted)
+        self.assertIn(f"img-src 'self' {ACCOUNT_STORE}; ", site.media_csp)
+        etag = header(served(site, "GET", "/app.css"), "ETag")
+        assert etag is not None
+        again = site.serve(request("GET", "/app.css", {"If-None-Match": etag}), include_media=True)
+        assert again is not None
+        self.assertEqual((again.status, header(again, "Content-Security-Policy")), (304, site.csp))
 
     def test_every_inline_script_is_hashed_once_in_document_order(self) -> None:
         page = (

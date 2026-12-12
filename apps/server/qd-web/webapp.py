@@ -20,6 +20,7 @@ CHAT_PATH = "/captain/api/chat"
 CHAT_READ_PATH = "/captain/api/chat/read"
 CHAT_SEAT_PATH = re.compile(r"/captain/api/chat/[a-z][a-z0-9-]{0,31}")
 CHAT_SEAT_POST = re.compile(r"/captain/api/chat/[a-z][a-z0-9-]{0,31}/(?:send|forward)")
+SESSION_COOKIE = "__Host-qd-approval"
 
 
 class ChatRoutes(Protocol):
@@ -98,6 +99,15 @@ class QdWeb:
             return application.CardApplication._failure(application.NotFoundError("request path is unknown"))
         return self._chat.large_body_refusal(request)
 
+    def _signed_in(self, request: approval_app.Request) -> bool:
+        if approval_app.ApprovalApplication._cookie(request, SESSION_COOKIE) is None:
+            return False
+        try:
+            self._cards.sessions.authenticate(request)
+        except (application.AuthenticationRequiredError, approval_security.ApprovalRefusedError):
+            return False
+        return True
+
     def _answer(self, request: approval_app.Request) -> approval_app.Response:
         if PRINTABLE.fullmatch(request.path) is None:
             raise cards.CardRefusedError("request path is invalid")
@@ -117,7 +127,10 @@ class QdWeb:
         if kind == "chat":
             return application.CardApplication._sign_in_redirect("/")
         if kind == "static":
-            served = self._site.serve(request)
+            include_media = (
+                self._site.has_media_origin and self._site.is_page(parsed.path) and self._signed_in(request)
+            )
+            served = self._site.serve(request, include_media=include_media)
             if served is None:
                 raise application.NotFoundError("request path is unknown")
             return served

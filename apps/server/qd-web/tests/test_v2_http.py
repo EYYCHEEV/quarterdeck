@@ -28,6 +28,7 @@ qd_jmap: Any = importlib.import_module("qd_jmap")
 security: Any = importlib.import_module("security")
 server: Any = importlib.import_module("server")
 v2_http: Any = importlib.import_module("v2_http")
+approval_security: Any = importlib.import_module("approval_security")
 LEDGER = support.LEDGER
 COOKIE = {"Cookie": "__Host-qd-approval=session-one"}
 JSON = {"Content-Type": "application/json"}
@@ -41,6 +42,10 @@ STORAGE = {
     "QD_R2_ACCESS_KEY_ID": "example-key-id",
     "QD_R2_SECRET_ACCESS_KEY": "example-secret-key",
 }
+ACCOUNT = "0123456789abcdef0123456789abcdef"
+ACCOUNT_STORE = f"https://{ACCOUNT}.r2.cloudflarestorage.com"
+PAGES = ("/", "/index.html", "/queue", "/chat/brix")
+ASSETS = ("/app.js", "/assets/chunk-ABCD1234.js", "/favicon.svg")
 
 
 def iso(moment: float) -> str:
@@ -103,6 +108,16 @@ class Gate:
 
     def fresh_until(self, _owner: object) -> float:
         return float(self.clock()) + (600.0 if self.fresh else -1.0)
+
+
+class CountingGate(Gate):
+    def __init__(self, clock: Any) -> None:
+        super().__init__(clock)
+        self.asked: list[tuple[str, str]] = []
+
+    def authenticate(self, request: Any) -> object:
+        self.asked.append((request.method, request.path))
+        return super().authenticate(request)
 
 
 class HostedCase(unittest.TestCase):
@@ -1502,6 +1517,92 @@ class RemoteMediaTests(HostedCase):
         held = self.upload("bot-b", b"notes from bot-b\n")
         status, _, body = self.call("GET", f"/captain/media/{held['sha256']}?realm=seat%3Abot-b", None, COOKIE)
         self.assertEqual((status, body), (200, b"notes from bot-b\n"))
+
+
+class ObjectStoreOriginTests(HostedCase):
+    storage = tuple({**STORAGE, "QD_R2_ENDPOINT": ACCOUNT_STORE}.items())
+
+    def new_gate(self) -> Any:
+        return CountingGate(self.clock)
+
+    def new_site(self) -> Path:
+        site = super().new_site()
+        (site / "assets").mkdir()
+        (site / "assets" / "chunk-ABCD1234.js").write_bytes(b"export const b = 2;")
+        (site / "favicon.svg").write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        return site
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.serve()
+
+    def unnamed(self, method: str, path: str, headers: dict[str, str] | None = None) -> dict[str, str]:
+        status, answered, body = self.call(method, path, None, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(answered["Content-Security-Policy"], self.app._site.csp)
+        for part in ("r2.cloudflarestorage.com", ACCOUNT):
+            self.assertNotIn(part, repr(answered))
+            self.assertNotIn(part.encode(), body)
+        return answered
+
+    def test_a_caller_with_no_session_is_never_told_where_the_object_store_is(self) -> None:
+        self.assertNotIn(ACCOUNT, self.app._site.csp)
+        for method in ("HEAD", "GET"):
+            for path in (*PAGES, *ASSETS):
+                with self.subTest(method=method, path=path):
+                    self.unnamed(method, path)
+        for cookie in ("__Host-qd-approval=", "__Host-qd-approval=a; __Host-qd-approval=b", "other=session-one"):
+            with self.subTest(cookie=cookie):
+                self.unnamed("GET", "/", {"Cookie": cookie})
+        self.assertEqual(self.gate.asked, [])
+
+    def test_a_session_the_sign_in_service_refuses_gets_the_page_without_the_object_store(self) -> None:
+        refusals = (
+            application.AuthenticationRequiredError("sign in"),
+            application.SessionRefused("Captain auth session was refused"),
+            approval_security.ApprovalRefusedError("Captain auth service is unavailable"),
+            approval_security.ApprovalRateLimitedError("slow down"),
+            approval_security.FreshSignInRequiredError("Fresh sign-in is required"),
+        )
+        for refusal in refusals:
+            with self.subTest(refusal=type(refusal).__name__):
+                self.gate.refuse = refusal
+                answered = self.unnamed("GET", "/", COOKIE)
+                self.assertEqual(answered["Cache-Control"], "no-store")
+        self.assertEqual(self.gate.asked, [("GET", "/")] * len(refusals))
+        self.assertEqual(self.call("GET", "/", None, COOKIE)[2], chat.INDEX)
+
+    def test_a_signed_in_captain_gets_the_object_store_on_every_page_and_on_nothing_else(self) -> None:
+        named = (
+            f"default-src 'self'; img-src 'self' {ACCOUNT_STORE}; media-src 'self' {ACCOUNT_STORE}; "
+            f"connect-src 'self' {ACCOUNT_STORE}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        )
+        for path in PAGES:
+            with self.subTest(path=path):
+                status, answered, body = self.call("GET", path, None, COOKIE)
+                self.assertEqual((status, body), (200, chat.INDEX))
+                self.assertEqual(answered["Content-Security-Policy"], named)
+                self.assertEqual(answered["Cache-Control"], "no-store")
+                self.assertNotIn("ETag", answered)
+        self.assertEqual(self.gate.asked, [("GET", path) for path in PAGES])
+        for path in ASSETS:
+            with self.subTest(path=path):
+                etag = self.unnamed("GET", path, COOKIE)["ETag"]
+                status, answered, _ = self.call("GET", path, None, dict(COOKIE, **{"If-None-Match": etag}))
+                self.assertEqual((status, answered["Content-Security-Policy"]), (304, self.app._site.csp))
+        self.assertEqual(len(self.gate.asked), len(PAGES))
+
+
+class DiskPageTests(HostedCase):
+    def new_gate(self) -> Any:
+        return CountingGate(self.clock)
+
+    def test_a_server_on_disk_never_asks_who_is_calling_before_it_serves_a_page(self) -> None:
+        self.serve()
+        self.assertFalse(self.app._site.has_media_origin)
+        status, answered, _ = self.call("GET", "/", None, COOKIE)
+        self.assertEqual((status, answered["Content-Security-Policy"]), (200, self.app._site.csp))
+        self.assertEqual(self.gate.asked, [])
 
 
 class StorageSettingTests(unittest.TestCase):

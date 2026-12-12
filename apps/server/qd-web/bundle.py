@@ -96,11 +96,23 @@ def _read(path: str, limit: int) -> bytes:
 
 
 class Bundle:
-    def __init__(self, entries: dict[str, Entry], page: Entry, csp: str, skipped: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        entries: dict[str, Entry],
+        page: Entry,
+        csp: str,
+        skipped: tuple[str, ...],
+        media_csp: str | None = None,
+    ) -> None:
         self._entries = entries
         self._page = page
         self.csp = csp
+        self.media_csp = csp if media_csp is None else media_csp
         self.skipped = skipped
+
+    @property
+    def has_media_origin(self) -> bool:
+        return self.media_csp != self.csp
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -173,7 +185,13 @@ class Bundle:
         page = entries.get("/index.html")
         if page is None:
             raise BundleRefusedError("bundle has no index.html")
-        return cls(entries, page, _policy(page.body, media_origin), tuple(sorted(skipped)))
+        return cls(
+            entries,
+            page,
+            _policy(page.body, None),
+            tuple(sorted(skipped)),
+            None if media_origin is None else _policy(page.body, media_origin),
+        )
 
     def _find(self, path: str) -> Entry | None:
         entry = self._entries.get(path)
@@ -184,7 +202,10 @@ class Bundle:
     def has(self, path: str) -> bool:
         return self._find(path) is not None
 
-    def serve(self, request: approval_app.Request) -> approval_app.Response | None:
+    def is_page(self, path: str) -> bool:
+        return self._find(path) is self._page
+
+    def serve(self, request: approval_app.Request, *, include_media: bool = False) -> approval_app.Response | None:
         if request.method not in {"GET", "HEAD"}:
             return None
         parsed = urlsplit(request.path)
@@ -202,7 +223,7 @@ class Bundle:
             headers.append(("ETag", entry.etag))
         headers.extend(
             (
-                ("Content-Security-Policy", self.csp),
+                ("Content-Security-Policy", self.media_csp if include_media and entry is self._page else self.csp),
                 ("Referrer-Policy", "no-referrer"),
                 ("X-Content-Type-Options", "nosniff"),
                 ("X-Frame-Options", "DENY"),
