@@ -155,12 +155,13 @@ describe("the HTTP client", () => {
   });
 
   it("sends a structured quote and falls back to quoted text when the server cannot place it", async () => {
-    const { client, calls } = harness((call, all) =>
-      all.length === 1 ? json(422, { error: "quote", csrf: "word-2" }) : json(200, { ...wireMessage, text: String(call.body?.text) }),
-    );
+    const { client, calls } = harness((call, all) => {
+      if (call.method === "GET") return json(200, { ...wireMeta, csrf: "word-1" });
+      return all.length === 2 ? json(422, { error: "quote", csrf: "word-2" }) : json(200, { ...wireMessage, text: String(call.body?.text) });
+    });
     const message = await client.send("alba", { clientId: "k1", text: "agreed", quote, cardRef: null, attachments: [] });
-    expect(calls[0]?.body).toEqual({ text: "agreed", clientId: "k1", quote: { id: "m1", text: "the suite" } });
-    expect(calls[1]?.body).toEqual({ text: "> the suite\n\nagreed", clientId: "k1", csrf: "word-2" });
+    expect(calls[1]?.body).toEqual({ text: "agreed", clientId: "k1", quote: { id: "m1", text: "the suite" }, csrf: "word-1" });
+    expect(calls[2]?.body).toEqual({ text: "> the suite\n\nagreed", clientId: "k1", csrf: "word-2" });
     expect(message.text).toBe(quoteAsText("the suite", "agreed"));
     expect(message.sender).toBe("captain");
   });
@@ -169,7 +170,7 @@ describe("the HTTP client", () => {
     const { client, calls } = harness(() => json(200, wireMessage));
     const docket = { cardId: "seat:dale:card-7", version: 2 };
     await client.send("dale", { clientId: "k2", text: "why?", quote: null, cardRef: docket, attachments: [] });
-    expect(calls[0]?.body).toEqual({ text: "why?", clientId: "k2", quote: { cardId: "seat:dale:card-7", version: 2 } });
+    expect(calls[1]?.body).toEqual({ text: "why?", clientId: "k2", quote: { cardId: "seat:dale:card-7", version: 2 } });
   });
 
   it("keeps every colon of an id literal in paths, so the hosted and the local routes both match", async () => {
@@ -178,20 +179,21 @@ describe("the HTTP client", () => {
     await client.rankAsk(`${LEDGER}:3:a42`, 2, "rk-000001");
     await client.fetchProof(fleetCard, "a".repeat(64), "rk-000002");
     expect(outcome).toEqual({ outcome: "hold_superseded", currentRev: 4 });
-    expect(calls.map((call) => call.path)).toEqual([
+    const posts = calls.filter((call) => call.method === "POST");
+    expect(posts.map((call) => call.path)).toEqual([
       `/captain/cards/fleet:${LEDGER}:3:card-a42-3/answer`,
       `/captain/asks/${LEDGER}:3:a42/rank`,
       `/captain/asks/${LEDGER}:3:a42/fetch-proof`,
     ]);
-    for (const call of calls) {
+    for (const call of posts) {
       expect(call.path).not.toContain("%");
       expect(HOSTED_ROUTES.some((route) => route.test(call.path))).toBe(true);
       expect(BRIEFED_ROUTES.some((route) => route.test(call.path))).toBe(true);
       expect(localAccepts(call.path)).toBe(true);
     }
-    expect(calls[0]?.body).toEqual({ rev: 3, offerHash: "h3", pick: "A", note: "go", requestKey: "r1" });
-    expect(calls[1]?.body).toEqual({ captainRank: 2, requestKey: "rk-000001" });
-    expect(calls[2]?.body).toEqual({ proofSha256: "a".repeat(64), requestKey: "rk-000002" });
+    expect(posts[0]?.body).toEqual({ rev: 3, offerHash: "h3", pick: "A", note: "go", requestKey: "r1" });
+    expect(posts[1]?.body).toEqual({ captainRank: 2, requestKey: "rk-000001" });
+    expect(posts[2]?.body).toEqual({ proofSha256: "a".repeat(64), requestKey: "rk-000002" });
   });
 
   it("encodes each part of an id on its own and refuses an id that could leave its path segment", async () => {
@@ -215,13 +217,13 @@ describe("the HTTP client", () => {
     const { client, calls } = harness(() => json(200, { requestKey: "r1", answerState: "applied", detail: {} }));
     const request = { ...answerRequest, rev: seatCard.rev, offerHash: seatCard.offerHash };
     expect(await client.answer(seatCard, request)).toEqual({ outcome: "applied" });
-    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["POST /captain/cards/card-bot-b-7/answer"]);
-    expect(HOSTED_CARD_ACTION.test(calls[0]?.path ?? "")).toBe(true);
-    expect(calls[0]?.body).toEqual({ rev: 0, offerHash: "", pick: "A", note: "go", requestKey: "r1" });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["GET /captain/api/meta", "POST /captain/cards/card-bot-b-7/answer"]);
+    expect(HOSTED_CARD_ACTION.test(calls[1]?.path ?? "")).toBe(true);
+    expect(calls[1]?.body).toEqual({ rev: 0, offerHash: "", pick: "A", note: "go", requestKey: "r1" });
     for (const id of ["../x", "a/b", "", "a::b"]) {
       await expect(client.answer({ ...seatCard, id }, request)).rejects.toThrow(/cannot be put in a path/);
     }
-    expect(calls.length).toBe(1);
+    expect(calls.length).toBe(2);
   });
 
   it("fences a machine with the csrf word alone", async () => {
@@ -240,7 +242,7 @@ describe("the HTTP client", () => {
     const location = "/captain/step-up?next=%2Fcaptain%2Fcards";
     const named = harness(() => new Response(null, { status: 303, headers: { Location: location } }));
     expect(await named.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "step_up_required", href: location });
-    expect(named.calls[0]?.redirect).toBe("manual");
+    expect(named.calls[1]?.redirect).toBe("manual");
     const opaque = harness(opaqueRedirect);
     expect(await opaque.client.answer(fleetCard, answerRequest)).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
     expect(await opaque.client.fenceMachine("m-1")).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
@@ -269,6 +271,54 @@ describe("the HTTP client", () => {
       ["one", "word-1"],
       ["two", "word-2"],
     ]);
+  });
+
+  it("fetches a csrf word before a write that comes ahead of the first meta answer", async () => {
+    const { client, calls } = harness((call) =>
+      call.method === "GET" ? json(200, { ...wireMeta, csrf: "word-1" }) : json(200, { preferences: { theme: call.body?.theme }, csrf: "word-2" }),
+    );
+    await client.putTheme("dark");
+    await client.putTheme("light");
+    expect(calls.map((call) => [call.method, call.path, call.body])).toEqual([
+      ["GET", "/captain/api/meta", null],
+      ["PUT", "/captain/api/preferences", { theme: "dark", csrf: "word-1" }],
+      ["PUT", "/captain/api/preferences", { theme: "light", csrf: "word-2" }],
+    ]);
+  });
+
+  it("gives a write its own csrf word while the first meta answer is on its way, and keeps the late word for the next write", async () => {
+    const boot = Promise.withResolvers<Response>();
+    let asked = 0;
+    const { client, calls } = harness((call) => {
+      if (call.method !== "GET") return json(200, {});
+      asked += 1;
+      return asked === 1 ? boot.promise : json(200, { ...wireMeta, csrf: "word-2" });
+    });
+    const meta = client.meta();
+    await client.putTheme("dark");
+    boot.resolve(json(200, { ...wireMeta, csrf: "word-1" }));
+    await meta;
+    await client.putTheme("light");
+    expect(calls.map((call) => [call.method, call.path, call.body?.csrf])).toEqual([
+      ["GET", "/captain/api/meta", undefined],
+      ["GET", "/captain/api/meta", undefined],
+      ["PUT", "/captain/api/preferences", "word-2"],
+      ["PUT", "/captain/api/preferences", "word-1"],
+    ]);
+  });
+
+  it("trades the one-time link before any meta request, so a write racing the first meta rides the session's csrf word", async () => {
+    const link = "0123456789abcdef0123456789abcdef";
+    const { client, calls } = harness((call) => {
+      if (call.path === "/captain/api/session") return json(200, { csrf: "word-1" });
+      return json(200, call.method === "GET" ? wireMeta : {});
+    }, link);
+    const meta = client.meta();
+    await client.putTheme("dark");
+    await meta;
+    expect([calls[0]?.method, calls[0]?.path, calls[0]?.body]).toEqual(["POST", "/captain/api/session", { bootstrap: link }]);
+    expect(calls.filter((call) => call.path === "/captain/api/meta").length).toBe(1);
+    expect(calls.find((call) => call.method === "PUT")?.body).toEqual({ theme: "dark", csrf: "word-1" });
   });
 
   it("fetches a new csrf word before the next write when a reply spent one and issued none", async () => {

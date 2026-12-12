@@ -102,6 +102,7 @@ export const RETRY_FIRST_MS = 500;
 export const RETRY_MAX_MS = 15_000;
 
 const META_PATH = "/captain/api/meta";
+const SESSION_PATH = "/captain/api/session";
 
 const seatPath = (seatId: string): string => `/captain/api/chat/${encodeURIComponent(seatId)}`;
 
@@ -207,7 +208,7 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
   };
 
   const exchange = async (method: "POST" | "PUT", path: string, body: Body, keepalive: boolean): Promise<Reply> => {
-    if (csrfSpent) await read(META_PATH).catch(() => undefined);
+    if (csrfSpent || (csrf === null && path !== SESSION_PATH)) await read(META_PATH).catch(() => undefined);
     const used = csrf;
     const first = await attempt(method, path, body, keepalive);
     const refused = first.status === 401 || (first.status === 403 && refusalFromWire(first.value) === "forbidden");
@@ -310,7 +311,7 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
       if (bootstrap !== null) {
         const token = bootstrap;
         bootstrap = null;
-        await write("POST", "/captain/api/session", { bootstrap: token }).catch(() => null);
+        await write("POST", SESSION_PATH, { bootstrap: token }).catch(() => null);
       }
       const response = await get(META_PATH);
       const kind = response.headers.get("content-type") ?? "";
