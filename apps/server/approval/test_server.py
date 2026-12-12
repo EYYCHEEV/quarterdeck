@@ -99,7 +99,7 @@ class ApprovalServerTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                     with self.assertRaises(
-                        approval_security.ApprovalRefused
+                        approval_security.ApprovalRefusedError
                     ):
                         server.load_runtime_config(path)
 
@@ -180,14 +180,14 @@ class ApprovalServerTests(unittest.TestCase):
             mock.patch.object(
                 server.approval_service, "request_pending", return_value=None
             ),
-            self.assertRaises(approval_security.ApprovalRefused),
+            self.assertRaises(approval_security.ApprovalRefusedError),
         ):
             backend.pending()
         with (
             mock.patch.object(
                 server.approval_service, "request_approval", return_value=False
             ),
-            self.assertRaises(approval_security.ApprovalRefused),
+            self.assertRaises(approval_security.ApprovalRefusedError),
         ):
             backend.approve("ABCDEFGH")
 
@@ -264,7 +264,7 @@ class ApprovalServerTests(unittest.TestCase):
             mock.patch.object(
                 server,
                 "load_runtime_config",
-                side_effect=approval_security.ApprovalRefused("refused"),
+                side_effect=approval_security.ApprovalRefusedError("refused"),
             ),
             mock.patch.object(server, "serve") as serve,
         ):

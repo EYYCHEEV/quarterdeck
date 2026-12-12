@@ -83,7 +83,7 @@ class LongPostAdmissionTests(unittest.TestCase):
     def accepts(check, request):
         try:
             check(request)
-        except approval_security.ApprovalRefused:
+        except approval_security.ApprovalRefusedError:
             return False
         return True
 
@@ -145,15 +145,15 @@ class LongPostAdmissionTests(unittest.TestCase):
             if name == "the public origin":
                 continue
             with self.subTest(name=name):
-                with self.assertRaises(approval_security.ApprovalRefused):
+                with self.assertRaises(approval_security.ApprovalRefusedError):
                     gate.admit_post(self.request(origin))
         self.assertEqual(calls, [])
 
     def test_admission_passes_on_what_the_sign_in_service_says(self):
         for error in (
             auth_bridge.application.SessionRefused("Captain auth session was refused"),
-            approval_security.FreshSignInRequired("Fresh sign-in is required"),
-            approval_security.ApprovalRefused("Captain auth service is unavailable"),
+            approval_security.FreshSignInRequiredError("Fresh sign-in is required"),
+            approval_security.ApprovalRefusedError("Captain auth service is unavailable"),
         ):
             with self.subTest(error=type(error).__name__):
                 def transport(payload, error=error):

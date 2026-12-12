@@ -44,7 +44,7 @@ class EnrollmentTests(unittest.TestCase):
     def test_enrollment_refuses_unsafe_directory(self):
         password = bytearray(b"not-a-live-password")
         os.chmod(self.base, 0o755)
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             approval_security.write_enrollment(
                 self.path,
                 password,

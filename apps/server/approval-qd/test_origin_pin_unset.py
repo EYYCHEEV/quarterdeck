@@ -41,17 +41,17 @@ class OriginPinUnsetTests(unittest.TestCase):
         self.assertEqual(server.ORIGIN_PIN_ENVIRONMENT, "QD_ORIGIN_PIN")
 
     def test_an_override_without_the_pin_is_refused(self):
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             server.load_runtime_config(self.config)
 
     def test_an_empty_pin_is_refused(self):
         os.environ[server.ORIGIN_PIN_ENVIRONMENT] = ""
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             server.load_runtime_config(self.config)
 
     def test_a_pin_for_another_origin_is_refused(self):
         os.environ[server.ORIGIN_PIN_ENVIRONMENT] = "https://other.example.invalid"
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             server.load_runtime_config(self.config)
 
     def test_the_matching_pin_is_accepted(self):
@@ -62,7 +62,7 @@ class OriginPinUnsetTests(unittest.TestCase):
         served = mock.Mock()
         with mock.patch.object(server.sys, "argv", ["server.py", "--config", str(self.config)]), mock.patch.object(
             server.oidc, "load_config", return_value=fixtures.FakeOidcConfig()
-        ), mock.patch.object(server.captain_auth, "_authority", None), mock.patch.object(server, "serve", served):
+        ), mock.patch.object(server.captain_auth._Installed, "authority", None), mock.patch.object(server, "serve", served):
             status = server.main()
         self.assertEqual(status, 2)
         served.assert_not_called()

@@ -26,8 +26,8 @@ class Provider:
 class SessionCallbackTests(FriendlySessionTests):
     def setUp(self):
         super().setUp()
-        captain_auth._authority = None
-        self.addCleanup(setattr, captain_auth, '_authority', None)
+        captain_auth._Installed.authority = None
+        self.addCleanup(setattr, captain_auth._Installed, "authority", None)
         self.provider = Provider(self.clock)
         captain_auth.install(self.state, self.provider)
 
@@ -63,10 +63,10 @@ class SessionCallbackTests(FriendlySessionTests):
         state, header, _ = self.begin()
         jar = SimpleCookie(header)
         jar['__Host-qd-device'] = 'A' * 43
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             self.finish(state, '; '.join(f'{name}={item.value}' for name, item in jar.items()))
-        self.assertNotIn(state, captain_auth._authority._returns)
-        with self.assertRaises(approval_security.ApprovalRefused):
+        self.assertNotIn(state, captain_auth._Installed.authority._returns)
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             self.finish(state, header)
         self.assertEqual(self.provider.calls, [])
 

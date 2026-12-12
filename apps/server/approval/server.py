@@ -64,7 +64,7 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
     try:
         document = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise approval_security.ApprovalRefused(
+        raise approval_security.ApprovalRefusedError(
             "approval runtime configuration is invalid"
         ) from None
     if (
@@ -83,7 +83,7 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
         or set(document["release"])
         != {"artifactUrl", "version", "sha256"}
     ):
-        raise approval_security.ApprovalRefused(
+        raise approval_security.ApprovalRefusedError(
             "approval runtime configuration is invalid"
         )
     values = (
@@ -113,7 +113,7 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
     try:
         captain_auth_mode = int(captain_auth_access["socketMode"], 8)
     except (TypeError, ValueError):
-        raise approval_security.ApprovalRefused(
+        raise approval_security.ApprovalRefusedError(
             "approval runtime configuration is invalid"
         ) from None
     if (
@@ -148,7 +148,7 @@ def load_runtime_config(path: str | os.PathLike[str]) -> RuntimeConfig:
             and not _absolute_path(document[COPY_FOLDER_KEY])
         )
     ):
-        raise approval_security.ApprovalRefused(
+        raise approval_security.ApprovalRefusedError(
             "approval runtime configuration is invalid"
         )
     return RuntimeConfig(
@@ -195,7 +195,7 @@ class ApprovalSocketBackend:
     def pending(self) -> list[dict[str, str | float]]:
         pending = approval_service.request_pending(self.socket_path)
         if pending is None:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "approval backend request refused"
             )
         return pending
@@ -203,7 +203,7 @@ class ApprovalSocketBackend:
     def invites(self) -> list[dict[str, str | float | None]]:
         invites = approval_service.request_invites(self.socket_path)
         if invites is None:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "approval backend request refused"
             )
         return invites
@@ -215,7 +215,7 @@ class ApprovalSocketBackend:
             self.socket_path, bot_name
         )
         if invite is None:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "approval backend request refused"
             )
         return invite
@@ -224,14 +224,14 @@ class ApprovalSocketBackend:
         if not approval_service.request_invite_cancellation(
             self.socket_path, invite_id
         ):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "approval backend request refused"
             )
         return True
 
     def approve(self, code: str) -> bool:
         if not approval_service.request_approval(self.socket_path, code):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "approval backend request refused"
             )
         if self.publisher is not None:
@@ -240,7 +240,7 @@ class ApprovalSocketBackend:
 
     def refuse(self, code: str) -> bool:
         if not approval_service.request_refusal(self.socket_path, code):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "approval backend request refused"
             )
         return True

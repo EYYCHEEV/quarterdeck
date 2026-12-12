@@ -69,22 +69,22 @@ jobs:
         run: |
           set -eu
           for n in 1 2; do
-            (cd "web-$n/apps/web" && npm ci --ignore-scripts)
+            (cd "web-$n/apps/quarterdeck" && npm ci --ignore-scripts)
           done
 
       - name: Verify registry signatures
         run: |
           set -eu
           for n in 1 2; do
-            (cd "web-$n/apps/web" && npm audit signatures)
+            (cd "web-$n/apps/quarterdeck" && npm audit signatures)
           done
 
-      - name: Build the web bundle twice with chat on
+      - name: Build the web bundle twice
         run: |
           set -eu
           for n in 1 2; do
-            (cd "web-$n/apps/web" && npm run build:app -- --server --chat)
-            tar --sort=name --mtime='1970-01-01 00:00:00 UTC' --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' -cf "out-$n/quarterdeck-web-$VERSION.tar" -C "web-$n/apps/web/dist" .
+            (cd "web-$n/apps/quarterdeck" && npm run build)
+            tar --sort=name --mtime='1970-01-01 00:00:00 UTC' --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' -cf "out-$n/quarterdeck-web-$VERSION.tar" -C "web-$n/apps/quarterdeck/dist" .
           done
 
       - name: Fail if the two builds differ
@@ -94,7 +94,7 @@ jobs:
         run: |
           set -eu
           sum=$(sha256sum "out-1/quarterdeck-web-$VERSION.tar" | cut -d' ' -f1)
-          printf 'web bundle built with --server --chat for %s: sha256 %s\n' "$COMMIT" "$sum" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'web bundle built from apps/quarterdeck for %s: sha256 %s\n' "$COMMIT" "$sum" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the web bundle for the build job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -155,7 +155,7 @@ jobs:
             python3 tools/ci/wake_archive_check.py pack "build-$n" "$VERSION" "out-$n"
             scratch="$(mktemp -d)"
             python3 -B "build-$n/deploy/server_lane.py" --assemble-only "$scratch/tree" > /dev/null
-            (cd "$scratch/tree/qd-web/qd-web" && find . -mindepth 1) | LC_ALL=C sort > "$scratch/present"
+            (cd "$scratch/tree/qd-web/qd-web" && find . -mindepth 1 -type f) | LC_ALL=C sort > "$scratch/present"
             { jq -r '.files | keys[] | "./" + .' "build-$n/deploy/qd-web/package-manifest.json"; echo ./package-manifest.json; } | LC_ALL=C sort > "$scratch/wanted"
             cmp "$scratch/wanted" "$scratch/present"
             tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' \
@@ -239,7 +239,7 @@ jobs:
           test "$(ls -A "$unpacked")" = "quarterdeck-server-qd-web-$VERSION"
           package="$unpacked/quarterdeck-server-qd-web-$VERSION"
           manifest=build-1/deploy/qd-web/package-manifest.json
-          (cd "$package" && find . -mindepth 1) | LC_ALL=C sort > "$unpacked.present"
+          (cd "$package" && find . -mindepth 1 -type f) | LC_ALL=C sort > "$unpacked.present"
           { jq -r '.files | keys[] | "./" + .' "$manifest"; echo ./package-manifest.json; } | LC_ALL=C sort > "$unpacked.wanted"
           cmp "$unpacked.wanted" "$unpacked.present"
           cmp "$manifest" "$package/package-manifest.json"
@@ -258,6 +258,7 @@ jobs:
           import cards
           import server
           import webapp
+          from media_store import backends
           PY
           python3 -B build-1/deploy/package_guard.py "$package"
 
@@ -296,8 +297,10 @@ jobs:
               page = handle.read()
           names = Names()
           names.feed(page.decode("utf-8"))
-          assert "/app.js" in names.found and "/app.css" in names.found, names.found
           site = bundle.Bundle.load(web)
+          assert site.skipped == (), site.skipped
+          assert any(name.endswith(".js") for name in names.found), names.found
+          assert any(name.endswith(".css") for name in names.found), names.found
           answer = ask("/index.html")
           headers = dict(answer.headers)
           assert answer.status == 200 and answer.body == page, "index.html is not served whole"
@@ -309,6 +312,8 @@ jobs:
               answer = ask(name)
               assert answer is not None and answer.status == 200 and answer.body == data, name
               assert dict(answer.headers)["ETag"] == '"' + hashlib.sha256(data).hexdigest() + '"', name
+              if name.startswith("/assets/"):
+                  assert dict(answer.headers)["Cache-Control"] == "public, max-age=31536000, immutable", name
           PY
 
       - name: Write the sums, the parts list and the release notes
@@ -357,7 +362,7 @@ jobs:
               path = release / file
               part = {"name": name, "file": file, "sha256": digest(path.read_bytes()), "files": inside(path)}
               if name == "web-bundle":
-                  part["buildFlags"] = ["--server", "--chat"]
+                  part["source"] = "apps/quarterdeck"
               parts.append(part)
           document = {"format": 1, "version": version, "commit": commit, "parts": parts}
           (release / "PARTS.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")

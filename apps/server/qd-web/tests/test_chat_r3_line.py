@@ -2,30 +2,39 @@ import sys
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
-sys.dont_write_bytecode = True
+import lane_paths
+
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import application
 import mail_gateway
 import mailstate
-from test_chat_1a import FakeMailServer, adapter, patience_of
 from test_chat_1a_fix1 import Rig, pause, quiet
 from test_chat_server import answer
 
 STEP = 0.08
 
 
-def window(seconds=8.0):
+def window(seconds: float = 8.0) -> mailstate.Window:
     return mailstate.Window(time.monotonic, seconds)
 
 
 class Taker(threading.Thread):
-    def __init__(self, line, label, chat, order, seconds=8.0, stay=0.0):
+    def __init__(
+        self,
+        line: mail_gateway.SendLine,
+        label: str,
+        chat: bool,
+        order: list[str],
+        seconds: float = 8.0,
+        stay: float = 0.0,
+    ) -> None:
         super().__init__(daemon=True)
         self.line = line
         self.label = label
@@ -33,10 +42,10 @@ class Taker(threading.Thread):
         self.order = order
         self.seconds = seconds
         self.stay = stay
-        self.error = None
+        self.error: mail_gateway.SendBusy | None = None
         self.finished = threading.Event()
 
-    def run(self):
+    def run(self) -> None:
         try:
             self.line.take(window(self.seconds), self.chat)
         except mail_gateway.SendBusy as error:
@@ -53,44 +62,44 @@ class Taker(threading.Thread):
 
 
 class LineCase(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.line = mail_gateway.SendLine(mail_gateway.SEND_WAITING)
-        self.order = []
-        self.takers = []
+        self.order: list[str] = []
+        self.takers: list[Taker] = []
         self.held = False
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         if self.held:
             self.line.release()
             self.held = False
         for taker in self.takers:
             taker.join(timeout=5)
 
-    def hold(self):
+    def hold(self) -> None:
         self.line.take(window(60.0), False)
         self.held = True
 
-    def release(self):
+    def release(self) -> None:
         self.held = False
         self.line.release()
 
-    def arrive(self, label, chat, seconds=8.0, stay=0.0):
+    def arrive(self, label: str, chat: bool, seconds: float = 8.0, stay: float = 0.0) -> Taker:
         taker = Taker(self.line, label, chat, self.order, seconds, stay)
         self.takers.append(taker)
         taker.start()
         pause(STEP)
         return taker
 
-    def finish(self):
+    def finish(self) -> None:
         for taker in self.takers:
             self.assertTrue(taker.finished.wait(5), taker.label)
 
 
 class PlacesTests(LineCase):
-    def test_the_constants_are_four_waiting_places_with_one_kept_for_chat(self):
+    def test_the_constants_are_four_waiting_places_with_one_kept_for_chat(self) -> None:
         self.assertEqual((mail_gateway.SEND_WAITING, mail_gateway.SEND_KEPT), (4, 1))
 
-    def test_four_card_sends_behind_one_active_leave_a_place_for_a_chat_and_the_fourth_card_is_refused(self):
+    def test_four_card_sends_behind_one_active_leave_a_place_for_a_chat_and_the_fourth_card_is_refused(self) -> None:
         self.hold()
         cards = [self.arrive(f"card-{number}", False) for number in range(1, 5)]
         self.assertTrue(cards[3].finished.is_set())
@@ -103,7 +112,7 @@ class PlacesTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["chat", "card-1", "card-2", "card-3"])
 
-    def test_cards_wait_three_at_most_and_the_fourth_is_refused_at_once(self):
+    def test_cards_wait_three_at_most_and_the_fourth_is_refused_at_once(self) -> None:
         self.hold()
         cards = [self.arrive(f"card-{number}", False) for number in range(1, 5)]
         self.assertEqual([card.error is None for card in cards], [True, True, True, False])
@@ -112,7 +121,7 @@ class PlacesTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["card-1", "card-2", "card-3"])
 
-    def test_chats_wait_four_at_most_and_the_fifth_is_refused_at_once(self):
+    def test_chats_wait_four_at_most_and_the_fifth_is_refused_at_once(self) -> None:
         self.hold()
         chats = [self.arrive(f"chat-{number}", True) for number in range(1, 6)]
         self.assertEqual([chat.error is None for chat in chats], [True] * 4 + [False])
@@ -121,7 +130,7 @@ class PlacesTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["chat-1", "chat-2", "chat-3", "chat-4"])
 
-    def test_the_four_places_are_shared_so_waiting_cards_leave_fewer_for_chats(self):
+    def test_the_four_places_are_shared_so_waiting_cards_leave_fewer_for_chats(self) -> None:
         self.hold()
         self.arrive("card-1", False)
         self.arrive("card-2", False)
@@ -134,7 +143,7 @@ class PlacesTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["chat-1", "card-1", "card-2", "card-3"])
 
-    def test_the_line_is_idle_for_a_send_with_nobody_ahead_for_either_kind(self):
+    def test_the_line_is_idle_for_a_send_with_nobody_ahead_for_either_kind(self) -> None:
         for chat in (True, False):
             with self.subTest(chat=chat):
                 taker = self.arrive("one", chat)
@@ -144,7 +153,7 @@ class PlacesTests(LineCase):
 
 
 class TicketTests(LineCase):
-    def test_two_chats_queued_in_a_known_order_run_in_that_order_while_new_card_and_chat_calls_arrive(self):
+    def test_two_chats_queued_in_a_known_order_run_in_that_order_while_new_card_and_chat_calls_arrive(self) -> None:
         self.hold()
         self.arrive("chat-a", True, stay=0.4)
         self.arrive("chat-b", True)
@@ -158,7 +167,7 @@ class TicketTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["chat-a", "chat-b", "chat-c", "card-1"])
 
-    def test_chats_run_in_ticket_order_not_in_the_order_the_waiters_wake(self):
+    def test_chats_run_in_ticket_order_not_in_the_order_the_waiters_wake(self) -> None:
         for round_number in range(4):
             with self.subTest(round=round_number):
                 self.setUp()
@@ -170,7 +179,7 @@ class TicketTests(LineCase):
                 self.assertEqual(self.order, ["chat-1", "chat-2", "chat-3", "chat-4"])
                 self.tearDown()
 
-    def test_a_chat_goes_before_cards_that_arrived_earlier_and_cards_keep_their_own_order(self):
+    def test_a_chat_goes_before_cards_that_arrived_earlier_and_cards_keep_their_own_order(self) -> None:
         self.hold()
         self.arrive("card-1", False)
         self.arrive("card-2", False)
@@ -179,7 +188,7 @@ class TicketTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["chat-1", "card-1", "card-2"])
 
-    def test_a_send_arriving_just_after_a_release_does_not_jump_the_waiting_ones(self):
+    def test_a_send_arriving_just_after_a_release_does_not_jump_the_waiting_ones(self) -> None:
         for round_number in range(6):
             with self.subTest(round=round_number):
                 self.setUp()
@@ -196,12 +205,12 @@ class TicketTests(LineCase):
 
 
 class ExistingChecksTests(LineCase):
-    def test_one_send_is_active_at_a_time_across_both_kinds(self):
+    def test_one_send_is_active_at_a_time_across_both_kinds(self) -> None:
         inside = []
         worst = []
         guard = threading.Lock()
 
-        def work(chat):
+        def work(chat: bool) -> None:
             try:
                 self.line.take(window(8.0), chat)
             except mail_gateway.SendBusy:
@@ -224,7 +233,7 @@ class ExistingChecksTests(LineCase):
         self.assertTrue(worst)
         self.assertEqual(max(worst), 1)
 
-    def test_a_waiter_that_runs_out_of_its_time_is_refused_leaves_the_queue_and_frees_its_place(self):
+    def test_a_waiter_that_runs_out_of_its_time_is_refused_leaves_the_queue_and_frees_its_place(self) -> None:
         self.hold()
         short = self.arrive("short", True, seconds=0.2)
         self.assertTrue(short.finished.wait(2))
@@ -235,7 +244,7 @@ class ExistingChecksTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["chat-1", "chat-2", "chat-3", "chat-4"])
 
-    def test_a_card_that_runs_out_of_its_time_frees_its_place_too(self):
+    def test_a_card_that_runs_out_of_its_time_frees_its_place_too(self) -> None:
         self.hold()
         short = self.arrive("short", False, seconds=0.2)
         self.assertTrue(short.finished.wait(2))
@@ -245,7 +254,7 @@ class ExistingChecksTests(LineCase):
         self.release()
         self.finish()
 
-    def test_a_send_that_arrives_with_no_time_left_is_refused_and_does_not_take_the_line(self):
+    def test_a_send_that_arrives_with_no_time_left_is_refused_and_does_not_take_the_line(self) -> None:
         for chat in (True, False):
             with self.subTest(chat=chat):
                 with self.assertRaises(mail_gateway.SendBusy):
@@ -253,7 +262,7 @@ class ExistingChecksTests(LineCase):
                 self.line.take(window(1.0), chat)
                 self.line.release()
 
-    def test_a_waiter_that_reaches_the_head_with_no_time_left_is_refused_and_the_line_goes_on(self):
+    def test_a_waiter_that_reaches_the_head_with_no_time_left_is_refused_and_the_line_goes_on(self) -> None:
         self.hold()
         short = self.arrive("short", True, seconds=0.15)
         later = self.arrive("later", True)
@@ -264,27 +273,29 @@ class ExistingChecksTests(LineCase):
         self.finish()
         self.assertEqual(self.order, ["later"])
 
-    def test_the_refusals_are_the_fixed_class_with_fixed_words(self):
+    def test_the_refusals_are_the_fixed_class_with_fixed_words(self) -> None:
         self.assertTrue(issubclass(mail_gateway.SendBusy, OSError))
         self.hold()
         for number in range(1, 5):
             self.arrive(f"chat-{number}", True)
         refused = self.arrive("fifth", True)
-        self.assertEqual((type(refused.error), str(refused.error)), (mail_gateway.SendBusy, "too many sends are waiting"))
+        self.assertEqual(
+            (type(refused.error), str(refused.error)), (mail_gateway.SendBusy, "too many sends are waiting")
+        )
         self.release()
         self.finish()
 
-    def test_a_card_refusal_is_the_usual_503_and_a_chat_refusal_the_usual_502_cause(self):
+    def test_a_card_refusal_is_the_usual_503_and_a_chat_refusal_the_usual_502_cause(self) -> None:
         error = mail_gateway.SendBusy("too many sends are waiting")
         self.assertEqual(application.CardApplication._failure(error).status, 503)
 
 
 class GatewayKindTests(unittest.TestCase):
-    def test_send_takes_the_line_as_a_card_and_send_chat_takes_it_as_a_chat(self):
+    def test_send_takes_the_line_as_a_card_and_send_chat_takes_it_as_a_chat(self) -> None:
         calls = []
 
         class Recording(mail_gateway.SendLine):
-            def take(self, window, chat=False):
+            def take(self, window: mailstate.Window, chat: bool = False) -> None:
                 calls.append(chat)
                 super().take(window, chat)
 
@@ -298,12 +309,12 @@ class GatewayKindTests(unittest.TestCase):
 
 
 class MixedLoadTests(unittest.TestCase):
-    def card_send(self, rig, key, outcomes):
-        def work():
+    def card_send(self, rig: Rig, key: str, outcomes: dict[str, str | mail_gateway.SendBusy]) -> threading.Thread:
+        def work() -> None:
             rig_ident[key] = threading.get_ident()
             try:
                 outcomes[key] = rig.env.service.mail.send("bot-b", f"COMMENT: {key}", f"Words {key}", f"card-{key}")
-            except Exception as error:
+            except mail_gateway.SendBusy as error:
                 outcomes[key] = error
 
         rig_ident = rig.idents
@@ -313,12 +324,12 @@ class MixedLoadTests(unittest.TestCase):
         pause(STEP)
         return thread
 
-    def hold(self, rig):
+    def hold(self, _rig: Rig) -> Callable[[], None]:
         line = mail_gateway._SEND_LINE
         line.take(window(60.0), False)
-        released = []
+        released: list[bool] = []
 
-        def release():
+        def release() -> None:
             if not released:
                 released.append(True)
                 line.release()
@@ -326,10 +337,10 @@ class MixedLoadTests(unittest.TestCase):
         self.addCleanup(release)
         return release
 
-    def test_with_one_sender_active_and_four_card_sends_trying_a_chat_still_gets_a_place_and_goes_first(self):
+    def test_with_one_sender_active_and_four_card_sends_trying_a_chat_still_gets_a_place_and_goes_first(self) -> None:
         rig = Rig(self)
         release = self.hold(rig)
-        outcomes = {}
+        outcomes: dict[str, str | mail_gateway.SendBusy] = {}
         with quiet():
             for key in ("k1", "k2", "k3", "k4"):
                 self.card_send(rig, key, outcomes)
@@ -344,14 +355,16 @@ class MixedLoadTests(unittest.TestCase):
                 thread.join(timeout=10)
         self.assertEqual(rig.results["chat"].status, 200)
         self.assertTrue(all(isinstance(outcomes[key], str) for key in ("k1", "k2", "k3")))
-        self.assertEqual(application.CardApplication._failure(outcomes["k4"]).status, 503)
+        refused = outcomes["k4"]
+        assert isinstance(refused, mail_gateway.SendBusy)
+        self.assertEqual(application.CardApplication._failure(refused).status, 503)
         self.assertEqual(rig.source.runs(), [rig.idents[key] for key in ("chat", "k1", "k2", "k3")])
         self.assertTrue(rig.source.one_at_a_time())
 
-    def test_two_chats_queued_in_a_known_order_reach_mail_in_that_order_with_cards_in_between(self):
+    def test_two_chats_queued_in_a_known_order_reach_mail_in_that_order_with_cards_in_between(self) -> None:
         rig = Rig(self)
         release = self.hold(rig)
-        outcomes = {}
+        outcomes: dict[str, str | mail_gateway.SendBusy] = {}
         with quiet():
             rig.start("a")
             pause(STEP)
@@ -367,7 +380,7 @@ class MixedLoadTests(unittest.TestCase):
         self.assertEqual(sorted(rig.statuses().values()), [200, 200, 200])
         self.assertEqual(rig.source.runs(), [rig.idents[key] for key in ("a", "b", "c", "k1")])
 
-    def test_a_refused_chat_is_502_mail_with_the_fixed_cause_and_the_line_works_again_after(self):
+    def test_a_refused_chat_is_502_mail_with_the_fixed_cause_and_the_line_works_again_after(self) -> None:
         import contextlib
         import io
 

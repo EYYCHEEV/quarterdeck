@@ -47,7 +47,7 @@ class FakeOidc:
     def exchange_code(self, code, verifier, nonce, *, auth_started):
         self.exchanges.append((code, verifier, nonce))
         if code != "accepted-code":
-            raise approval_security.ApprovalRefused("uniform refusal")
+            raise approval_security.ApprovalRefusedError("uniform refusal")
         return oidc.FreshIdentity("captain-subject", auth_started)
 
 

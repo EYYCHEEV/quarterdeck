@@ -1,0 +1,41 @@
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = [
+  "A",
+  "ARG",
+  "B",
+  "BLE",
+  "C4",
+  "E",
+  "ERA",
+  "F",
+  "FURB",
+  "I",
+  "ISC",
+  "N",
+  "PERF",
+  "PIE",
+  "PLE",
+  "PLW",
+  "RET",
+  "RSE",
+  "RUF",
+  "SIM",
+  "T10",
+  "UP",
+  "W",
+]
+
+[lint.isort]
+known-first-party = [
+  "agent_fuzzer",
+  "browser_surface",
+  "oracle",
+  "reference_server",
+  "reference_target",
+  "user_stories",
+  "verification_contract",
+  "wire_target",
+]

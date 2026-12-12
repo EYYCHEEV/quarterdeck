@@ -109,8 +109,8 @@ class RefusalStageTests(unittest.TestCase):
             redirect_uri="https://approval.example.invalid/captain/oidc/callback",
             clock=Clock(),
         )
-        captain_auth._authority = None
-        self.addCleanup(setattr, captain_auth, "_authority", None)
+        captain_auth._Installed.authority = None
+        self.addCleanup(setattr, captain_auth._Installed, "authority", None)
         captain_auth.install(self.state, self.provider)
         self.app = approval_app.ApprovalApplication(
             self.state,
@@ -167,7 +167,7 @@ class RefusalStageTests(unittest.TestCase):
         )
 
     def forget_returns(self):
-        captain_auth._authority._returns.clear()
+        captain_auth._Installed.authority._returns.clear()
 
     def open_state_count(self):
         with self.state._connect() as database:
@@ -338,7 +338,7 @@ class RefusalStageTests(unittest.TestCase):
 
     def test_expired_return_record_logs_no_return(self):
         state, browser, _ = self.start()
-        captain_auth._authority._returns[state] = replace(captain_auth._authority._returns[state], expires=self.clock.value)
+        captain_auth._Installed.authority._returns[state] = replace(captain_auth._Installed.authority._returns[state], expires=self.clock.value)
         self.refused_with("state-binding-no-return", lambda: self.callback(state, browser))
         self.assertEqual(ParsedConnection.made, [])
 

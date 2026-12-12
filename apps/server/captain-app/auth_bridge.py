@@ -23,7 +23,7 @@ class SessionGrant:
 class ApprovalAuthClient:
     def __init__(self, socket_path: str) -> None:
         if not isinstance(socket_path, str) or not socket_path.startswith("/"):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Captain auth socket path is invalid"
             )
         self.socket_path = socket_path
@@ -34,7 +34,7 @@ class ApprovalAuthClient:
             separators=(",", ":"),
         ).encode("utf-8") + b"\n"
         if len(request) > MAX_REPLY_BYTES:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Captain auth request is too large"
             )
         try:
@@ -51,7 +51,7 @@ class ApprovalAuthClient:
                         break
                     answer.extend(chunk)
         except OSError:
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Captain auth service is unavailable"
             ) from None
         try:
@@ -59,7 +59,7 @@ class ApprovalAuthClient:
                 raise ValueError
             document = json.loads(answer)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Captain auth response is invalid"
             ) from None
         finally:
@@ -76,15 +76,15 @@ class ApprovalAuthClient:
             or not math.isfinite(document["freshUntil"])
             or document["freshUntil"] < 0
         ):
-            raise approval_security.ApprovalRefused("Captain auth response is invalid")
+            raise approval_security.ApprovalRefusedError("Captain auth response is invalid")
         if document["ok"] is False:
             if document["csrf"] or document["freshUntil"] != 0:
-                raise approval_security.ApprovalRefused("Captain auth response is invalid")
+                raise approval_security.ApprovalRefusedError("Captain auth response is invalid")
             if document["freshRequired"]:
-                raise approval_security.FreshSignInRequired("Fresh sign-in is required")
+                raise approval_security.FreshSignInRequiredError("Fresh sign-in is required")
             raise application.SessionRefused("Captain auth session was refused")
         if document["freshRequired"]:
-            raise approval_security.ApprovalRefused("Captain auth response is invalid")
+            raise approval_security.ApprovalRefusedError("Captain auth response is invalid")
         return document
 
 
@@ -133,7 +133,7 @@ class SocketApprovalGate:
         headers = approval_app.ApprovalApplication._headers(request)
         host = headers.get("x-forwarded-host")
         if not host or headers.get("origin") != "https://" + host:
-            raise approval_security.ApprovalRefused("approval origin is invalid")
+            raise approval_security.ApprovalRefusedError("approval origin is invalid")
 
     def admit_post(self, request: approval_app.Request) -> None:
         self._origin(request)
@@ -171,15 +171,15 @@ class SocketApprovalGate:
         return SessionGrant(answer["csrf"], answer["freshUntil"])
 
     @staticmethod
-    def issue_csrf(grant: SessionGrant) -> str:
+    def issue_csrf(grant: object) -> str:
         if not isinstance(grant, SessionGrant):
-            raise approval_security.ApprovalRefused(
+            raise approval_security.ApprovalRefusedError(
                 "Captain auth grant is invalid"
             )
         return grant.csrf
 
     @staticmethod
-    def fresh_until(grant: SessionGrant) -> float:
+    def fresh_until(grant: object) -> float:
         if not isinstance(grant, SessionGrant):
-            raise approval_security.ApprovalRefused("Captain auth grant is invalid")
+            raise approval_security.ApprovalRefusedError("Captain auth grant is invalid")
         return grant.fresh_until

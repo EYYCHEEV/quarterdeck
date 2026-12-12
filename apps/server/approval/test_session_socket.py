@@ -44,5 +44,5 @@ class SessionSocketTests(SessionPageTests):
         service = captain_auth_socket.CaptainAuthSocketService(captain_auth, self.app, socket_dir / 's', expected_uid=os.getuid(), socket_mode=0o660, socket_gid=os.getgid())
         request = self.request('/captain/cards/test-1/answer', self.header(cookies), method='POST')
         payload = {'operation': 'authorize-post', 'session': cookies['__Host-qd-approval'], 'csrf': csrf, 'request': auth_bridge.SocketApprovalGate._request_facts(request)}
-        with self.assertRaises(approval_security.FreshSignInRequired):
+        with self.assertRaises(approval_security.FreshSignInRequiredError):
             service._authorize(payload)

@@ -913,7 +913,7 @@ class SocketBackendBotTests(BackendCase):
             backend = server.ApprovalSocketBackend(
                 "approve.sock", self.folder
             )
-            with self.assertRaises(approval_security.ApprovalRefused):
+            with self.assertRaises(approval_security.ApprovalRefusedError):
                 backend.approve("ABCDEFGH")
         asked.assert_not_called()
         self.assertFalse(self.target.exists())

@@ -148,7 +148,7 @@ def check_manifest(manifest, repository=REPOSITORY):
         validator = manifest_validator(service)
         try:
             validator.validate_manifest_document(document)
-        except validator.PackageRefused:
+        except validator.PackageRefusedError:
             problems.append("manifest schema refused: " + manifest.name)
     for text in strings(document):
         normalized = text.lower()

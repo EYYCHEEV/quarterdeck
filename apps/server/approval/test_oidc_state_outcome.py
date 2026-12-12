@@ -108,7 +108,7 @@ class OidcOutcomeTests(unittest.TestCase):
         self.assertFalse(self.state.consume_oidc(started.state, started.browser))
 
     def test_badly_formed_state_material_is_refused_as_unknown_state(self):
-        with self.assertRaises(approval_security.ApprovalRefused) as caught:
+        with self.assertRaises(approval_security.ApprovalRefusedError) as caught:
             self.state.oidc_material("bad state!")
         self.assertEqual(
             approval_security.refusal_stage(caught.exception),

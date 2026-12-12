@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>agy-prep permission check: test report</title>
+    <style>
+      body {
+        margin: 16px;
+        font: 14px/1.5 ui-monospace, Menlo, monospace;
+        color: #17232c;
+        background: #fffdf8;
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0 0 8px;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      td,
+      th {
+        text-align: left;
+        padding: 4px 8px;
+        border-bottom: 1px solid #d9d0c1;
+      }
+      .ok {
+        color: #1a6e2e;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>agy-prep permission check: 99 of 99 passed</h1>
+    <table>
+      <tr>
+        <th>Suite</th>
+        <th>umask</th>
+        <th>Result</th>
+      </tr>
+      <tr>
+        <td>test_group_check</td>
+        <td>0002</td>
+        <td class="ok">PASS 41/41</td>
+      </tr>
+      <tr>
+        <td>test_group_check</td>
+        <td>0022</td>
+        <td class="ok">PASS 41/41</td>
+      </tr>
+      <tr>
+        <td>test_prep_cli</td>
+        <td>0022</td>
+        <td class="ok">PASS 17/17</td>
+      </tr>
+    </table>
+    <p id="script-state">Scripts are off in this preview.</p>
+    <script>
+      document.getElementById("script-state").textContent = "A script ran in this preview.";
+    </script>
+  </body>
+</html>

@@ -11,18 +11,18 @@ import approval_security
 
 
 class Clock:
-    def __init__(self, value=1000.0):
+    def __init__(self, value: float = 1000.0) -> None:
         self.value = value
 
-    def __call__(self):
+    def __call__(self) -> float:
         return self.value
 
 
 class TokenSource:
-    def __init__(self):
+    def __init__(self) -> None:
         self.value = 0
 
-    def __call__(self, size):
+    def __call__(self, size: int) -> bytes:
         self.value += 1
         return bytes([self.value]) * size
 

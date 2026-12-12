@@ -59,7 +59,7 @@ class CookielessCase(SignInPagesCase):
             return database.execute("SELECT count(*) FROM login_failure").fetchone()[0]
 
     def returns(self):
-        return dict(captain_auth._authority._returns)
+        return dict(captain_auth._Installed.authority._returns)
 
     def assert_signed_in(self, response):
         self.assertEqual(response.status, 303)
@@ -123,7 +123,7 @@ class CookielessCallbackTests(CookielessCase):
 
         def no_return():
             state, browser = self.start_login()
-            captain_auth._authority._returns.clear()
+            captain_auth._Installed.authority._returns.clear()
             return self.with_cookie(state, browser)
 
         for act in (no_cookie, cookie_mismatch, unknown_state, no_return):
@@ -240,8 +240,8 @@ class CookielessStateApiTests(CookielessCase):
                 self.assertFalse(self.state.consume_oidc(state, cookie))
                 self.assertEqual(len(self.open_rows()), 1)
                 self.assert_untouched(state, rows, returns)
-                with self.assertRaises(approval_security.ApprovalRefused) as caught:
-                    captain_auth._authority.consume_return(state, cookie)
+                with self.assertRaises(approval_security.ApprovalRefusedError) as caught:
+                    captain_auth._Installed.authority.consume_return(state, cookie)
                 self.assertEqual(
                     approval_security.refusal_stage(caught.exception),
                     "state-binding-no-cookie",
@@ -267,7 +267,7 @@ class CookielessStateApiTests(CookielessCase):
         state, browser = self.start_login()
         self.assertEqual(self.state.consume_oidc_outcome(state, None), "no-cookie")
         bound = self.state.device_verifier(self.device_cookies[state])
-        self.assertEqual(captain_auth._authority.consume_return(state, browser, bound).next_path, CHAT)
+        self.assertEqual(captain_auth._Installed.authority.consume_return(state, browser, bound).next_path, CHAT)
 
 
 if __name__ == "__main__":

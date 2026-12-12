@@ -4,14 +4,17 @@ import json
 import sys
 import tokenize
 import unittest
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, TypeVar, Unpack, overload
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-sys.dont_write_bytecode = True
+import lane_paths
+
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent / "qd-web"
+PKG = lane_paths.PKG
 sys.path.insert(0, str(PKG))
 
 import cards
@@ -22,7 +25,7 @@ import test_chat_r3_mail as gateway
 from checker_adapter import LaneAChecker
 from r3_helpers import R3Env
 from test_cards import FakeMail, FixtureChecker, card, message
-from test_chat_server import ACCOUNT, BASE_TIME, STEWARD, answer, request
+from test_chat_server import ACCOUNT, BASE_TIME, STEWARD, RequestOptions, answer, request
 
 ET = ZoneInfo("America/New_York")
 FIRST = datetime.fromtimestamp(BASE_TIME, ET).isoformat(timespec="seconds")
@@ -34,7 +37,8 @@ BUSY = (503, {"error": "request unavailable"})
 REGISTRY = {"format": 1, "steward": STEWARD, "captain": ACCOUNT, "projects": {"Repo": "repo-lead"}}
 REAL_CARD_SUBJECT = "CARD: Choose a thing"
 REAL_CARD_BODY = (
-    '{"about":"We need one pick.","card":"repo-lead-1","category":["strategy"],"context":"Some context for the choice.",'
+    '{"about":"We need one pick.","card":"repo-lead-1","category":["strategy"],'
+    '"context":"Some context for the choice.",'
     '"id":"repo-lead-1","lane":"Launch","options":[{"cons":["rough"],"label":"A. First","pick":true,"pros":["fast"]},'
     '{"cons":["safe"],"label":"B. Second","pros":["slow"]}],"pick_why":"It is fast and good enough.","project":"Repo",'
     '"qd":"card/1","title":"Choose a thing"}'
@@ -42,29 +46,29 @@ REAL_CARD_BODY = (
 MASKED_NOTE = "call 203.0.113.5 now"
 
 
-def clock_text(seconds):
+def clock_text(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, ET).strftime("%-I:%M %p")
 
 
-def at_text(seconds):
+def at_text(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, ET).isoformat(timespec="seconds")
 
 
-def answer_document(**changes):
+def answer_document(**changes: object) -> dict[str, object]:
     document = {"qd": "answer/1", "card": "repo-lead-1", "rev": 1, "pick": "A", "note": "Use the first", "at": FIRST}
     document.update(changes)
     return document
 
 
-def encode(document):
+def encode(document: dict[str, object]) -> str:
     return json.dumps(document, separators=(",", ":"), sort_keys=True)
 
 
-def answer_body(**changes):
+def answer_body(**changes: object) -> str:
     return encode(answer_document(**changes))
 
 
-def creates(source):
+def creates(source: gateway.JmapServer) -> int:
     return sum(
         1
         for request_calls in source.posts
@@ -73,7 +77,7 @@ def creates(source):
     )
 
 
-def answers_sent(source):
+def answers_sent(source: gateway.JmapServer) -> list[tuple[str, str]]:
     return [
         (row["to"][0]["email"].partition("@")[0], row["bodyValues"]["1"]["value"])
         for row in source.emails.values()
@@ -81,68 +85,78 @@ def answers_sent(source):
     ]
 
 
-def sent_row(source):
+def sent_row(source: gateway.JmapServer) -> dict[str, Any]:
     [identifier] = [name for name, row in source.emails.items() if row["mailboxIds"].get("sent")]
     return source.emails[identifier]
 
 
 class FlakyServer(gateway.JmapServer):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.fail_to = None
+        self.fail_to: str | None = None
 
-    def answer(self, name, arguments):
+    def answer(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if self.fail_to is not None and name == "Email/set" and "create" in arguments:
             made = arguments["create"]["m"]
             if any(entry["email"].startswith(self.fail_to + "@") for entry in made["to"]):
-                raise gateway.Unknown("serverFail")
+                raise gateway.UnknownError("serverFail")
         return super().answer(name, arguments)
 
 
-def card_world(server=None, subject="CARD: Choose", body=None):
+ServerT = TypeVar("ServerT", bound=gateway.JmapServer)
+
+
+def card_world(
+    server: gateway.JmapServer | None = None, subject: str = "CARD: Choose", body: str | None = None
+) -> gateway.JmapServer:
     source = server if server is not None else gateway.JmapServer()
-    document = body if body is not None else json.dumps(card("repo-lead-1", "Repo", "Launch", "Choose"), separators=(",", ":"))
+    document = (
+        body if body is not None else json.dumps(card("repo-lead-1", "Repo", "Launch", "Choose"), separators=(",", ":"))
+    )
     source.add("inbox", "repo-lead", ACCOUNT, subject, document, "j-card", "card-1")
     return source
 
 
 class AnswerEnv(R3Env):
-    def __init__(self, case, source, checker=None):
+    def __init__(
+        self, case: unittest.TestCase, source: gateway.JmapServer, checker: cards.CardChecker | None = None
+    ) -> None:
         self.source = source
         self.box = gateway.adapter(source)
         super().__init__(case, checker=checker if checker is not None else FixtureChecker())
 
-    def rewire(self, names=None):
-        self.mail = self.box
-        super().rewire(names)
+    def gateway(self) -> cards.MailGateway:
+        return self.box
 
-    def answer_card(self, pick="A", note="Use the first", rev=1, **options):
+    def answer_card(
+        self, pick: str = "A", note: str = "Use the first", rev: int = 1, **options: Unpack[RequestOptions]
+    ) -> tuple[int, Any]:
         payload = {"rev": rev, "pick": pick, "note": note, "csrf": "csrf-now"}
         return answer(self.web.handle(request("POST", PATH, payload, **options)))
 
 
 class SendAnswerTests(gateway.MailCase):
-    def box(self):
+    def box(self) -> tuple[gateway.JmapServer, mail_gateway.CaptainMailbox]:
         source = gateway.JmapServer()
         return source, gateway.adapter(source)
 
-    def first(self, box):
+    def first(self, box: mail_gateway.CaptainMailbox) -> str | None:
         return box.send_answer("repo-lead", SUBJECT, answer_body(), KEY)
 
-    def test_a_first_answer_is_sent_once_and_reports_no_earlier_time(self):
+    def test_a_first_answer_is_sent_once_and_reports_no_earlier_time(self) -> None:
         source, box = self.box()
         self.assertIsNone(self.first(box))
         self.assertEqual(creates(source), 1)
         self.assertEqual(answers_sent(source), [("repo-lead", answer_body())])
 
-    def test_the_same_words_again_is_a_plain_success_with_no_second_mail(self):
+    def test_the_same_words_again_is_a_plain_success_with_no_second_mail(self) -> None:
         source, box = self.box()
         self.first(box)
         self.assertIsNone(self.first(box))
         self.assertEqual(creates(source), 1)
         self.assertEqual(source.refused, [])
 
-    def test_only_another_time_counts_as_sent_and_reports_the_first_time(self):
+    def test_only_another_time_counts_as_sent_and_reports_the_first_time(self) -> None:
         source, box = self.box()
         self.first(box)
         again = box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + LATER)), KEY)
@@ -150,20 +164,22 @@ class SendAnswerTests(gateway.MailCase):
         self.assertEqual(creates(source), 1)
         self.assertEqual(answers_sent(source), [("repo-lead", answer_body())])
 
-    def test_the_first_time_is_given_back_exactly_as_it_was_written(self):
-        source, box = self.box()
+    def test_the_first_time_is_given_back_exactly_as_it_was_written(self) -> None:
+        _, box = self.box()
         box.send_answer("repo-lead", SUBJECT, answer_body(at="2024-11-06T01:56:00Z"), KEY)
         again = box.send_answer("repo-lead", SUBJECT, answer_body(at=FIRST), KEY)
         self.assertEqual(again, "2024-11-06T01:56:00Z")
 
-    def test_a_repeat_of_a_repeat_still_reports_the_first_time_and_makes_nothing(self):
+    def test_a_repeat_of_a_repeat_still_reports_the_first_time_and_makes_nothing(self) -> None:
         source, box = self.box()
         self.first(box)
         for number in range(1, 4):
-            self.assertEqual(box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + number * LATER)), KEY), FIRST)
+            self.assertEqual(
+                box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + number * LATER)), KEY), FIRST
+            )
         self.assertEqual(creates(source), 1)
 
-    def test_anything_but_the_time_that_differs_keeps_the_refusal_and_the_first_mail(self):
+    def test_anything_but_the_time_that_differs_keeps_the_refusal_and_the_first_mail(self) -> None:
         cases = {
             "another note": answer_document(note="Use the second"),
             "an empty note": answer_document(note=""),
@@ -189,7 +205,7 @@ class SendAnswerTests(gateway.MailCase):
                 self.assertEqual(creates(source), 1)
                 self.assertEqual(answers_sent(source), [("repo-lead", answer_body())])
 
-    def test_a_body_that_is_not_an_answer_object_keeps_the_refusal(self):
+    def test_a_body_that_is_not_an_answer_object_keeps_the_refusal(self) -> None:
         for label, body in (("text", "just words"), ("a list", "[1]"), ("a number", "5"), ("null", "null")):
             with self.subTest(label=label):
                 source, box = self.box()
@@ -198,8 +214,10 @@ class SendAnswerTests(gateway.MailCase):
                     box.send_answer("repo-lead", SUBJECT, body, KEY)
                 self.assertEqual(creates(source), 1)
 
-    def test_a_kept_copy_that_differs_from_the_message_in_sender_recipient_subject_or_message_id_keeps_the_refusal(self):
-        cases = {
+    def test_a_kept_copy_that_differs_from_the_message_in_sender_recipient_subject_or_message_id_keeps_the_refusal(
+        self,
+    ) -> None:
+        cases: dict[str, Callable[[dict[str, Any]], None]] = {
             "another sender": lambda row: row.update({"from": [{"email": "bot-x@qd.invalid"}]}),
             "another recipient": lambda row: row.update({"to": [{"email": "bot-x@qd.invalid"}]}),
             "another subject": lambda row: row.update({"subject": "ANSWER: repo-lead-1 B"}),
@@ -214,7 +232,7 @@ class SendAnswerTests(gateway.MailCase):
                     box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + LATER)), KEY)
                 self.assertEqual(creates(source), 1)
 
-    def test_a_kept_body_that_is_not_a_usable_answer_keeps_the_refusal(self):
+    def test_a_kept_body_that_is_not_a_usable_answer_keeps_the_refusal(self) -> None:
         cases = {
             "not json": "words",
             "a list": "[]",
@@ -234,37 +252,38 @@ class SendAnswerTests(gateway.MailCase):
                     box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + LATER)), KEY)
                 self.assertEqual(creates(source), 1)
 
-    def test_a_refusal_with_no_kept_copy_is_raised_as_it_was(self):
+    def test_a_refusal_with_no_kept_copy_is_raised_as_it_was(self) -> None:
         source, box = self.box()
         with self.assertRaises(qd_jmap.Refused):
             box.send_answer("repo-lead", SUBJECT, answer_body(), "k" * 201)
         self.assertEqual(creates(source), 0)
 
-    def test_a_refusal_that_is_not_about_the_key_is_raised_as_it_was(self):
+    def test_a_refusal_that_is_not_about_the_key_is_raised_as_it_was(self) -> None:
         source, box = self.box()
         for recipient, subject in (("Not A Bot", SUBJECT), ("repo-lead", "two\nlines"), ("repo-lead", "   ")):
-            with self.subTest(recipient=recipient, subject=subject):
-                with self.assertRaises(qd_jmap.Refused):
-                    box.send_answer(recipient, subject, answer_body(), KEY)
+            with self.subTest(recipient=recipient, subject=subject), self.assertRaises(qd_jmap.Refused):
+                box.send_answer(recipient, subject, answer_body(), KEY)
         self.assertEqual(creates(source), 0)
 
-    def test_a_busy_send_line_passes_through_with_no_look_at_the_kept_copy(self):
+    def test_a_busy_send_line_passes_through_with_no_look_at_the_kept_copy(self) -> None:
         source, box = self.box()
         self.first(box)
         http = len(source.http)
-        with mock.patch.object(mail_gateway._SEND_LINE, "take", side_effect=mail_gateway.SendBusy("busy")):
-            with self.assertRaises(mail_gateway.SendBusy):
-                box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + LATER)), KEY)
+        with (
+            mock.patch.object(mail_gateway._SEND_LINE, "take", side_effect=mail_gateway.SendBusy("busy")),
+            self.assertRaises(mail_gateway.SendBusy),
+        ):
+            box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + LATER)), KEY)
         self.assertEqual(len(source.http), http)
 
-    def test_a_mail_failure_passes_through_with_no_look_at_the_kept_copy(self):
+    def test_a_mail_failure_passes_through_with_no_look_at_the_kept_copy(self) -> None:
         source, box = self.box()
         source.broken["Email/set"] = 503
         with self.assertRaises(qd_jmap.MailFailed):
             box.send_answer("repo-lead", SUBJECT, answer_body(), KEY)
         self.assertEqual([name for name, arguments, call_id in source.posts[-1]], ["Email/set", "EmailSubmission/set"])
 
-    def test_a_closed_mailbox_passes_through_with_no_request(self):
+    def test_a_closed_mailbox_passes_through_with_no_request(self) -> None:
         source, box = self.box()
         self.first(box)
         box.close()
@@ -273,7 +292,7 @@ class SendAnswerTests(gateway.MailCase):
             box.send_answer("repo-lead", SUBJECT, answer_body(at=at_text(BASE_TIME + LATER)), KEY)
         self.assertEqual(len(source.http), http)
 
-    def test_the_kept_copy_look_costs_the_same_as_the_one_chat_makes(self):
+    def test_the_kept_copy_look_costs_the_same_as_the_one_chat_makes(self) -> None:
         source, box = self.box()
         self.first(box)
         mark = len(source.posts)
@@ -284,17 +303,41 @@ class SendAnswerTests(gateway.MailCase):
 
 
 class AnswerRouteTests(gateway.MailCase):
-    def world(self, server=None, checker=None, subject="CARD: Choose", body=None):
+    @overload
+    def world(
+        self,
+        server: None = None,
+        checker: cards.CardChecker | None = None,
+        subject: str = "CARD: Choose",
+        body: str | None = None,
+    ) -> tuple[gateway.JmapServer, AnswerEnv]: ...
+
+    @overload
+    def world(
+        self,
+        server: ServerT,
+        checker: cards.CardChecker | None = None,
+        subject: str = "CARD: Choose",
+        body: str | None = None,
+    ) -> tuple[ServerT, AnswerEnv]: ...
+
+    def world(
+        self,
+        server: gateway.JmapServer | None = None,
+        checker: cards.CardChecker | None = None,
+        subject: str = "CARD: Choose",
+        body: str | None = None,
+    ) -> tuple[gateway.JmapServer, AnswerEnv]:
         source = card_world(server, subject, body)
         env = AnswerEnv(self, source, checker)
         env.refresh()
         return source, env
 
-    def kinds(self, env):
+    def kinds(self, env: AnswerEnv) -> list[str]:
         env.refresh()
         return [item["kind"] for item in env.service.card("repo-lead-1")["thread"]]
 
-    def test_answering_twice_is_200_both_times_with_the_first_time_and_one_mail_per_recipient(self):
+    def test_answering_twice_is_200_both_times_with_the_first_time_and_one_mail_per_recipient(self) -> None:
         source, env = self.world()
         first = env.answer_card()
         env.now += LATER
@@ -308,24 +351,24 @@ class AnswerRouteTests(gateway.MailCase):
         self.assertEqual({json.loads(body)["at"] for recipient, body in answers_sent(source)}, {FIRST})
         self.assertEqual(creates(source), made)
 
-    def test_the_card_thread_shows_one_answer_after_two_answers(self):
-        source, env = self.world()
+    def test_the_card_thread_shows_one_answer_after_two_answers(self) -> None:
+        _, env = self.world()
         env.answer_card()
         env.now += LATER
         env.answer_card()
         self.assertEqual(self.kinds(env).count("answer"), 1)
 
-    def test_ten_repeats_all_answer_200_with_the_first_time_and_make_no_mail(self):
+    def test_ten_repeats_all_answer_200_with_the_first_time_and_make_no_mail(self) -> None:
         source, env = self.world()
         first = env.answer_card()
         made = creates(source)
-        for number in range(1, 11):
+        for _ in range(1, 11):
             env.now += LATER
             self.assertEqual(env.answer_card(), first)
         self.assertEqual(creates(source), made)
         self.assertEqual(len(answers_sent(source)), 2)
 
-    def test_a_partial_earlier_send_is_completed_by_the_repeat(self):
+    def test_a_partial_earlier_send_is_completed_by_the_repeat(self) -> None:
         source, env = self.world(FlakyServer())
         source.fail_to = STEWARD
         self.assertEqual(env.answer_card(), BUSY)
@@ -340,7 +383,7 @@ class AnswerRouteTests(gateway.MailCase):
         self.assertEqual({json.loads(body)["at"] for recipient, body in sent}, {FIRST})
         self.assertEqual(len({body for recipient, body in sent}), 1)
 
-    def test_a_partial_earlier_send_shows_one_answer_in_the_card_thread(self):
+    def test_a_partial_earlier_send_shows_one_answer_in_the_card_thread(self) -> None:
         source, env = self.world(FlakyServer())
         source.fail_to = STEWARD
         env.answer_card()
@@ -349,7 +392,7 @@ class AnswerRouteTests(gateway.MailCase):
         env.answer_card()
         self.assertEqual(self.kinds(env).count("answer"), 1)
 
-    def test_a_third_try_after_a_completed_partial_makes_no_mail(self):
+    def test_a_third_try_after_a_completed_partial_makes_no_mail(self) -> None:
         source, env = self.world(FlakyServer())
         source.fail_to = STEWARD
         env.answer_card()
@@ -364,7 +407,7 @@ class AnswerRouteTests(gateway.MailCase):
         self.assertEqual(creates(source), made)
         self.assertEqual(len(answers_sent(source)), 2)
 
-    def test_a_first_attempt_that_sent_nothing_does_not_make_the_next_one_a_repeat(self):
+    def test_a_first_attempt_that_sent_nothing_does_not_make_the_next_one_a_repeat(self) -> None:
         source, env = self.world(FlakyServer())
         source.fail_to = "repo-lead"
         self.assertEqual(env.answer_card(), BUSY)
@@ -374,9 +417,11 @@ class AnswerRouteTests(gateway.MailCase):
         second = env.answer_card()
         self.assertEqual(second[0], 200)
         self.assertEqual(second[1]["message"], f"Got it: repo-lead-1 A at {clock_text(BASE_TIME + LATER)} ET")
-        self.assertEqual({json.loads(body)["at"] for recipient, body in answers_sent(source)}, {at_text(BASE_TIME + LATER)})
+        self.assertEqual(
+            {json.loads(body)["at"] for recipient, body in answers_sent(source)}, {at_text(BASE_TIME + LATER)}
+        )
 
-    def test_another_note_on_the_same_pick_keeps_todays_answer_and_sends_nothing(self):
+    def test_another_note_on_the_same_pick_keeps_todays_answer_and_sends_nothing(self) -> None:
         source, env = self.world()
         self.assertEqual(env.answer_card(note="Use the first")[0], 200)
         sent = answers_sent(source)
@@ -386,7 +431,7 @@ class AnswerRouteTests(gateway.MailCase):
         self.assertEqual(answers_sent(source), sent)
         self.assertEqual(creates(source), made)
 
-    def test_another_pick_is_a_new_answer_with_its_own_time(self):
+    def test_another_pick_is_a_new_answer_with_its_own_time(self) -> None:
         source, env = self.world()
         env.answer_card(pick="A")
         env.now += LATER
@@ -396,7 +441,7 @@ class AnswerRouteTests(gateway.MailCase):
         picks = sorted((recipient, json.loads(body)["pick"]) for recipient, body in answers_sent(source))
         self.assertEqual(picks, [(STEWARD, "A"), (STEWARD, "B"), ("repo-lead", "A"), ("repo-lead", "B")])
 
-    def test_a_busy_send_line_on_a_repeat_stays_503_and_makes_no_mail_request(self):
+    def test_a_busy_send_line_on_a_repeat_stays_503_and_makes_no_mail_request(self) -> None:
         source, env = self.world()
         env.answer_card()
         env.now += LATER
@@ -405,25 +450,39 @@ class AnswerRouteTests(gateway.MailCase):
             self.assertEqual(env.answer_card(), BUSY)
         self.assertEqual(len(source.http), http)
 
-    def test_a_card_that_is_not_open_is_still_400_and_sends_nothing(self):
+    def test_a_card_that_is_not_open_is_still_400_and_sends_nothing(self) -> None:
         source, env = self.world()
         before = len(source.http)
-        response = answer(env.web.handle(request("POST", "/captain/cards/repo-lead-9/answer", {"rev": 1, "pick": "A", "note": "n", "csrf": "csrf-now"})))
+        response = answer(
+            env.web.handle(
+                request(
+                    "POST",
+                    "/captain/cards/repo-lead-9/answer",
+                    {"rev": 1, "pick": "A", "note": "n", "csrf": "csrf-now"},
+                )
+            )
+        )
         self.assertEqual(response, (400, {"error": "request refused"}))
         self.assertEqual(len(source.http), before)
 
 
 class RealCheckerTests(gateway.MailCase):
-    def world(self, server=None):
+    @overload
+    def world(self, server: None = None) -> tuple[gateway.JmapServer, AnswerEnv]: ...
+
+    @overload
+    def world(self, server: ServerT) -> tuple[ServerT, AnswerEnv]: ...
+
+    def world(self, server: gateway.JmapServer | None = None) -> tuple[gateway.JmapServer, AnswerEnv]:
         source = card_world(server, REAL_CARD_SUBJECT, REAL_CARD_BODY)
-        holder = {}
-        checker = LaneAChecker(REGISTRY, clock=lambda: datetime.fromtimestamp(holder["env"].now, timezone.utc))
+        holder: dict[str, AnswerEnv] = {}
+        checker = LaneAChecker(REGISTRY, clock=lambda: datetime.fromtimestamp(holder["env"].now, UTC))
         env = AnswerEnv(self, source, checker)
         holder["env"] = env
         env.refresh()
         return source, env
 
-    def test_answering_twice_is_200_both_times_with_the_first_time_and_one_mail_per_recipient(self):
+    def test_answering_twice_is_200_both_times_with_the_first_time_and_one_mail_per_recipient(self) -> None:
         source, env = self.world()
         first = env.answer_card()
         env.now += LATER
@@ -436,7 +495,7 @@ class RealCheckerTests(gateway.MailCase):
         self.assertEqual({json.loads(body)["at"] for recipient, body in answers_sent(source)}, {FIRST})
         self.assertEqual(creates(source), made)
 
-    def test_the_two_mails_of_one_answer_have_the_same_words_and_the_thread_shows_one_answer(self):
+    def test_the_two_mails_of_one_answer_have_the_same_words_and_the_thread_shows_one_answer(self) -> None:
         source, env = self.world()
         env.answer_card()
         env.now += LATER
@@ -446,7 +505,7 @@ class RealCheckerTests(gateway.MailCase):
         kinds = [item["kind"] for item in env.service.card("repo-lead-1")["thread"]]
         self.assertEqual(kinds.count("answer"), 1)
 
-    def test_a_partial_earlier_send_is_completed_with_the_words_of_the_first_mail(self):
+    def test_a_partial_earlier_send_is_completed_with_the_words_of_the_first_mail(self) -> None:
         source, env = self.world(FlakyServer())
         source.fail_to = STEWARD
         self.assertEqual(env.answer_card(), BUSY)
@@ -460,7 +519,7 @@ class RealCheckerTests(gateway.MailCase):
         self.assertEqual(sent[STEWARD], sent["repo-lead"])
         self.assertEqual(json.loads(sent[STEWARD])["at"], FIRST)
 
-    def test_a_note_the_checker_masks_is_compared_as_masked_and_still_counts_as_a_repeat(self):
+    def test_a_note_the_checker_masks_is_compared_as_masked_and_still_counts_as_a_repeat(self) -> None:
         source, env = self.world()
         first = env.answer_card(note=MASKED_NOTE)
         self.assertEqual(first[0], 200)
@@ -471,7 +530,7 @@ class RealCheckerTests(gateway.MailCase):
         self.assertEqual(second, first)
         self.assertEqual(creates(source), made)
 
-    def test_another_note_keeps_todays_answer_with_the_real_checker(self):
+    def test_another_note_keeps_todays_answer_with_the_real_checker(self) -> None:
         source, env = self.world()
         self.assertEqual(env.answer_card(note="Use the first")[0], 200)
         sent = answers_sent(source)
@@ -479,8 +538,8 @@ class RealCheckerTests(gateway.MailCase):
         self.assertEqual(env.answer_card(note="Use the second"), BUSY)
         self.assertEqual(answers_sent(source), sent)
 
-    def test_a_note_that_differs_only_after_masking_is_the_same_answer(self):
-        source, env = self.world()
+    def test_a_note_that_differs_only_after_masking_is_the_same_answer(self) -> None:
+        _, env = self.world()
         first = env.answer_card(note="call 203.0.113.5 now")
         env.now += LATER
         second = env.answer_card(note="call 203.0.113.77 now")
@@ -489,12 +548,12 @@ class RealCheckerTests(gateway.MailCase):
 
 
 class ScriptedMail(FakeMail):
-    def __init__(self, messages, script):
+    def __init__(self, messages: Iterable[cards.MailMessage], script: Iterable[str | Exception | None]) -> None:
         super().__init__(messages)
         self.script = list(script)
-        self.asked = []
+        self.asked: list[tuple[str, str, str, str]] = []
 
-    def send_answer(self, recipient, subject, body, resend_key):
+    def send_answer(self, recipient: str, subject: str, body: str, resend_key: str) -> str | None:
         self.asked.append((recipient, subject, json.loads(body)["at"], resend_key))
         step = self.script.pop(0)
         if isinstance(step, Exception):
@@ -503,9 +562,11 @@ class ScriptedMail(FakeMail):
 
 
 class SecondBuildRefused(FixtureChecker):
-    errors = ("the rebuilt answer is refused",)
+    errors: tuple[str, ...] = ("the rebuilt answer is refused",)
 
-    def build_answers(self, card_id, revision, pick, note, at, poster):
+    def build_answers(
+        self, card_id: str, revision: int, pick: str, note: str, at: str, poster: str
+    ) -> tuple[list[tuple[str, str, str, str]], int, tuple[str, ...]]:
         if self.build_calls:
             self.build_calls.append(("answer", card_id, revision, pick))
             return [], 0, self.errors
@@ -517,29 +578,47 @@ class SecondBuildEmpty(SecondBuildRefused):
 
 
 class ServiceTests(unittest.TestCase):
-    NOW = datetime(2024, 11, 6, 2, 1, tzinfo=timezone.utc)
+    NOW = datetime(2024, 11, 6, 2, 1, tzinfo=UTC)
     EARLY = "2024-11-05T20:56:00-05:00"
     LATE = "2024-11-05T20:58:30-05:00"
 
-    def world(self, script, checker=None, poster="repo-lead"):
-        mail = ScriptedMail([message("m1", poster, "CARD: Choose", card("repo-lead-1", "Repo" if poster == "repo-lead" else "Fleet", "Launch", "Choose"))], script)
+    def world(
+        self,
+        script: Iterable[str | Exception | None],
+        checker: FixtureChecker | None = None,
+        poster: str = "repo-lead",
+    ) -> tuple[ScriptedMail, FixtureChecker, cards.CardService]:
+        mail = ScriptedMail(
+            [
+                message(
+                    "m1",
+                    poster,
+                    "CARD: Choose",
+                    card("repo-lead-1", "Repo" if poster == "repo-lead" else "Fleet", "Launch", "Choose"),
+                )
+            ],
+            script,
+        )
         checker = checker if checker is not None else FixtureChecker()
         service = cards.CardService(mail, checker)
         service.refresh()
         return mail, checker, service
 
-    def answered(self, service):
+    def answered(self, service: cards.CardService) -> dict[str, Any]:
         return service.answer("repo-lead-1", 1, "A", "Use the first", now=self.NOW)
 
-    def test_no_repeat_sends_every_mail_with_this_requests_time_and_builds_once(self):
+    def test_no_repeat_sends_every_mail_with_this_requests_time_and_builds_once(self) -> None:
         mail, checker, service = self.world([None, None])
         receipt = self.answered(service)
         self.assertEqual(receipt["message"], "Got it: repo-lead-1 A at 9:01 PM ET")
-        self.assertEqual([(entry[0], entry[2]) for entry in mail.asked], [("repo-lead", "2024-11-05T21:01:00-05:00"), ("bot-a", "2024-11-05T21:01:00-05:00")])
+        self.assertEqual(
+            [(entry[0], entry[2]) for entry in mail.asked],
+            [("repo-lead", "2024-11-05T21:01:00-05:00"), ("bot-a", "2024-11-05T21:01:00-05:00")],
+        )
         self.assertEqual(len([call for call in checker.build_calls if call[0] == "answer"]), 1)
 
-    def test_the_mails_go_to_the_poster_then_the_steward_with_their_own_keys(self):
-        mail, checker, service = self.world([None, None])
+    def test_the_mails_go_to_the_poster_then_the_steward_with_their_own_keys(self) -> None:
+        mail, _, service = self.world([None, None])
         self.answered(service)
         self.assertEqual(
             [(entry[0], entry[1], entry[3]) for entry in mail.asked],
@@ -549,92 +628,99 @@ class ServiceTests(unittest.TestCase):
             ],
         )
 
-    def test_a_repeat_at_the_poster_shows_the_first_time_and_rebuilds_the_missing_mail_with_it(self):
+    def test_a_repeat_at_the_poster_shows_the_first_time_and_rebuilds_the_missing_mail_with_it(self) -> None:
         mail, checker, service = self.world([self.EARLY, None])
         receipt = self.answered(service)
         self.assertEqual(receipt["message"], "Got it: repo-lead-1 A at 8:56 PM ET")
         self.assertEqual([entry[2] for entry in mail.asked], ["2024-11-05T21:01:00-05:00", self.EARLY])
         self.assertEqual(len([call for call in checker.build_calls if call[0] == "answer"]), 2)
 
-    def test_the_rebuilt_mail_is_checked_again_before_it_is_sent(self):
-        mail, checker, service = self.world([self.EARLY, None])
+    def test_the_rebuilt_mail_is_checked_again_before_it_is_sent(self) -> None:
+        _, checker, service = self.world([self.EARLY, None])
         checker.calls.clear()
         self.answered(service)
         self.assertEqual(len([call for call in checker.calls if call[1] == "account-user"]), 2)
 
-    def test_a_repeat_at_every_recipient_makes_no_rebuild_the_second_time_and_shows_the_first_time(self):
+    def test_a_repeat_at_every_recipient_makes_no_rebuild_the_second_time_and_shows_the_first_time(self) -> None:
         mail, checker, service = self.world([self.EARLY, self.EARLY])
         receipt = self.answered(service)
         self.assertEqual(receipt["message"], "Got it: repo-lead-1 A at 8:56 PM ET")
         self.assertEqual([entry[2] for entry in mail.asked], ["2024-11-05T21:01:00-05:00", self.EARLY])
         self.assertEqual(len([call for call in checker.build_calls if call[0] == "answer"]), 2)
 
-    def test_when_the_kept_times_differ_the_earliest_is_shown(self):
+    def test_when_the_kept_times_differ_the_earliest_is_shown(self) -> None:
         for script in ([self.EARLY, self.LATE], [self.LATE, self.EARLY]):
             with self.subTest(script=script):
-                mail, checker, service = self.world(script)
+                _, _, service = self.world(script)
                 self.assertEqual(self.answered(service)["message"], "Got it: repo-lead-1 A at 8:56 PM ET")
 
-    def test_a_repeat_that_is_not_earlier_than_the_one_found_changes_nothing(self):
-        mail, checker, service = self.world([self.EARLY, self.LATE])
+    def test_a_repeat_that_is_not_earlier_than_the_one_found_changes_nothing(self) -> None:
+        _, checker, service = self.world([self.EARLY, self.LATE])
         self.assertEqual(self.answered(service)["message"], "Got it: repo-lead-1 A at 8:56 PM ET")
         self.assertEqual(len([call for call in checker.build_calls if call[0] == "answer"]), 2)
 
-    def test_a_poster_who_is_the_steward_gets_one_mail_and_a_repeat_shows_the_first_time(self):
+    def test_a_poster_who_is_the_steward_gets_one_mail_and_a_repeat_shows_the_first_time(self) -> None:
         mail, checker, service = self.world([self.EARLY], poster="bot-a")
         receipt = self.answered(service)
         self.assertEqual(receipt["message"], "Got it: repo-lead-1 A at 8:56 PM ET")
         self.assertEqual([entry[0] for entry in mail.asked], ["bot-a"])
         self.assertEqual(len([call for call in checker.build_calls if call[0] == "answer"]), 1)
 
-    def test_an_error_from_the_first_recipient_passes_through_and_the_second_is_not_tried(self):
+    def test_an_error_from_the_first_recipient_passes_through_and_the_second_is_not_tried(self) -> None:
         failure = OSError("down")
-        mail, checker, service = self.world([failure, None])
+        mail, _, service = self.world([failure, None])
         with self.assertRaises(OSError) as caught:
             self.answered(service)
         self.assertIs(caught.exception, failure)
         self.assertEqual([entry[0] for entry in mail.asked], ["repo-lead"])
 
-    def test_an_error_from_the_second_recipient_passes_through(self):
+    def test_an_error_from_the_second_recipient_passes_through(self) -> None:
         failure = qd_jmap.Refused("other words")
-        mail, checker, service = self.world([None, failure])
+        _, _, service = self.world([None, failure])
         with self.assertRaises(qd_jmap.Refused) as caught:
             self.answered(service)
         self.assertIs(caught.exception, failure)
 
-    def test_a_rebuild_the_checker_refuses_is_a_card_refusal_and_the_second_mail_is_not_sent(self):
-        mail, checker, service = self.world([self.EARLY, None], checker=SecondBuildRefused())
-        with self.assertRaises(cards.CardRefused):
+    def test_a_rebuild_the_checker_refuses_is_a_card_refusal_and_the_second_mail_is_not_sent(self) -> None:
+        mail, _, service = self.world([self.EARLY, None], checker=SecondBuildRefused())
+        with self.assertRaises(cards.CardRefusedError):
             self.answered(service)
         self.assertEqual([entry[0] for entry in mail.asked], ["repo-lead"])
 
-    def test_a_rebuild_that_loses_a_recipient_is_a_card_refusal_and_nothing_more_is_sent(self):
-        mail, checker, service = self.world([self.EARLY, None], checker=SecondBuildEmpty())
-        with self.assertRaises(cards.CardRefused):
+    def test_a_rebuild_that_loses_a_recipient_is_a_card_refusal_and_nothing_more_is_sent(self) -> None:
+        mail, _, service = self.world([self.EARLY, None], checker=SecondBuildEmpty())
+        with self.assertRaises(cards.CardRefusedError):
             self.answered(service)
         self.assertEqual([entry[0] for entry in mail.asked], ["repo-lead"])
 
-    def test_an_unusable_first_time_is_not_trusted(self):
+    def test_an_unusable_first_time_is_not_trusted(self) -> None:
+        kept: Any
         for kept in ("later", "2024-11-05T20:56:00", 5):
             with self.subTest(kept=kept):
-                mail, checker, service = self.world([kept, None])
-                with self.assertRaises((ValueError, TypeError, cards.CardRefused)):
+                _, _, service = self.world([kept, None])
+                with self.assertRaises((ValueError, TypeError, cards.CardRefusedError)):
                     self.answered(service)
 
-    def test_the_receipt_keeps_its_other_fields(self):
-        mail, checker, service = self.world([self.EARLY, None])
+    def test_the_receipt_keeps_its_other_fields(self) -> None:
+        _, _, service = self.world([self.EARLY, None])
         receipt = self.answered(service)
         self.assertEqual({key: receipt[key] for key in ("stale", "rev")}, {"stale": False, "rev": 1})
         self.assertEqual(set(receipt), {"message", "stale", "rev"})
 
 
 class NoCommentsTests(unittest.TestCase):
-    def test_this_file_has_no_comments_or_docstrings(self):
+    def test_this_file_has_no_comments_or_docstrings(self) -> None:
         source = Path(__file__).read_text(encoding="utf-8")
-        comments = [token for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type == tokenize.COMMENT]
+        comments = [
+            token for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type == tokenize.COMMENT
+        ]
         self.assertEqual(comments, [])
         tree = ast.parse(source)
-        docs = [node for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and ast.get_docstring(node)]
+        docs = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and ast.get_docstring(node)
+        ]
         self.assertEqual(docs, [])
         self.assertNotIn("\u2014", source)
         self.assertNotIn("\u2013", source)

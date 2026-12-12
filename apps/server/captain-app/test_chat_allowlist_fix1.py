@@ -29,11 +29,11 @@ class FreshChatAllowlistTests(FolderCase):
         with self.subTest(seam="dropdown", name=name):
             self.assertNotIn(name, [row["id"] for row in self.service.chat_list()])
         with self.subTest(seam="open", name=name):
-            with self.assertRaises(cards.CardRefused):
+            with self.assertRaises(cards.CardRefusedError):
                 self.service.chat(name)
         with self.subTest(seam="send", name=name):
             before = len(self.mail.sent)
-            with self.assertRaises(cards.CardRefused):
+            with self.assertRaises(cards.CardRefusedError):
                 self.service.send_chat(name, "Not allowed", "request-refused")
             self.assertEqual(len(self.mail.sent), before)
 

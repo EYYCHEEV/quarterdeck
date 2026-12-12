@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -7,7 +8,7 @@ import re
 import sys
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
 
@@ -173,6 +174,320 @@ EXPECTED_ROUTES = [
         "maxBody": "8KB",
         "reason": "The Captain destroys the current browser session",
     },
+    {
+        "matcher": "bot_chat_receipt",
+        "methods": ["POST"],
+        "path": "/bot/chat/receipt",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A bot reports chat messages as delivered or read",
+    },
+    {
+        "matcher": "bot_fleet_snapshot",
+        "methods": ["POST"],
+        "path": "/bot/fleet/snapshot",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A fleet machine posts one bounded fleet snapshot",
+    },
+    {
+        "matcher": "bot_fleet_commands",
+        "methods": ["GET"],
+        "path": "/bot/fleet/commands",
+        "upstream": "qd-web",
+        "reason": "A fleet machine holds the stream of signed commands",
+    },
+    {
+        "matcher": "bot_fleet_answer_receipt",
+        "methods": ["POST"],
+        "path": "/bot/fleet/answer-receipt",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A fleet machine reports the outcome of one answer",
+    },
+    {
+        "matcher": "bot_media_upload",
+        "methods": ["POST"],
+        "path": "/bot/media",
+        "upstream": "qd-web",
+        "maxBody": "20MiB",
+        "reason": "A bot streams one media object of at most 20 MiB",
+    },
+    {
+        "matcher": "bot_media_head",
+        "methods": ["HEAD"],
+        "path": "/bot/media/*",
+        "upstream": "qd-web",
+        "reason": "A bot asks whether its realm already holds one media object",
+    },
+    {
+        "matcher": "bot_media_plan",
+        "methods": ["POST"],
+        "path": "/bot/media/plan",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A bot asks where one media object goes",
+    },
+    {
+        "matcher": "bot_media_complete",
+        "methods": ["POST"],
+        "path": "/bot/media/*/complete",
+        "upstream": "qd-web",
+        "maxBody": "1MiB",
+        "reason": "A bot reports that one media object reached the object store",
+    },
+    {
+        "matcher": "captain_meta",
+        "methods": ["GET"],
+        "path": "/captain/api/meta",
+        "upstream": "qd-web",
+        "reason": "The app reads the home mode, machines and features",
+    },
+    {
+        "matcher": "captain_preferences",
+        "methods": ["GET", "PUT"],
+        "path": "/captain/api/preferences",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain reads or sets the theme preference",
+    },
+    {
+        "matcher": "captain_fleets",
+        "methods": ["GET"],
+        "path": "/captain/fleets",
+        "upstream": "qd-web",
+        "reason": "The app reads machines, asks, projects and the queue",
+    },
+    {
+        "matcher": "captain_cards",
+        "methods": ["GET"],
+        "path": "/captain/cards",
+        "upstream": "qd-web",
+        "reason": "The app reads the card list",
+    },
+    {
+        "matcher": "captain_card",
+        "methods": ["GET"],
+        "path": "/captain/cards/*",
+        "upstream": "qd-web",
+        "reason": "The app reads one card",
+    },
+    {
+        "matcher": "captain_card_answer",
+        "methods": ["POST"],
+        "path": "/captain/cards/*/answer",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain answers one seat card or fleet card",
+    },
+    {
+        "matcher": "captain_card_comment",
+        "methods": ["POST"],
+        "path": "/captain/cards/*/comments",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain comments on one card",
+    },
+    {
+        "matcher": "captain_ask_rank",
+        "methods": ["POST"],
+        "path": "/captain/asks/*/rank",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain changes the rank of one ask",
+    },
+    {
+        "matcher": "captain_ask_fetch_proof",
+        "methods": ["POST"],
+        "path": "/captain/asks/*/fetch-proof",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain asks a machine for one proof file",
+    },
+    {
+        "matcher": "captain_chat_redirect",
+        "methods": ["GET"],
+        "path": "/captain/chat",
+        "upstream": "qd-web",
+        "reason": "The older chat address redirects to the app",
+    },
+    {
+        "matcher": "captain_chats",
+        "methods": ["GET"],
+        "path": "/captain/api/chats",
+        "upstream": "qd-web",
+        "reason": "The app reads the chat rows",
+    },
+    {
+        "matcher": "captain_chat",
+        "methods": ["GET", "POST"],
+        "path": "/captain/api/chat",
+        "upstream": "qd-web",
+        "maxBody": "128KiB",
+        "reason": "The app reads one thread or sends one message of at most 128 KiB",
+    },
+    {
+        "matcher": "captain_chat_read",
+        "methods": ["POST"],
+        "path": "/captain/api/chat/read",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain marks one thread as read",
+    },
+    {
+        "matcher": "captain_chat_seat",
+        "methods": ["GET"],
+        "path": "/captain/api/chat/*",
+        "upstream": "qd-web",
+        "reason": "The app reads the thread of one seat",
+    },
+    {
+        "matcher": "captain_chat_send",
+        "methods": ["POST"],
+        "path": "/captain/api/chat/*/send",
+        "upstream": "qd-web",
+        "maxBody": "128KiB",
+        "reason": "The Captain sends one message of at most 128 KiB to one seat",
+    },
+    {
+        "matcher": "captain_chat_forward",
+        "methods": ["POST"],
+        "path": "/captain/api/chat/*/forward",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain forwards one message to one seat",
+    },
+    {
+        "matcher": "captain_events",
+        "methods": ["GET"],
+        "path": "/captain/events",
+        "upstream": "qd-web",
+        "reason": "The app holds the stream of home events",
+    },
+    {
+        "matcher": "captain_media_upload",
+        "methods": ["POST"],
+        "path": "/captain/media",
+        "upstream": "qd-web",
+        "maxBody": "20MiB",
+        "reason": "The Captain streams one media object of at most 20 MiB",
+    },
+    {
+        "matcher": "captain_media",
+        "methods": ["GET", "HEAD"],
+        "path": "/captain/media/*",
+        "upstream": "qd-web",
+        "reason": "The app reads one stored media object",
+    },
+    {
+        "matcher": "captain_credentials",
+        "methods": ["GET", "POST"],
+        "path": "/captain/api/credentials",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain lists bot credentials or mints one",
+    },
+    {
+        "matcher": "captain_credential_revoke",
+        "methods": ["POST"],
+        "path": "/captain/api/credentials/*/revoke",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain revokes one bot credential",
+    },
+    {
+        "matcher": "captain_machine_fence",
+        "methods": ["POST"],
+        "path": "/captain/api/machines/*/fence",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain fences one machine",
+    },
+    {
+        "matcher": "captain_ledger_epoch",
+        "methods": ["POST"],
+        "path": "/captain/api/ledgers/*/assign-epoch",
+        "upstream": "qd-web",
+        "maxBody": "16KiB",
+        "reason": "The Captain assigns the next epoch of one ledger",
+    },
+    {
+        "matcher": "app_root",
+        "methods": ["GET", "HEAD"],
+        "path": "/",
+        "upstream": "qd-web",
+        "reason": "The app page",
+    },
+    {
+        "matcher": "app_queue",
+        "methods": ["GET", "HEAD"],
+        "path": "/queue",
+        "upstream": "qd-web",
+        "reason": "The app page for the queue",
+    },
+    {
+        "matcher": "app_queue_item",
+        "methods": ["GET", "HEAD"],
+        "path": "/queue/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one queue item",
+    },
+    {
+        "matcher": "app_lane",
+        "methods": ["GET", "HEAD"],
+        "path": "/lanes/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one lane",
+    },
+    {
+        "matcher": "app_projects",
+        "methods": ["GET", "HEAD"],
+        "path": "/projects",
+        "upstream": "qd-web",
+        "reason": "The app page for the projects",
+    },
+    {
+        "matcher": "app_project",
+        "methods": ["GET", "HEAD"],
+        "path": "/projects/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one project, its pages and its artifacts",
+    },
+    {
+        "matcher": "app_chat",
+        "methods": ["GET", "HEAD"],
+        "path": "/chat/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one chat",
+    },
+    {
+        "matcher": "app_settings",
+        "methods": ["GET", "HEAD"],
+        "path": "/settings",
+        "upstream": "qd-web",
+        "reason": "The app page for the settings",
+    },
+    {
+        "matcher": "app_settings_section",
+        "methods": ["GET", "HEAD"],
+        "path": "/settings/*",
+        "upstream": "qd-web",
+        "reason": "The app page for one settings section",
+    },
+    {
+        "matcher": "app_assets",
+        "methods": ["GET", "HEAD"],
+        "path": "/assets/*",
+        "upstream": "qd-web",
+        "reason": "The hashed files of the app bundle",
+    },
+    {
+        "matcher": "app_favicon",
+        "methods": ["GET", "HEAD"],
+        "path": "/favicon.svg",
+        "upstream": "qd-web",
+        "reason": "The icon of the app",
+    },
 ]
 EXPECTED_CHAT_ROUTES = [
     {
@@ -201,6 +516,8 @@ EXPECTED_CHAT_ROUTES = [
         "paths": ["/captain/events"],
     },
 ]
+
+QD_WEB_UPSTREAM = "qd-web:8080"
 
 EXPECTED_CHAT_BLOCK = {
     "format": 1,
@@ -345,29 +662,28 @@ EXPECTED_WEB_UI = {
     "enable": False,
 }
 
+V1_CONTENTS = (
+    'require ["variables", "envelope", "reject", "relational", "comparator-i;ascii-numeric"];\n'
+    "\n"
+    'if not address :count "eq" :comparator "i;ascii-numeric" "from" "1" {\n'
+    '    reject "550 5.7.1 Exactly one From address is required.";\n'
+    "}\n"
+    "\n"
+    'if not address :all :comparator "i;unicode-casemap" :is "from" "${envelope.from}" {\n'
+    '    reject "550 5.7.1 The From address must match the authenticated sender.";\n'
+    "}"
+)
+
 EXPECTED_SCRIPT = {
     "name": "quarterdeck-from-match-v1",
     "description": "Require one From address matching the verified envelope sender",
     "isActive": True,
-    "contents": (
-        'require ["variables", "envelope", "reject", "relational", "comparator-i;ascii-numeric"];\n'
-        "\n"
-        'if not address :count "eq" :comparator "i;ascii-numeric" "from" "1" {\n'
-        '    reject "550 5.7.1 Exactly one From address is required.";\n'
-        "}\n"
-        "\n"
-        'if not address :all :comparator "i;unicode-casemap" :is "from" "${envelope.from}" {\n'
-        '    reject "550 5.7.1 The From address must match the authenticated sender.";\n'
-        "}"
-    ),
+    "contents": V1_CONTENTS,
 }
 
 COPY_SCRIPT_NAME = "quarterdeck-from-match-v2"
-COPY_REQUIRE = (
-    'require ["variables", "envelope", "reject", "relational", '
-    '"comparator-i;ascii-numeric", "copy"];'
-)
-V1_RULES = EXPECTED_SCRIPT["contents"].split("\n", 1)[1]
+COPY_REQUIRE = 'require ["variables", "envelope", "reject", "relational", "comparator-i;ascii-numeric", "copy"];'
+V1_RULES = V1_CONTENTS.split("\n", 1)[1]
 COPY_ROLES = ("first_bot", "second_bot", "captain", "reader", "copier")
 BOT_TO_CAPTAIN_PAIRS = (("first_bot", "captain"), ("second_bot", "captain"))
 CAPTAIN_TO_BOT_PAIRS = (("captain", "first_bot"), ("captain", "second_bot"))
@@ -431,6 +747,7 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         raise PolicyError("door policy must be a JSON object")
     return value
 
+
 def load_chat_block(path: str | Path) -> dict[str, Any]:
     block = load_policy(path)
     _require(block == EXPECTED_CHAT_BLOCK, "chat route block")
@@ -441,21 +758,32 @@ def _require(condition: bool, field: str) -> None:
     if not condition:
         raise PolicyError(f"unsafe or incomplete door policy: {field}")
 
-def _domain_name(value: object) -> bool:
+
+def _require_dict(value: object, field: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise PolicyError(f"unsafe or incomplete door policy: {field}")
+    return value
+
+
+def _require_list(value: object, field: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise PolicyError(f"unsafe or incomplete door policy: {field}")
+    return value
+
+
+def _domain_name(value: object) -> TypeGuard[str]:
     if not isinstance(value, str) or len(value) > 253:
         return False
     labels = value.split(".")
     return bool(labels) and all(
-        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-        is not None
-        for label in labels
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is not None for label in labels
     )
 
 
 def _copy_addresses(copies: object) -> tuple[dict[str, str], bool]:
+    copies = _require_dict(copies, "copies")
     _require(
-        isinstance(copies, dict)
-        and {"mail_domain", *COPY_ROLES} <= set(copies) <= {"mail_domain", "captain_side", *COPY_ROLES},
+        {"mail_domain", *COPY_ROLES} <= set(copies) <= {"mail_domain", "captain_side", *COPY_ROLES},
         "copies",
     )
     names = [copies[role] for role in COPY_ROLES]
@@ -481,18 +809,18 @@ def render_copy_script(copies: object) -> dict[str, Any]:
     pairs = BOT_TO_CAPTAIN_PAIRS + (CAPTAIN_TO_BOT_PAIRS if captain_side else ())
     never_copied = (address["reader"], address["copier"])
     pair_tests = ",\n".join(
-        f'        allof ({_envelope("from", [address[sender]])}, {_envelope("to", [address[recipient]])})'
+        f"        allof ({_envelope('from', [address[sender]])}, {_envelope('to', [address[recipient]])})"
         for sender, recipient in pairs
     )
     copier_lock = (
-        f'if allof ({_envelope("from", [address["copier"]])}, not {_envelope("to", [address["reader"]])}) {{\n'
+        f"if allof ({_envelope('from', [address['copier']])}, not {_envelope('to', [address['reader']])}) {{\n"
         '    reject "550 5.7.1 Copies go to the reader only.";\n'
         "}"
     )
     copy_pairs = (
         "if not anyof (\n"
-        f'    {_envelope("from", never_copied)},\n'
-        f'    {_envelope("to", never_copied)}\n'
+        f"    {_envelope('from', never_copied)},\n"
+        f"    {_envelope('to', never_copied)}\n"
         ") {\n"
         "    if anyof (\n"
         f"{pair_tests}\n"
@@ -530,7 +858,8 @@ def _expected_singletons(policy: dict[str, Any]) -> dict[str, Any]:
 
 
 def _endpoint(policy: dict[str, Any], name: str) -> dict[str, Any]:
-    return policy["deployment"]["endpoints"][name]
+    endpoint: dict[str, Any] = policy["deployment"]["endpoints"][name]
+    return endpoint
 
 
 def endpoint_address(policy: dict[str, Any], name: str) -> str:
@@ -541,14 +870,12 @@ def endpoint_address(policy: dict[str, Any], name: str) -> str:
 def trusted_caddy_network(policy: dict[str, Any]) -> str:
     return f"{_endpoint(policy, 'caddy')['address']}/32"
 
+
 def normalized_network_map(value: Any) -> dict[str, bool] | None:
     if not isinstance(value, dict) or any(enabled is not True for enabled in value.values()):
         return None
     try:
-        return {
-            str(ipaddress.ip_network(network, strict=False)): True
-            for network in value
-        }
+        return {str(ipaddress.ip_network(network, strict=False)): True for network in value}
     except (TypeError, ValueError):
         return None
 
@@ -565,20 +892,14 @@ def listener_settings(
         "implicitTls": listener["implicitTls"],
         "maxConnections": listener["maxConnections"],
         "overrideProxyTrustedNetworks": (
-            {trusted_caddy_network(policy): True}
-            if listener["scope"] == "private-caddy"
-            else {}
+            {trusted_caddy_network(policy): True} if listener["scope"] == "private-caddy" else {}
         ),
     }
 
 
 def _validate_deployment(policy: dict[str, Any]) -> None:
-    deployment = policy.get("deployment")
-    _require(
-        isinstance(deployment, dict)
-        and set(deployment) == {"serviceNetwork", "endpoints"},
-        "deployment",
-    )
+    deployment = _require_dict(policy.get("deployment"), "deployment")
+    _require(set(deployment) == {"serviceNetwork", "endpoints"}, "deployment")
     try:
         network = ipaddress.ip_network(
             deployment["serviceNetwork"],
@@ -587,33 +908,25 @@ def _validate_deployment(policy: dict[str, Any]) -> None:
     except (KeyError, TypeError, ValueError):
         raise PolicyError("unsafe or incomplete door policy: deployment") from None
     _require(
-        network.version == 4
-        and network.is_private
-        and not network.is_loopback
-        and network.prefixlen <= 30,
+        network.version == 4 and network.is_private and not network.is_loopback and network.prefixlen <= 30,
         "deployment.serviceNetwork",
     )
-    endpoints = deployment.get("endpoints")
+    endpoints = _require_dict(deployment.get("endpoints"), "deployment.endpoints")
     _require(
-        isinstance(endpoints, dict)
-        and set(endpoints)
-        == {"caddy", "stalwart", "join", "approval", "admin"},
+        set(endpoints) == {"caddy", "stalwart", "join", "approval", "admin"},
         "deployment.endpoints",
     )
     service_addresses = []
     for name in ("caddy", "stalwart", "join", "approval"):
         endpoint = endpoints[name]
         _require(
-            isinstance(endpoint, dict)
-            and set(endpoint) == {"address", "port"},
+            isinstance(endpoint, dict) and set(endpoint) == {"address", "port"},
             f"deployment.endpoints.{name}",
         )
         try:
             address = ipaddress.ip_address(endpoint["address"])
         except (KeyError, TypeError, ValueError):
-            raise PolicyError(
-                f"unsafe or incomplete door policy: deployment.endpoints.{name}"
-            ) from None
+            raise PolicyError(f"unsafe or incomplete door policy: deployment.endpoints.{name}") from None
         port = endpoint["port"]
         _require(
             address.version == 4
@@ -637,9 +950,7 @@ def _validate_deployment(policy: dict[str, Any]) -> None:
     try:
         admin_address = ipaddress.ip_address(admin["address"])
     except (KeyError, TypeError, ValueError):
-        raise PolicyError(
-            "unsafe or incomplete door policy: deployment.endpoints.admin"
-        ) from None
+        raise PolicyError("unsafe or incomplete door policy: deployment.endpoints.admin") from None
     _require(
         admin_address.is_loopback
         and isinstance(admin["port"], int)
@@ -647,7 +958,6 @@ def _validate_deployment(policy: dict[str, Any]) -> None:
         and 1024 <= admin["port"] <= 65535,
         "deployment.endpoints.admin",
     )
-
 
 
 def validate_policy(policy: dict[str, Any]) -> dict[str, int]:
@@ -680,10 +990,7 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, int]:
     _require(
         _domain_name(hostname)
         and _domain_name(mail_domain)
-        and (
-            hostname == mail_domain
-            or hostname.endswith(f".{mail_domain}")
-        ),
+        and (hostname == mail_domain or hostname.endswith(f".{mail_domain}")),
         "hostname and mailDomain",
     )
     public_url = policy.get("publicUrl")
@@ -716,16 +1023,14 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, int]:
     _require(policy.get("eventLevels") == [{"event": "auth.failed", "level": "info"}], "eventLevels")
     _require(policy.get("webUi") == EXPECTED_WEB_UI, "webUi")
 
-    bot_key = policy.get("botApiKey")
-    _require(isinstance(bot_key, dict), "botApiKey")
-    permissions = bot_key.get("permissions")
-    _require(isinstance(permissions, list) and set(permissions) == EXPECTED_PERMISSIONS, "botApiKey.permissions")
+    bot_key = _require_dict(policy.get("botApiKey"), "botApiKey")
+    permissions = _require_list(bot_key.get("permissions"), "botApiKey.permissions")
+    _require(set(permissions) == EXPECTED_PERMISSIONS, "botApiKey.permissions")
     _require(len(permissions) == len(EXPECTED_PERMISSIONS), "botApiKey.permissions duplicates")
     _require(bot_key.get("permissionsType") == "Replace", "botApiKey.permissionsType")
     forbidden = set(bot_key.get("forbidden", []))
     _require(
-        forbidden
-        == {"admin", "administrator", "fetchAnyBlob", "impersonate", "unlimitedRequests", "unlimitedUploads"},
+        forbidden == {"admin", "administrator", "fetchAnyBlob", "impersonate", "unlimitedRequests", "unlimitedUploads"},
         "botApiKey.forbidden",
     )
     _require(bot_key.get("forbiddenPrefixes") == ["sys"], "botApiKey.forbiddenPrefixes")
@@ -757,9 +1062,10 @@ def build_management_calls(
     _require(isinstance(domain_id, str) and bool(domain_id), "domain id")
     application_ids = sorted(current_application_ids)
     _require(bool(application_ids), "application ids")
-    calls: list[tuple[str, dict[str, Any], str]] = []
-    for name in EXPECTED_SINGLETONS:
-        calls.append((f"x:{name}/set", {"update": {"singleton": policy["singletons"][name]}}, f"set-{name}"))
+    calls: list[tuple[str, dict[str, Any], str]] = [
+        (f"x:{name}/set", {"update": {"singleton": policy["singletons"][name]}}, f"set-{name}")
+        for name in EXPECTED_SINGLETONS
+    ]
 
     calls.append(
         (
@@ -793,18 +1099,12 @@ def build_management_calls(
         (
             "x:Application/set",
             {
-                "update": {
-                    application_id: dict(policy["webUi"])
-                    for application_id in application_ids
-                },
+                "update": {application_id: dict(policy["webUi"]) for application_id in application_ids},
             },
             "set-web-ui",
         )
     )
-    listeners = {
-        listener["name"]: listener_settings(policy, listener)
-        for listener in policy["listeners"]
-    }
+    listeners = {listener["name"]: listener_settings(policy, listener) for listener in policy["listeners"]}
     calls.append(
         (
             "x:NetworkListener/set",
@@ -826,10 +1126,13 @@ def build_caddyfile(
         _require(chat_block == EXPECTED_CHAT_BLOCK, "chat route block")
     _require(not enable_chat or chat_block is not None, "chat route enablement")
     proxy = policy["frontProxy"]
-    upstreams = {
-        name: endpoint_address(policy, name)
-        for name in ("stalwart", "join", "approval")
-    }
+    upstreams = {name: endpoint_address(policy, name) for name in ("stalwart", "join", "approval")}
+    upstreams["qd-web"] = QD_WEB_UPSTREAM
+    chat_paths = [
+        path
+        for route in (chat_block["routes"] if enable_chat and chat_block is not None else [])
+        for path in route["paths"]
+    ]
     lines = [
         "{",
         "    auto_https disable_redirects",
@@ -846,6 +1149,8 @@ def build_caddyfile(
         "    route {",
     ]
     for route in proxy["routes"]:
+        if route["path"] in chat_paths:
+            continue
         lines.extend(
             [
                 f"        @{route['matcher']} {{",
@@ -913,22 +1218,7 @@ def build_caddyfile(
                 ]
             )
 
-    known_paths = list(
-        dict.fromkeys(
-            [
-                *(route["path"] for route in proxy["routes"]),
-                *(
-                    path
-                    for route in (
-                        chat_block["routes"]
-                        if enable_chat and chat_block is not None
-                        else []
-                    )
-                    for path in route["paths"]
-                ),
-            ]
-        )
-    )
+    known_paths = list(dict.fromkeys([*(route["path"] for route in proxy["routes"]), *chat_paths]))
     lines.extend(
         [
             "        @known_public_path {",
@@ -952,28 +1242,27 @@ def verify_readback(
     for name, expected in policy["singletons"].items():
         actual = readback.get(name)
         _require(
-            isinstance(actual, dict)
-            and all(actual.get(field) == value for field, value in expected.items()),
+            isinstance(actual, dict) and all(actual.get(field) == value for field, value in expected.items()),
             f"readback {name}",
         )
 
-    events = readback.get("EventTracingLevel")
-    _require(isinstance(events, list) and len(events) == 1, "readback EventTracingLevel")
+    events = _require_list(readback.get("EventTracingLevel"), "readback EventTracingLevel")
+    _require(len(events) == 1, "readback EventTracingLevel")
     _require(
         {field: events[0].get(field) for field in ("event", "level")} == policy["eventLevels"][0],
         "readback EventTracingLevel",
     )
 
-    scripts = readback.get("SieveSystemScript")
-    _require(isinstance(scripts, list) and len(scripts) == 1, "readback SieveSystemScript")
+    scripts = _require_list(readback.get("SieveSystemScript"), "readback SieveSystemScript")
+    _require(len(scripts) == 1, "readback SieveSystemScript")
     script = _expected_script(policy)
     _require(
         {field: scripts[0].get(field) for field in script} == script,
         "readback SieveSystemScript",
     )
 
-    domain = readback.get("Domain")
-    _require(isinstance(domain, dict) and domain.get("name") == policy["mailDomain"], "readback Domain")
+    domain = _require_dict(readback.get("Domain"), "readback Domain")
+    _require(domain.get("name") == policy["mailDomain"], "readback Domain")
     _require(
         {field: domain.get(field) for field in EXPECTED_DOMAIN_POLICY} == EXPECTED_DOMAIN_POLICY,
         "readback Domain",
@@ -983,19 +1272,13 @@ def verify_readback(
     _require(
         isinstance(applications, list)
         and bool(applications)
-        and all(
-            all(item.get(field) == value for field, value in policy["webUi"].items())
-            for item in applications
-        ),
+        and all(all(item.get(field) == value for field, value in policy["webUi"].items()) for item in applications),
         "readback Application",
     )
 
-    expected_listeners = [
-        listener_settings(policy, listener)
-        for listener in policy["listeners"]
-    ]
-    listeners = readback.get("NetworkListener")
-    _require(isinstance(listeners, list) and len(listeners) == 2, "readback NetworkListener")
+    expected_listeners = [listener_settings(policy, listener) for listener in policy["listeners"]]
+    listeners = _require_list(readback.get("NetworkListener"), "readback NetworkListener")
+    _require(len(listeners) == 2, "readback NetworkListener")
     fields = (
         "name",
         "bind",
@@ -1005,7 +1288,7 @@ def verify_readback(
         "maxConnections",
         "overrideProxyTrustedNetworks",
     )
-    projected = [
+    projected: list[dict[str, Any]] = [
         {
             field: (
                 normalized_network_map(listener.get(field))
@@ -1019,9 +1302,7 @@ def verify_readback(
     normalized_expected = [
         {
             **listener,
-            "overrideProxyTrustedNetworks": normalized_network_map(
-                listener["overrideProxyTrustedNetworks"]
-            ),
+            "overrideProxyTrustedNetworks": normalized_network_map(listener["overrideProxyTrustedNetworks"]),
         }
         for listener in expected_listeners
     ]
@@ -1041,9 +1322,7 @@ def write_caddyfile(
 ) -> None:
     policy_source = Path(policy_path)
     block_source = (
-        Path(chat_block_path)
-        if chat_block_path is not None
-        else policy_source.parent / "chat-route-block.json"
+        Path(chat_block_path) if chat_block_path is not None else policy_source.parent / "chat-route-block.json"
     )
     block = load_chat_block(block_source)
     content = build_caddyfile(
@@ -1053,11 +1332,7 @@ def write_caddyfile(
     ).encode("utf-8")
     descriptor = os.open(
         output_path,
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | os.O_NOFOLLOW
-        | os.O_CLOEXEC,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
         0o600,
     )
     try:
@@ -1084,15 +1359,12 @@ def main(argv: list[str] | None = None) -> int:
             chat_block_path=args[3],
         )
     else:
-        raise PolicyError(
-            "expected POLICY OUTPUT [--enable-chat CHAT_BLOCK]"
-        )
+        raise PolicyError("expected POLICY OUTPUT [--enable-chat CHAT_BLOCK]")
     return 0
 
 
 if __name__ == "__main__":
-    try:
+    with contextlib.suppress(Exception):
         raise SystemExit(main())
-    except Exception:
-        sys.stderr.write("Caddyfile render refused safely\n")
-        raise SystemExit(1)
+    sys.stderr.write("Caddyfile render refused safely\n")
+    raise SystemExit(1)

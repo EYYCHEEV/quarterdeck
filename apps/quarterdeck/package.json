@@ -22,6 +22,7 @@
     "build:b": "vp build --config web/vite.config.ts --outDir ../dist-b --emptyOutDir",
     "check:builds": "node tools/compare-builds.mjs dist-a dist-b",
     "check:bundle": "python3 -B tools/check_bundle.py ../server/qd-web dist-a",
+    "standin": "node standin/src/main.ts",
     "check:versions": "node tools/check-versions.mjs check package-lock.json tools/t3-versions.txt"
   },
   "devDependencies": {

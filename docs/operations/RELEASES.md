@@ -12,9 +12,9 @@ A bad release is never edited or replaced. The fix is the next version.
 |---|---|
 | `quarterdeck_mcp-X.Y.Z-py3-none-any.whl` | The `qd` command line, the `qd-mcp` server and the `qd-file-v1` adapter. The client uses only the Python standard library |
 | `quarterdeck-omp-wake-X.Y.Z.tar.gz` | The wake extension for OMP: its source, tests and install guide. Never configuration, cursors, locks or keys |
-| `quarterdeck-web-X.Y.Z.tar` | The web app, built with the server and chat options |
+| `quarterdeck-web-X.Y.Z.tar` | The web app, built from `apps/quarterdeck` |
 | `quarterdeck-server-qd-web-X.Y.Z.tar.gz` | The qd-web server package: exactly the files its package manifest lists, and the manifest |
-| `PARTS.json` | The version, the commit, and for each of the four files above: its kind, its file name, its sha256 and the sha256 of every file inside it; for the web app also its build options |
+| `PARTS.json` | The version, the commit, and for each of the four files above: its kind, its file name, its sha256 and the sha256 of every file inside it; for the web app also the folder it was built from |
 | `SHA256SUMS` | One line for each of the four files above and one for `PARTS.json` |
 
 All four files share one version number. How to install an exact version of the bot tools and check it is in the [bot tools guide](../bot-tools.md#install-an-exact-version).
@@ -41,14 +41,14 @@ The workflow has three jobs. The `build-web` job has `contents: read` only. It:
 
 1. checks both inputs, checks out the named commit, and confirms that the commit is on `main`, that the version is in `omp-quarterdeck/package.json`, and that the heading is in `CHANGELOG.md`;
 2. installs the web app's dependencies from the lock file and checks their registry signatures;
-3. builds the web app twice with the server and chat options, each time in a clean folder made from the commit, and fails if the two builds differ by a single byte;
+3. builds the web app in `apps/quarterdeck` twice, each time in a clean folder made from the commit, and fails if the two builds differ by a single byte;
 4. keeps the web bundle for 7 days for the next job.
 
 The `build` job has `contents: read` only. It:
 
 1. makes the same checks of the inputs and the commit;
 2. builds the wheel, the archive and the server package twice, each time in a clean folder made from the commit, and fails if the two builds differ by a single byte; the server package must hold exactly the files its manifest lists;
-3. tests the built files, not the source: the wheel unpacks into an empty folder, `qd.py --help` works, and the MCP server answers `initialize` and lists exactly the expected tools; the extension's tests pass from the unpacked archive; the server package unpacks into one folder, matches its manifest, loads, and passes the package guard; the unpacked server package serves `index.html` from the unpacked web bundle and every file that page names, each whole;
+3. tests the built files, not the source: the wheel unpacks into an empty folder, `qd.py --help` works, and the MCP server answers `initialize` and lists exactly the expected tools; the extension's tests pass from the unpacked archive; the server package unpacks into one folder, matches its manifest, loads, and passes the package guard; the unpacked server package serves `index.html` from the unpacked web bundle, skips none of its files, and serves every file that page names, each whole and each built asset with the one-year cache rule;
 4. rehearses the install switch in a throwaway home with stand-ins and no real key: unpack beside an older stand-in version, move the `current` pointer, run `qd.py --help` through it, move it back, and check that the older one answers;
 5. writes `PARTS.json`, `SHA256SUMS` and the release notes, and keeps the files for 7 days for the next job.
 

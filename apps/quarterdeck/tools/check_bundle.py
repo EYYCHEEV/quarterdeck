@@ -17,21 +17,23 @@ def main() -> int:
 
     try:
         loaded = bundle.Bundle.load(os.path.abspath(sys.argv[2]))
-    except bundle.BundleRefused as refusal:
+    except bundle.BundleRefusedError as refusal:
         print(f"refused: {refusal}")
         return 1
-    long_cache = [path for path in loaded.paths if bundle.HASHED_CHUNK.fullmatch(path)]
-    scripts = [path for path in loaded.paths if path.endswith(".js")]
+    assets = [path for path in loaded.paths if path.startswith("/assets/")]
+    short = [path for path in assets if not bundle.HASHED_CHUNK.fullmatch(path)]
     for path in loaded.paths:
         print(f"served  {path}")
     for path in loaded.skipped:
         print(f"skipped {path}")
     print(f"content policy: {loaded.csp}")
     print(f"files served: {len(loaded.paths)}; files skipped: {len(loaded.skipped)}")
-    print(f"script files with the long cache rule: {len(long_cache)} of {len(scripts)}")
+    print(f"built assets with the long cache rule: {len(assets) - len(short)} of {len(assets)}")
+    for path in short:
+        print(f"no long cache: {path}")
     for route in ("/", "/chat/iris", "/settings", "/index.html"):
         print(f"route {route}: {'page' if loaded.has(route) else 'not served'}")
-    if loaded.skipped or not all(loaded.has(route) for route in ("/", "/chat/iris")):
+    if loaded.skipped or short or not assets or not all(loaded.has(route) for route in ("/", "/chat/iris")):
         return 1
     return 0
 

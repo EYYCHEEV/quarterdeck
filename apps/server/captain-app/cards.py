@@ -13,7 +13,7 @@ MAX_LIST_CARDS = 200
 MAX_LIST_PLAIN_MAIL = 20
 
 
-class CardRefused(RuntimeError):
+class CardRefusedError(RuntimeError):
     pass
 
 
@@ -103,7 +103,7 @@ class CardService:
                 for bot in active_bots
             )
         ):
-            raise CardRefused("card account registry is invalid")
+            raise CardRefusedError("card account registry is invalid")
         self.mail = mail
         self.checker = checker
         self.account_name = account_name
@@ -111,7 +111,7 @@ class CardService:
         self.active_bots = active_bots
         notes = dict(chat_bots)
         if account_name in notes:
-            raise CardRefused("card account registry is invalid")
+            raise CardRefusedError("card account registry is invalid")
         self._bot_source = bot_source
         self._chat_notes = {
             name: note for name, note in notes.items() if note
@@ -399,7 +399,7 @@ class CardService:
     def card(self, card_id: str) -> dict[str, Any]:
         entry = self._cards.get(card_id)
         if entry is None:
-            raise CardRefused("card does not exist")
+            raise CardRefusedError("card does not exist")
         return {
             "card": entry["document"],
             "rev": entry["latest_rev"],
@@ -429,7 +429,7 @@ class CardService:
         )
         _, errors = result
         if errors:
-            raise CardRefused(
+            raise CardRefusedError(
                 f"outbound card action refused: {'; '.join(errors)}"
             )
 
@@ -444,24 +444,24 @@ class CardService:
     ) -> dict[str, Any]:
         entry = self._cards.get(card_id)
         if entry is None:
-            raise CardRefused("card is not open")
+            raise CardRefusedError("card is not open")
         document = entry["revisions"].get(revision)
         if document is None:
-            raise CardRefused("card revision does not exist")
+            raise CardRefusedError("card revision does not exist")
         allowed = {"cant-decide", "none"}
         for option in document.get("options", []):
             label = option.get("label") if isinstance(option, dict) else None
             if isinstance(label, str) and len(label) >= 3 and label[1:3] == ". ":
                 allowed.add(label[0])
         if pick not in allowed:
-            raise CardRefused("answer pick is not on this revision")
+            raise CardRefusedError("answer pick is not on this revision")
         if (
             not isinstance(note, str)
             or len(note) > 4000
             or not isinstance(now, datetime)
             or now.tzinfo is None
         ):
-            raise CardRefused("answer input is invalid")
+            raise CardRefusedError("answer input is invalid")
         eastern = now.astimezone(ZoneInfo("America/New_York"))
         mails, _, errors = self.checker.build_answers(
             card_id,
@@ -472,7 +472,7 @@ class CardService:
             entry["poster"],
         )
         if errors or not mails:
-            raise CardRefused(
+            raise CardRefusedError(
                 "outbound answer refused: "
                 + "; ".join(errors or ("no answer mail",))
             )
@@ -507,7 +507,7 @@ class CardService:
             not isinstance(request_id, str)
             or re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id) is None
         ):
-            raise CardRefused("request id is invalid")
+            raise CardRefusedError("request id is invalid")
         return request_id
 
     def comment(
@@ -522,11 +522,11 @@ class CardService:
             or not isinstance(text, str)
             or not 1 <= len(text) <= 4000
         ):
-            raise CardRefused("comment is invalid")
+            raise CardRefusedError("comment is invalid")
         self._request(request_id)
         built, errors = self.checker.build_comment(card_id, text)
         if errors or built is None:
-            raise CardRefused(
+            raise CardRefusedError(
                 "outbound comment refused: "
                 + "; ".join(errors or ("no comment mail",))
             )
@@ -557,7 +557,7 @@ class CardService:
             not isinstance(bot, str)
             or bot not in allowed
         ):
-            raise CardRefused("chat bot is not registered")
+            raise CardRefusedError("chat bot is not registered")
         return bot
 
     def _chat_event(
@@ -680,9 +680,9 @@ class CardService:
         bot = self._chat_bot(bot, self._chat_set())
         request_id = self._request(request_id)
         if not isinstance(text, str) or not text:
-            raise CardRefused("chat text is invalid")
+            raise CardRefusedError("chat text is invalid")
         if not isinstance(fresh, bool):
-            raise CardRefused("chat freshness is invalid")
+            raise CardRefusedError("chat freshness is invalid")
         body = json.dumps(
             {
                 "qd": "chat/1",

@@ -44,7 +44,7 @@ class Authenticator:
     def exchange_code(self, code, verifier, nonce, *, auth_started):
         self.calls += 1
         if code != "accepted-code":
-            raise approval_security.ApprovalRefused("uniform refusal")
+            raise approval_security.ApprovalRefusedError("uniform refusal")
         return oidc.FreshIdentity("captain-subject", auth_started)
 
 
@@ -185,25 +185,43 @@ class ApprovalLimitTests(unittest.TestCase):
         )
         self.assertEqual(existing_request.status, 200)
 
-    def test_thirty_authenticated_requests_per_minute_are_allowed_then_refused(self):
+    def refuse_with_a_wrong_csrf(self, cookie, caller="198.51.100.20"):
+        return self.app.handle(
+            self.request(
+                "POST",
+                "/captain/refuse",
+                body=urlencode({"csrf": "A" * 43, "code": "ABCDEFGH"}).encode("ascii"),
+                cookie=cookie,
+                origin="https://approval.example.invalid",
+                caller=caller,
+            )
+        ).status
+
+    def pending_status(self, cookie, caller="198.51.100.20"):
+        return self.app.handle(self.request("GET", "/captain/pending", cookie=cookie, caller=caller)).status
+
+    def test_page_reads_pass_well_beyond_thirty_and_are_refused_at_the_read_cap(self):
         logged_in = self.login("198.51.100.20", "accepted-code")
         session = self.cookie(logged_in, "__Host-qd-approval")
         cookie = f"__Host-qd-approval={session}"
-        statuses = [
-            self.app.handle(
-                self.request(
-                    "GET",
-                    "/captain/pending",
-                    cookie=cookie,
-                    caller="198.51.100.20",
-                )
-            ).status
-            for _ in range(31)
-        ]
-        self.assertEqual(statuses[:30], [200] * 30)
-        self.assertEqual(statuses[30], 429)
+        burst = 2 * approval_security.AUTH_SESSION_LIMIT + 1
+        self.assertEqual([self.pending_status(cookie) for _ in range(burst)], [200] * burst)
+        for _ in range(approval_security.AUTH_SESSION_READ_LIMIT - burst):
+            self.assertIsNotNone(self.state.authorize_session(session, read_only=True))
+        self.assertEqual(self.pending_status(cookie), 429)
 
-    def test_global_authenticated_cap_refuses_request_121_without_ending_sessions(self):
+    def test_a_write_burst_is_refused_within_thirty_session_checks_while_page_reads_still_pass(self):
+        logged_in = self.login("198.51.100.20", "accepted-code")
+        cookie = f"__Host-qd-approval={self.cookie(logged_in, '__Host-qd-approval')}"
+        statuses = [self.refuse_with_a_wrong_csrf(cookie) for _ in range(approval_security.AUTH_SESSION_LIMIT + 1)]
+        throttled = statuses.index(429)
+        self.assertGreater(throttled, 0)
+        self.assertLessEqual(throttled, approval_security.AUTH_SESSION_LIMIT)
+        self.assertEqual(statuses[:throttled], [403] * throttled)
+        self.assertEqual(set(statuses[throttled:]), {429})
+        self.assertEqual(self.pending_status(cookie), 200)
+
+    def test_global_cap_refuses_write_check_121_without_ending_sessions(self):
         sessions = []
         for index in range(5):
             logged_in = self.login(
@@ -214,29 +232,17 @@ class ApprovalLimitTests(unittest.TestCase):
             sessions.append(self.cookie(logged_in, "__Host-qd-approval"))
             self.clock.value += 30
 
-        for index, session in enumerate(sessions):
-            statuses = [
-                self.app.handle(
-                    self.request(
-                        "GET",
-                        "/captain/pending",
-                        cookie=f"__Host-qd-approval={session}",
-                        caller=f"198.51.100.{index + 10}",
-                    )
-                ).status
-                for _ in range(24)
-            ]
-            self.assertEqual(statuses, [200] * 24)
+        for session in sessions:
+            for _ in range(approval_security.AUTH_GLOBAL_LIMIT // len(sessions)):
+                self.assertIsNotNone(self.state.authorize_session(session))
 
-        refused = self.app.handle(
-            self.request(
-                "GET",
-                "/captain/pending",
-                cookie=f"__Host-qd-approval={sessions[0]}",
-                caller="198.51.100.10",
-            )
+        self.assertEqual(
+            self.refuse_with_a_wrong_csrf(f"__Host-qd-approval={sessions[0]}", caller="198.51.100.10"), 429
         )
-        self.assertEqual(refused.status, 429)
+        for index, session in enumerate(sessions):
+            self.assertEqual(
+                self.pending_status(f"__Host-qd-approval={session}", caller=f"198.51.100.{index + 10}"), 200
+            )
 
     def test_distinct_google_flows_create_distinct_sessions(self):
         first = self.login("198.51.100.20", "accepted-code")

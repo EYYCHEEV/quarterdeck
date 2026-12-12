@@ -462,7 +462,7 @@ class FileBackedChatSetTests(FolderCase):
         return sorted(row["id"] for row in service.chat_list())
 
     def refused(self, call, *args):
-        with self.assertRaises(cards.CardRefused):
+        with self.assertRaises(cards.CardRefusedError):
             call(*args)
 
     def test_joined_bots_in_the_file_join_the_list_and_can_be_written_to(self):

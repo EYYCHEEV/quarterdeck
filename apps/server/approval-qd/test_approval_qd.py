@@ -231,7 +231,7 @@ class ApprovalQdTests(unittest.TestCase):
         self.assertEqual(len(grant.csrf), 43)
         self.assertGreater(grant.fresh_until, time.time())
         self.assertEqual(path.stat().st_mode & 0o777, 0o660)
-        with self.assertRaises(approval_security.ApprovalRefused):
+        with self.assertRaises(approval_security.ApprovalRefusedError):
             auth_bridge.ApprovalAuthClient(str(folder / 'absent.sock'))({'operation': 'authenticate'})
 
     def test_missing_join_fails_closed_and_login_keeps_working(self):

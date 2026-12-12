@@ -1,18 +1,21 @@
 import fcntl
+import json
 import os
 import signal
 import stat
+import subprocess
 import sys
+from types import FrameType
 
 HELD = 75
 FAILED = 2
 
 
-def stop(signum, frame):
+def stop(_signum: int, _frame: FrameType | None) -> None:
     raise SystemExit(0)
 
 
-def take(path):
+def take(path: str) -> int:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     info = os.fstat(descriptor)
     private = (
@@ -27,7 +30,39 @@ def take(path):
     return descriptor
 
 
-def hold():
+def generation_of(arguments: list[str]) -> int | None:
+    if len(arguments) == 2:
+        return None
+    text = arguments[2]
+    if not (text.isascii() and text.isdecimal()):
+        raise ValueError
+    return int(text)
+
+
+def started(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as source:
+            return source.read().rsplit(b")", 1)[1].split()[19].decode("ascii")
+    except FileNotFoundError:
+        listed = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            check=True,
+        )
+        return " ".join(listed.stdout.decode("utf-8").split())
+
+
+def record(descriptor: int, generation: int) -> None:
+    pid = os.getpid()
+    holder = {"gen": generation, "pid": pid, "start_time": started(pid)}
+    line = json.dumps(holder, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
+    os.ftruncate(descriptor, 0)
+    os.pwrite(descriptor, line.encode("utf-8"), 0)
+    os.fsync(descriptor)
+
+
+def hold() -> int:
     try:
         os.write(1, b"locked\n")
     except OSError:
@@ -40,16 +75,19 @@ def hold():
     return 0
 
 
-def main(arguments):
+def main(arguments: list[str]) -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    if len(arguments) != 2:
+    if len(arguments) not in (2, 3):
         return FAILED
     try:
+        generation = generation_of(arguments)
         descriptor = take(arguments[1])
+        if generation is not None:
+            record(descriptor, generation)
     except BlockingIOError:
         return HELD
-    except Exception:
+    except (OSError, ValueError, LookupError, subprocess.SubprocessError):
         return FAILED
     outcome = hold()
     os.close(descriptor)

@@ -1,4 +1,6 @@
+import fnmatch
 import hashlib
+import importlib
 import json
 import os
 import pathlib
@@ -14,6 +16,8 @@ import zipfile
 PINS_FILE = pathlib.Path(__file__).resolve().with_name("pins.json")
 ATTEMPTS = 2
 CHUNK = 1 << 20
+TAR_MODES = {"tar.xz": "r:xz", "tar.gz": "r:gz"}
+CONDA_PAYLOAD = "pkg-*.tar.zst"
 
 
 class PinMismatch(Exception):
@@ -60,6 +64,56 @@ def inside(base, candidate):
     return candidate == base or candidate.startswith(base + os.sep)
 
 
+def extract_tar(name, bundle, destination):
+    for member in bundle.getmembers():
+        if not inside(destination, destination / member.name):
+            raise PinMismatch(f"{name}: archive member leaves the target folder")
+        if member.issym() or member.islnk():
+            if not inside(destination, (destination / member.name).parent / member.linkname):
+                raise PinMismatch(f"{name}: archive link leaves the target folder")
+    bundle.extractall(destination, filter="data")
+
+
+def zstd_module():
+    try:
+        return importlib.import_module("compression.zstd")
+    except ImportError:
+        return None
+
+
+def unzstd(name, packed, plain):
+    failed = PinMismatch(f"{name}: zstd could not unpack the conda archive")
+    zstd = zstd_module()
+    if zstd is not None:
+        try:
+            with zstd.open(packed, "rb") as source, open(plain, "wb") as out:
+                shutil.copyfileobj(source, out, CHUNK)
+        except (zstd.ZstdError, EOFError):
+            raise failed from None
+        return
+    tool = shutil.which("zstd")
+    if tool is None:
+        raise PinMismatch(f"{name}: zstd is required to unpack conda archives")
+    with open(packed, "rb") as source, open(plain, "wb") as out:
+        done = subprocess.run([tool, "-dc"], stdin=source, stdout=out, stderr=subprocess.DEVNULL, timeout=120)
+    if done.returncode != 0:
+        raise failed
+
+
+def extract_conda(name, archive, destination):
+    with tempfile.TemporaryDirectory() as scratch, zipfile.ZipFile(archive) as bundle:
+        payloads = [member for member in bundle.infolist() if fnmatch.fnmatchcase(member.filename, CONDA_PAYLOAD)]
+        if len(payloads) != 1:
+            raise PinMismatch(f"{name}: conda archive does not hold exactly one {CONDA_PAYLOAD}")
+        if not inside(scratch, pathlib.Path(scratch) / payloads[0].filename):
+            raise PinMismatch(f"{name}: archive member leaves the target folder")
+        packed = bundle.extract(payloads[0], scratch)
+        plain = pathlib.Path(scratch) / "payload.tar"
+        unzstd(name, packed, plain)
+        with tarfile.open(plain, "r:") as payload:
+            extract_tar(name, payload, destination)
+
+
 def extract(name, pin, archive, destination):
     destination.mkdir(parents=True, exist_ok=True)
     if pin["format"] == "zip":
@@ -74,15 +128,11 @@ def extract(name, pin, archive, destination):
                     target = destination / member.filename
                     target.chmod(target.stat().st_mode | bits)
         return
-    mode = {"tar.xz": "r:xz", "tar.gz": "r:gz"}[pin["format"]]
-    with tarfile.open(archive, mode) as bundle:
-        for member in bundle.getmembers():
-            if not inside(destination, destination / member.name):
-                raise PinMismatch(f"{name}: archive member leaves the target folder")
-            if member.issym() or member.islnk():
-                if not inside(destination, (destination / member.name).parent / member.linkname):
-                    raise PinMismatch(f"{name}: archive link leaves the target folder")
-        bundle.extractall(destination, filter="data")
+    if pin["format"] == "conda":
+        extract_conda(name, archive, destination)
+        return
+    with tarfile.open(archive, TAR_MODES[pin["format"]]) as bundle:
+        extract_tar(name, bundle, destination)
 
 
 def verify_binary(name, pin, root):

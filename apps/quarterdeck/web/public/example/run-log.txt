@@ -1,0 +1,9 @@
+$ umask 0002 && python3 -m pytest tests/test_group_check.py tests/test_prep_cli.py
+collected 99 items
+tests/test_group_check.py .........................................  [ 41%]
+tests/test_group_check.py .........................................  [ 82%]
+tests/test_prep_cli.py .................                             [100%]
+99 passed in 4.12s
+$ umask 0022 && python3 -m pytest tests/test_group_check.py tests/test_prep_cli.py
+collected 99 items
+99 passed in 4.08s

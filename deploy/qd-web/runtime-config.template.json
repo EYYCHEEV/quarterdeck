@@ -7,5 +7,5 @@
   "registryPath": "/var/lib/quarterdeck-captain/project-registry.json",
   "authSocket": "/run/quarterdeck-qd-auth/auth.sock",
   "bundleDir": "/opt/quarterdeck/qd-web/static",
-  "mailStatePath": "/var/lib/quarterdeck-qd-web/mail-threads.json"
+  "stateDir": "/var/lib/quarterdeck-qd-web/v2"
 }

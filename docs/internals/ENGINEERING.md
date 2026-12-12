@@ -17,7 +17,7 @@ Each kind of rule has one owner. Everything else calls the owner.
 | App views and requests | The web app uses one data interface. Fixtures implement the same interface |
 | Agent wake | The OMP extension takes mail notices through its supported boundary. In tests, every process call ends at a stand-in, never at a real session |
 
-The server parts of this table are in `apps/server`, with one folder for each component. Its versioned API contracts are in `apps/server/api`. Packaging is in `deploy`: the container layout renderer, the compose templates, first-start steps, package manifests and per-service templates with placeholder values only. It holds no live instance configuration. The notes on the server are in `docs/internals/server-*.md`, for example [server-mail-seam.md](server-mail-seam.md).
+The server parts of this table are in `apps/server`, with one folder for each component. Its versioned API contracts are in `apps/server/api`. Packaging is in `deploy`: the container layout renderer, the compose templates, first-start steps, package manifests and per-service templates with placeholder values only. It holds no live instance configuration. The notes on the server are in `docs/internals/server-*.md`, for example [server-captain-app.md](server-captain-app.md).
 
 ### Contracts
 

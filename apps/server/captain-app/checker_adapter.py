@@ -152,7 +152,7 @@ class LaneAChecker:
                 registry=self.registry,
                 now=self.clock(),
             )
-        except self.module.CardRefused as error:
+        except self.module.CardRefusedError as error:
             return [], 0, _public_errors(error.refusals)
         return (
             [
@@ -179,7 +179,7 @@ class LaneAChecker:
                 {"card": card, "text": text},
                 now=self.clock(),
             )
-        except self.module.CardRefused as error:
+        except self.module.CardRefusedError as error:
             return None, _public_errors(error.refusals)
         return (
             (mail.subject, mail.body, mail.resend_key),

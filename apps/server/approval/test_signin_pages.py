@@ -97,7 +97,7 @@ class SignInPagesCase(unittest.TestCase):
             token_bytes=TokenSource(),
         )
         self.oidc = FakeOidc()
-        self.addCleanup(setattr, captain_auth, "_authority", None)
+        self.addCleanup(setattr, captain_auth._Installed, "authority", None)
         self.app = approval_app.ApprovalApplication(
             self.state,
             production_sign_in(self.state, self.oidc),
@@ -272,7 +272,7 @@ class RefusalPageTests(SignInPagesCase):
 class ChatEntryTests(SignInPagesCase):
     def test_login_start_stores_the_chat_page_as_the_return(self):
         state, _ = self.start_login()
-        returns = captain_auth._authority._returns
+        returns = captain_auth._Installed.authority._returns
         self.assertEqual(list(returns), [state])
         self.assertEqual(returns[state].next_path, "/captain/chat")
 

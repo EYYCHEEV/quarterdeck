@@ -56,7 +56,7 @@ def main() -> int:
         KeyboardInterrupt,
         OSError,
         UnicodeError,
-        approval_security.ApprovalRefused,
+        approval_security.ApprovalRefusedError,
     ):
         return 2
     finally:

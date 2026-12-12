@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -5,7 +6,10 @@ import io
 import json
 import os
 import pathlib
+import random
 import re
+import shutil
+import string
 import subprocess
 import sys
 import tarfile
@@ -101,6 +105,13 @@ class NoCommentsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("tool:2 comment", result.stdout)
 
+    def test_python_comments_before_a_tokenizer_error_are_still_reported(self):
+        with TempRepo() as repo:
+            repo.add("a.py", "x = 1  " + HASH + " note\ny = (\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.py:1 comment", "a.py:1 unparsable"])
+
     def test_module_and_commonjs_typescript_comments_fail(self):
         with TempRepo() as repo:
             repo.add("a.mts", "const a = 1;\n// note\n")
@@ -109,6 +120,100 @@ class NoCommentsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn("a.mts:2 comment", result.stdout)
             self.assertIn("b.cts:2 comment", result.stdout)
+
+    def test_trailing_and_inline_typescript_comments_fail(self):
+        with TempRepo() as repo:
+            repo.add("a.ts", "export const x = 1; // note\n")
+            repo.add("b.mjs", "const y = /* note */ 1;\n")
+            repo.add("c.ts", "const z = [\n  1, // note\n  2,\n];\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:1 comment", "b.mjs:1 comment", "c.ts:2 comment"])
+
+    def test_a_typescript_block_comment_over_several_lines_reports_its_first_line_once(self):
+        with TempRepo() as repo:
+            repo.add("a.ts", "const a = 1;\nconst b = 2; /* one\n * two\n three */\nconst c = 3;\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:2 comment"])
+
+    def test_comment_marks_inside_typescript_strings_templates_and_regular_expressions_pass(self):
+        lines = [
+            'const a = "http://example.com/*x*/" + \'it\\\'s // kept\';',
+            "const b = `",
+            "// kept",
+            " * kept ${a + \"// kept\" + `/* ${a} */` + { k: \"}\" }.k} /* kept */",
+            "`;",
+            "const c = /\\/\\*/.test(a) || /[/]/.test(b) || /[\"'`]\\/\\//g.test(a);",
+            "const d = a.length / 2 / b.length;",
+            "const e = a.split(\"/\").length / 2; // note",
+        ]
+        with TempRepo() as repo:
+            repo.add("a.ts", "\n".join(lines) + "\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:8 comment"])
+
+    def test_a_typescript_non_null_assertion_before_a_division_does_not_hide_a_comment(self):
+        with TempRepo() as repo:
+            repo.add("a.ts", "const half = width! / 2 // note\n")
+            repo.add("b.ts", "const half = width! / 2; const q = items[0]! / call()! / 3;\n")
+            repo.add("c.ts", "const ok = !/a\\/\\/b/.test(x);\n")
+            repo.add("d.ts", "const ok = !/a/.test(x) // note\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:1 comment", "d.ts:1 comment"])
+
+    def test_a_typescript_exclamation_mark_is_postfix_only_directly_after_a_value_on_the_same_line(self):
+        lines = [
+            "const a = names[\"n\"]! / 2 // note",
+            "const b = `x`! / 2 // note",
+            "const c = \"s\"! / 2 // note",
+            "const d = width!! / 2 // note",
+            "let ready!: boolean;",
+            "const e = width",
+            "!/x\\/\\/y/.test(e);",
+            "if (ready) { } !/q\\/\\/r/.test(e);",
+            "const f = width !== /z\\/\\/z/.test(e);",
+            "const g = ready && !/k\\/\\/k/.test(e) || typeof !/m\\/\\/m/.test(e);",
+        ]
+        with TempRepo() as repo:
+            repo.add("a.ts", "\n".join(lines) + "\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.stdout.splitlines()[:-1], [f"a.ts:{line} comment" for line in (1, 2, 3, 4)])
+
+    def test_jsx_text_is_not_a_comment_and_a_comment_in_a_jsx_expression_or_tag_is(self):
+        lines = [
+            "export const a = (",
+            "  <a href=\"http://example.com\" title='/* kept */'>",
+            "    http://example.com isn't // kept",
+            "    {/* note */}",
+            "    <br /> {\"// kept\"} <b /* note */ />",
+            "  </a>",
+            ");",
+            "export const b = a ? <>http://example.com</> : <i>/* kept */</i>;",
+            "export const c = <T,>(x: T) => x; // note",
+            "export type D = <T>(x: T, y: (z: T) => void) => T; // note",
+            "export const e = <Pick<string> value=\"// kept\" />; // note",
+        ]
+        with TempRepo() as repo:
+            repo.add("a.tsx", "\n".join(lines) + "\n")
+            result = self.run_check(repo)
+            expected = ["a.tsx:4 comment", "a.tsx:5 comment", "a.tsx:9 comment", "a.tsx:10 comment", "a.tsx:11 comment"]
+            self.assertEqual(result.stdout.splitlines()[:-1], expected)
+
+    def test_typescript_that_never_closes_a_template_is_reported_as_unparsable(self):
+        with TempRepo() as repo:
+            repo.add("a.ts", "function f() {\n  const b = `never closed // kept\n}\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:2 unparsable"])
+
+    def test_a_first_line_hash_in_typescript_fails_except_in_the_qd_stand_in(self):
+        with TempRepo() as repo:
+            repo.add("a.ts", HASH + "!/usr/bin/env bun\nconst a = 1;\n")
+            repo.add("test/standin-qd.ts", HASH + "!/usr/bin/env bun\nconst a = 1; // note\n")
+            result = self.run_check(repo)
+            self.assertEqual(result.stdout.splitlines()[:-1], ["a.ts:1 comment", "test/standin-qd.ts:2 comment"])
 
     def test_the_workflow_runs_the_comment_check_on_every_pull_request_and_never_behind_a_gate(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -151,15 +256,24 @@ class FileKindsTest(unittest.TestCase):
                 self.assertIn(expected, result.stdout)
 
 
-def tar_gz(files):
+def tar_bytes(files, links=None, mode="w"):
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+    with tarfile.open(fileobj=buffer, mode=mode) as bundle:
         for name, data in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mode = 0o755
             bundle.addfile(info, io.BytesIO(data))
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            bundle.addfile(info)
     return buffer.getvalue()
+
+
+def tar_gz(files):
+    return tar_bytes(files, mode="w:gz")
 
 
 def zip_bytes(files):
@@ -168,6 +282,10 @@ def zip_bytes(files):
         for name, data in files.items():
             bundle.writestr(name, data)
     return buffer.getvalue()
+
+
+def with_last_byte_flipped(data):
+    return data[:-1] + bytes([data[-1] ^ 0xFF])
 
 
 def pin_for(archive, **extra):
@@ -216,6 +334,26 @@ class FetchPinnedTest(unittest.TestCase):
         with mock.patch.object(self.module, "PINS_FILE", pins):
             return self.module.main(["fetch-pinned", "tool"])
 
+    def failure(self, pin):
+        shown = io.StringIO()
+        with contextlib.redirect_stderr(shown):
+            self.assertEqual(self.run_main(pin), 1)
+        return shown.getvalue()
+
+    def zstd(self, data):
+        zstd = self.module.zstd_module()
+        if zstd is not None:
+            return zstd.compress(data)
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd is not installed")
+        return subprocess.run(["zstd", "-c"], input=data, capture_output=True, check=True).stdout
+
+    def conda(self, files, links=None, payloads=("pkg-tool-1.2.3-0.tar.zst",)):
+        packed = self.zstd(tar_bytes(files, links))
+        members = {"metadata.json": b"{}", "info-tool-1.2.3-0.tar.zst": self.zstd(tar_bytes({}))}
+        members.update(dict.fromkeys(payloads, packed))
+        return zip_bytes(members)
+
     def test_a_matching_download_is_unpacked_and_verified(self):
         with self.serve(self.archive):
             self.assertEqual(self.run_main(pin_for(self.archive)), 0)
@@ -230,9 +368,11 @@ class FetchPinnedTest(unittest.TestCase):
             self.assertEqual(self.run_main(pin_for(self.archive)), 1)
 
     def test_a_wrong_archive_hash_fails_and_never_falls_back(self):
-        other = tar_gz({"tool/bin/tool": b"#!/bin/sh\necho v9\n"})
-        with self.serve(other, other):
-            self.assertEqual(self.run_main(pin_for(self.archive)), 1)
+        other = with_last_byte_flipped(self.archive)
+        self.assertEqual(len(other), len(self.archive))
+        with self.serve(other, other), mock.patch.object(self.module, "extract") as extract:
+            self.assertIn("tool: archive sha256 differs from the pin", self.failure(pin_for(self.archive)))
+        extract.assert_not_called()
         self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin" / "tool").exists())
 
     def test_a_wrong_size_fails(self):
@@ -258,15 +398,256 @@ class FetchPinnedTest(unittest.TestCase):
         with self.serve(evil):
             self.assertEqual(self.run_main(pin_for(evil, format="zip")), 1)
 
+    def test_a_conda_archive_is_unpacked_and_verified(self):
+        archive = self.conda({"tool/bin/tool": self.script}, {"tool/bin/same": "tool"})
+        with self.serve(archive):
+            self.assertEqual(self.run_main(pin_for(archive, format="conda")), 0)
+        folder = pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin"
+        self.assertEqual((folder / "tool").read_bytes(), self.script)
+        self.assertEqual(os.readlink(folder / "same"), "tool")
+
+    def test_a_conda_archive_with_a_wrong_hash_fails_before_extraction(self):
+        archive = self.conda({"tool/bin/tool": self.script})
+        tampered = with_last_byte_flipped(archive)
+        self.assertEqual(len(tampered), len(archive))
+        with self.serve(tampered, tampered), mock.patch.object(self.module, "extract") as extract:
+            self.assertIn("tool: archive sha256 differs from the pin", self.failure(pin_for(archive, format="conda")))
+        extract.assert_not_called()
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_archive_is_unpacked_by_the_zstd_program_where_python_has_no_zstd(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd is not installed")
+        archive = self.conda({"tool/bin/tool": self.script})
+        with self.serve(archive), mock.patch.object(self.module, "zstd_module", return_value=None):
+            self.assertEqual(self.run_main(pin_for(archive, format="conda")), 0)
+        self.assertEqual((pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin" / "tool").read_bytes(), self.script)
+
+    def test_a_conda_archive_fails_where_there_is_no_zstd_at_all(self):
+        archive = self.conda({"tool/bin/tool": self.script})
+        with (
+            self.serve(archive),
+            mock.patch.object(self.module, "zstd_module", return_value=None),
+            mock.patch.object(self.module.shutil, "which", return_value=None),
+        ):
+            self.assertIn("tool: zstd is required to unpack conda archives", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_payload_that_is_not_zstd_fails_in_python_and_in_the_zstd_program(self):
+        archive = zip_bytes({"pkg-tool-1.2.3-0.tar.zst": b"not zstd"})
+        python = self.module.zstd_module()
+        unpackers = {} if python is None else {"python": python}
+        if shutil.which("zstd") is not None:
+            unpackers["program"] = None
+        for unpacker, module in unpackers.items():
+            with self.subTest(unpacker), self.serve(archive), mock.patch.object(self.module, "zstd_module", return_value=module):
+                self.assertIn("tool: zstd could not unpack the conda archive", self.failure(pin_for(archive, format="conda")))
+
+    def test_a_conda_archive_without_exactly_one_package_payload_fails(self):
+        none = zip_bytes({"metadata.json": b"{}", "info-tool-1.2.3-0.tar.zst": b""})
+        two = self.conda({"tool/bin/tool": self.script}, payloads=("pkg-tool-1.2.3-0.tar.zst", "pkg-tool-1.2.3-1.tar.zst"))
+        for name, archive in (("none", none), ("two", two)):
+            with self.subTest(name), self.serve(archive):
+                self.assertIn("tool: conda archive does not hold exactly one pkg-*.tar.zst", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_payload_name_that_leaves_its_folder_fails(self):
+        archive = self.conda({"tool/bin/tool": self.script}, payloads=("pkg-/../../escape.tar.zst",))
+        with self.serve(archive):
+            self.assertIn("tool: archive member leaves the target folder", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_member_that_leaves_the_target_folder_fails(self):
+        archive = self.conda({"../escape": b"x"})
+        with self.serve(archive):
+            self.assertIn("tool: archive member leaves the target folder", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "escape").exists())
+
+    def test_a_conda_symlink_that_leaves_the_target_folder_fails(self):
+        archive = self.conda({"tool/bin/tool": self.script}, {"tool/out": "../../outside"})
+        with self.serve(archive):
+            self.assertIn("tool: archive link leaves the target folder", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse(os.path.lexists(pathlib.Path(self.temp.name) / "pinned" / "tool"))
+
     def test_an_unknown_name_is_a_usage_error(self):
         self.assertEqual(self.module.main(["fetch-pinned", "nothing-like-this"]), 2)
 
     def test_the_committed_pins_name_every_check(self):
         pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(pins), ["chrome-headless-shell", "gitleaks", "node"])
+        self.assertEqual(sorted(pins), ["chrome-headless-shell", "gitleaks", "node", "openssl", "uv"])
         for name, pin in pins.items():
             self.assertEqual(len(pin["sha256"]), 64, name)
             self.assertTrue(pin["url"].startswith("https://"), name)
+
+
+REPO = HERE.parent.parent
+COMMIT_HOOK = REPO / ".githooks" / "pre-commit"
+HOOK_INSTALLER = HERE / "install-hooks.sh"
+STATIC_COMMAND = "python3 -B tools/ci/check_static.py --no-comments --lint --format --types --dead-code --secrets --contracts"
+STATIC_FLAGS = STATIC_COMMAND.split()[3:]
+STATIC_TOOLS = ("git", "uvx", "gitleaks")
+REQUIRE_STATIC_TOOLS = "QD_REQUIRE_STATIC_TOOLS"
+HOOK_CHECKOUT = (
+    "pyproject.toml",
+    "tools/ci/no-comments",
+    "tools/ci/check_static.py",
+    "tools/ci/gitleaks.toml",
+    "packages/qd-cli/qd_cli",
+    "packages/qd-cli/bin",
+    "omp-quarterdeck/lock-holder.py",
+    "apps/server/api/contracts-v1",
+    "apps/server/qd-local",
+    ".githooks/pre-commit",
+)
+CHECKER = "tools/ci/check_static.py"
+TRACKED = "packages/qd-cli/qd_cli/status.py"
+UNTRACKED = "packages/qd-cli/qd_cli/untracked.py"
+CLEAN = "clean.txt"
+STAGED_CHECKER = "import json\nimport sys\n\nprint(json.dumps(sys.argv[1:]))\nsys.exit(3)\n"
+
+
+def planted_token():
+    alphabet = string.ascii_letters + string.digits
+    seeded = random.Random(20261210)
+    return "ghp_" + "".join(seeded.choice(alphabet) for _ in range(36))
+
+
+def bad_python():
+    return f'import os\n\nTOKEN = "{planted_token()}"\n'
+
+
+class CommitHookTest(unittest.TestCase):
+    def repo(self):
+        repo = TempRepo()
+        repo.__enter__()
+        self.addCleanup(repo.__exit__)
+        for source, name in ((COMMIT_HOOK, ".githooks/pre-commit"), (HOOK_INSTALLER, "tools/ci/install-hooks.sh")):
+            target = repo.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, target)
+        (repo.root / "docs/deep").mkdir(parents=True)
+        return repo.root
+
+    def run_script(self, root, name, cwd):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run([str(root / name)], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+
+    def test_both_scripts_can_be_started_as_programs(self):
+        for path in (COMMIT_HOOK, HOOK_INSTALLER):
+            self.assertTrue(os.access(path, os.X_OK), path.name)
+
+    def test_the_installer_points_its_own_repository_at_the_hook_folder_each_time_it_runs(self):
+        root = self.repo()
+        outside = root.parent
+        for cwd in (root / "docs/deep", outside, root):
+            result = self.run_script(root, "tools/ci/install-hooks.sh", cwd)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, ".githooks\n", ""))
+        stored = subprocess.run(["git", "config", "--local", "--get-all", "core.hooksPath"], cwd=root, capture_output=True, text=True)
+        self.assertEqual(stored.stdout, ".githooks\n")
+
+
+class StagedCommitTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        missing = [tool for tool in STATIC_TOOLS if shutil.which(tool) is None]
+        if missing and os.environ.get(REQUIRE_STATIC_TOOLS) == "1":
+            raise AssertionError(f"the commit hook tests need these tools on PATH: {missing}")
+        if missing:
+            raise unittest.SkipTest(f"these tools are not on PATH: {missing}")
+
+    def setUp(self):
+        base = pathlib.Path(tempfile.mkdtemp(prefix="qd-hook-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        self.root = base / "checkout"
+        self.scratch = base / "scratch"
+        self.scratch.mkdir()
+        for name in HOOK_CHECKOUT:
+            source = REPO / name
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(source, target)
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        for role in ("AUTHOR", "COMMITTER"):
+            self.env.update({f"GIT_{role}_NAME": "bot-a", f"GIT_{role}_EMAIL": "bot-a@example.com"})
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", TMPDIR=str(self.scratch))
+        self.git("init", "-q")
+        self.git("add", "--all")
+        self.git("commit", "-q", "--no-verify", "-m", "base")
+        self.git("config", "core.hooksPath", ".githooks")
+
+    def git(self, *args):
+        done = subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True, capture_output=True, text=True)
+        return done.stdout
+
+    def commit(self, *args, cwd=None):
+        command = ["git", "commit", *args]
+        return subprocess.run(command, cwd=cwd or self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+
+    def write(self, name, text):
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def spoil(self, name):
+        original = (self.root / name).read_text(encoding="utf-8")
+        self.write(name, original + bad_python())
+        return original
+
+    def commits(self):
+        return int(self.git("rev-list", "--count", "HEAD"))
+
+    def last_commit_files(self):
+        return self.git("show", "--name-only", "--format=", "HEAD").split()
+
+    def left_in_scratch(self):
+        return sorted(path.name for path in self.scratch.iterdir())
+
+    def test_a_staged_bad_file_blocks_the_commit_even_after_its_working_copy_is_fixed(self):
+        original = self.spoil(TRACKED)
+        self.git("add", TRACKED)
+        self.write(TRACKED, original)
+        done = self.commit("-m", "bad staged file")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        for expected in ("check_static: lint: FAIL", "F401", "status.py", "check_static: secrets: FAIL"):
+            self.assertIn(expected, done.stdout)
+        self.assertEqual(self.commits(), 1)
+        self.assertEqual(self.left_in_scratch(), [])
+
+    def test_an_untracked_file_with_a_secret_and_a_lint_error_does_not_block_a_clean_commit_from_a_subfolder(self):
+        self.write(UNTRACKED, bad_python())
+        self.write(CLEAN, "clean\n")
+        self.git("add", CLEAN)
+        done = self.commit("-m", "clean staged file", cwd=self.root / "packages" / "qd-cli")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("check_static: 7 passed, 0 failed", done.stdout)
+        self.assertEqual((self.commits(), self.last_commit_files()), (2, [CLEAN]))
+        self.assertEqual(self.left_in_scratch(), [])
+
+    def test_commit_all_and_commit_by_path_are_judged_by_what_they_would_commit(self):
+        self.spoil(TRACKED)
+        blocked = self.commit("-a", "-m", "bad tracked change")
+        self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+        self.assertIn("check_static: lint: FAIL", blocked.stdout)
+        self.assertEqual(self.commits(), 1)
+        self.git("add", TRACKED)
+        self.write(CLEAN, "clean\n")
+        self.git("add", CLEAN)
+        passed = self.commit("-m", "clean path only", CLEAN)
+        self.assertEqual(passed.returncode, 0, passed.stdout)
+        self.assertEqual((self.commits(), self.last_commit_files()), (2, [CLEAN]))
+        self.assertEqual(self.left_in_scratch(), [])
+
+    def test_the_staged_checker_gets_all_seven_checks_from_a_subfolder_and_its_exit_status_is_passed_on(self):
+        self.write(CHECKER, STAGED_CHECKER)
+        self.git("add", CHECKER)
+        shutil.copy2(REPO / CHECKER, self.root / CHECKER)
+        hook = str(self.root / ".githooks" / "pre-commit")
+        done = subprocess.run([hook], cwd=self.root / "apps" / "server" / "api", env=self.env, capture_output=True, text=True, timeout=300)
+        self.assertEqual((done.returncode, done.stderr), (3, ""))
+        self.assertEqual(json.loads(done.stdout), STATIC_FLAGS)
+        self.assertEqual(self.left_in_scratch(), [])
 
 
 WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "ci.yml"
@@ -356,7 +737,7 @@ class MoveB2Test(unittest.TestCase):
             self.assertEqual(result.stderr, "")
             self.assertEqual(result.stdout, "missing node: captain-app test_chat_bubbles, test_chat_chime, test_chat_page, test_chat_windowing require it\n")
 
-    def test_scan_exceptions_cover_only_the_six_exact_digest_fields(self):
+    def test_scan_exceptions_cover_only_the_five_exact_digest_fields(self):
         path = HERE / "gitleaks.toml"
         self.assertTrue(path.is_file())
         config = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -364,7 +745,7 @@ class MoveB2Test(unittest.TestCase):
         self.assertEqual(config["extend"], {"useDefault": True})
         expected = {
             r"^deploy/captain-app/package-manifest\.json$": ("auth_bridge.py", "captain_auth.py"),
-            r"^deploy/qd-web/package-manifest\.json$": ("auth_bridge.py", "chat_api.py", "mail_api.py"),
+            r"^deploy/qd-web/package-manifest\.json$": ("auth_bridge.py", "chat_api.py"),
             r"^deploy/containers/test_layout\.py$": ("first_start/password_file.py",),
         }
         self.assertEqual(len(config["allowlists"]), 3)
@@ -396,11 +777,11 @@ class MoveB2Test(unittest.TestCase):
                     self.assertIsNone(re.fullmatch(pattern, changed))
         self.assertEqual(seen, set(expected))
 
-    def test_six_real_fields_match_gitleaks_line_shapes_and_fail_closed(self):
+    def test_five_real_fields_match_gitleaks_line_shapes_and_fail_closed(self):
         config = tomllib.loads((HERE / "gitleaks.toml").read_text(encoding="utf-8"))
         fields = {
             "deploy/captain-app/package-manifest.json": ("auth_bridge.py", "captain_auth.py"),
-            "deploy/qd-web/package-manifest.json": ("auth_bridge.py", "chat_api.py", "mail_api.py"),
+            "deploy/qd-web/package-manifest.json": ("auth_bridge.py", "chat_api.py"),
             "deploy/containers/test_layout.py": ("first_start/password_file.py",),
         }
         for filename, names in fields.items():
@@ -940,7 +1321,7 @@ class WorkflowContextsTest(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (0, ""))
 
     def test_the_original_ci_has_exactly_the_three_reported_findings(self):
-        original = without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(WORKFLOW.read_text(encoding="utf-8")))))))))
+        original = without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(without_repo_static(WORKFLOW.read_text(encoding="utf-8"))))))))))
         original = original.replace(
             "      - name: Fetch main for the design comparison\n"
             "        run: git -c credential.helper= fetch --no-tags --depth=1 origin main:refs/remotes/origin/main\n\n",
@@ -1109,6 +1490,25 @@ def without_extension_macos(text):
     return text
 
 
+REPO_STATIC_PIECES = (
+    "      - repo-static\n",
+    "      REPO_STATIC_RESULT: ${{ needs.repo-static.result }}\n",
+    ' "$REPO_STATIC_RESULT"',
+)
+
+
+def without_repo_static(text):
+    start = text.find("  repo-static:\n")
+    if start < 0:
+        return text
+    text = text[:start] + text[text.index("  web-static:\n", start):]
+    for piece in REPO_STATIC_PIECES:
+        if text.count(piece) != 1:
+            raise ValueError("unexpected repository static lane: not found exactly once: " + piece.strip())
+        text = text.replace(piece, "")
+    return text
+
+
 WAKE_ARCHIVE_CHECK_STEP = (
     "\n      - name: Test the extension from its unpacked archive\n"
     "        run: python3 tools/ci/wake_archive_check.py check HEAD\n"
@@ -1133,6 +1533,63 @@ class WakeArchiveCheckReconstructionTest(unittest.TestCase):
         original = without_wake_archive_check(WORKFLOW.read_text(encoding="utf-8"))
         self.assertNotIn("wake_archive_check.py", original)
         self.assertEqual(without_wake_archive_check(original), original)
+
+
+HOME_PAIR_STEPS = (
+    "\n      - name: Build the app for the two real homes\n"
+    "        working-directory: apps/quarterdeck\n"
+    "        run: npm run build\n"
+    "\n      - name: Built app against a real local home and a real hosted home\n"
+    "        env:\n"
+    "          QD_APP_DIST: apps/quarterdeck/dist\n"
+    "          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/openssl/lib\n"
+    "        run: python3 -B -m unittest -v apps/server/qd-web/tests/test_home_pair.py\n"
+)
+HOME_PAIR_FETCH = (
+    "      - name: Fetch the pinned Node, browser and OpenSSL\n"
+    "        run: python3 tools/ci/fetch-pinned node chrome-headless-shell openssl\n",
+    "      - name: Fetch the pinned Node and browser\n"
+    "        run: python3 tools/ci/fetch-pinned node chrome-headless-shell\n",
+)
+
+
+def without_home_pair(text):
+    if text.count(HOME_PAIR_STEPS) > 1 or text.count(HOME_PAIR_FETCH[0]) > 1:
+        raise ValueError("unexpected home pair steps: found more than once")
+    return text.replace(HOME_PAIR_STEPS, "").replace(*HOME_PAIR_FETCH)
+
+
+class HomePairReconstructionTest(unittest.TestCase):
+    def test_doubled_steps_are_refused_and_never_silently_kept(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for piece in (HOME_PAIR_STEPS, HOME_PAIR_FETCH[0]):
+            with self.subTest(piece=piece.strip().splitlines()[0]):
+                self.assertEqual(text.count(piece), 1)
+                doubled = text.replace(piece, piece + piece, 1)
+                with self.assertRaisesRegex(ValueError, "unexpected home pair steps: found more than once"):
+                    without_home_pair(doubled)
+
+    def test_taking_the_steps_out_leaves_no_trace_of_them(self):
+        original = without_home_pair(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertNotIn("test_home_pair.py", original)
+        self.assertNotIn("openssl", original[original.index("  app-browser:\n"):original.index("  pr-title:\n")].lower())
+        self.assertEqual(without_home_pair(original), original)
+
+    def test_the_pair_runs_in_the_lane_that_has_the_pinned_browser_and_cannot_skip_there(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        lane = text[text.index("  app-browser:\n"):text.index("  pr-title:\n")]
+        self.assertIn(HOME_PAIR_STEPS, lane)
+        self.assertLess(lane.index("QD_CHROME="), lane.index(HOME_PAIR_STEPS))
+        self.assertLess(lane.index('test -x "$QD_CHROME"'), lane.index(HOME_PAIR_STEPS))
+
+    def test_only_the_pair_loads_the_pinned_openssl_that_the_lane_fetched(self):
+        pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
+        folder = pathlib.PurePosixPath(pins["openssl"]["binary"]).parent.as_posix()
+        text = WORKFLOW.read_text(encoding="utf-8")
+        lane = text[text.index("  app-browser:\n"):text.index("  pr-title:\n")]
+        self.assertLess(lane.index(HOME_PAIR_FETCH[0]), lane.index(HOME_PAIR_STEPS))
+        self.assertEqual(lane.count("LD_LIBRARY_PATH"), 1)
+        self.assertIn("          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/" + folder + "\n", HOME_PAIR_STEPS)
 
 
 RELEASE_BUILD_PIECES = (
@@ -1216,6 +1673,23 @@ class ExtensionMacosReconstructionTest(unittest.TestCase):
         self.assertNotIn("macos", original.lower())
         self.assertNotIn("test_install_sums.py", original)
         self.assertEqual(without_extension_macos(original), original)
+
+
+class RepoStaticReconstructionTest(unittest.TestCase):
+    def test_a_changed_or_missing_piece_is_refused_and_never_silently_kept(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for piece in REPO_STATIC_PIECES:
+            with self.subTest(piece=piece.strip()):
+                self.assertEqual(text.count(piece), 1)
+                for changed in (text.replace(piece, piece + piece, 1), text.replace(piece, "", 1)):
+                    with self.assertRaisesRegex(ValueError, "unexpected repository static lane"):
+                        without_repo_static(changed)
+
+    def test_taking_the_lane_out_leaves_no_trace_of_it(self):
+        original = without_repo_static(WORKFLOW.read_text(encoding="utf-8"))
+        for trace in ("repo-static", "REPO_STATIC", "check_static.py", "packages/qd-cli", "uvx", "fetch-pinned uv", "QD_REQUIRE_STATIC_TOOLS", "QD_REQUIRE_HYPOTHESIS"):
+            self.assertNotIn(trace, original)
+        self.assertEqual(without_repo_static(original), original)
 
 
 PATH_MAP_WEB_JOBS = ("web-static", "web-build", "web-browser", "web-design", "web-design-selftest")
@@ -1350,7 +1824,7 @@ class WorkflowNullValuesTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_the_r1_workflow_has_exactly_one_null_finding(self):
-        original = ci_with_selftest_env(without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(WORKFLOW.read_text(encoding="utf-8"))))))))))
+        original = ci_with_selftest_env(without_ignore_refusal(without_scan_config(without_server_lane(without_app_lanes(without_path_map(without_extension_macos(without_wake_archive_check(without_release_build(without_repo_static(WORKFLOW.read_text(encoding="utf-8")))))))))))
         original = original.replace(
             "      - name: Fetch main for the design comparison\n"
             "        run: git -c credential.helper= fetch --no-tags --depth=1 origin main:refs/remotes/origin/main\n\n",

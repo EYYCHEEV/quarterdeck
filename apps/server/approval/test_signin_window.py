@@ -58,14 +58,14 @@ class SignInWindowTests(SignInPagesCase):
     def test_return_record_lives_900_seconds(self):
         begun = self.clock.value
         first, _ = self.start_login()
-        self.assertEqual(captain_auth._authority._returns[first].expires, begun + 900)
+        self.assertEqual(captain_auth._Installed.authority._returns[first].expires, begun + 900)
         self.clock.value += 899
         second, _ = self.start_login()
-        self.assertIn(first, captain_auth._authority._returns)
+        self.assertIn(first, captain_auth._Installed.authority._returns)
         self.clock.value += 2
         self.start_login()
-        self.assertNotIn(first, captain_auth._authority._returns)
-        self.assertEqual(captain_auth._authority._returns[second].expires, begun + 899 + 900)
+        self.assertNotIn(first, captain_auth._Installed.authority._returns)
+        self.assertEqual(captain_auth._Installed.authority._returns[second].expires, begun + 899 + 900)
 
     def test_state_is_one_use_at_899_seconds(self):
         state, browser = self.start_login()

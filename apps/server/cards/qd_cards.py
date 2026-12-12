@@ -107,7 +107,7 @@ class Refusal:
         return self.public() + (f' (found "{self.quote}")' if self.quote is not None else "")
 
 
-class CardRefused(Exception):
+class CardRefusedError(Exception):
     def __init__(self, refusals):
         self.refusals = list(refusals)
         super().__init__("; ".join(str(r) for r in self.refusals))
@@ -855,14 +855,14 @@ BOT_KINDS = ("card", "update", "withdraw", "comment")
 
 def build_mail(kind: str, payload: dict, *, now: datetime | None = None) -> Mail:
     if kind == "answer":
-        raise CardRefused([Refusal("qd", "owner", "only the Captain's account sends answers")])
+        raise CardRefusedError([Refusal("qd", "owner", "only the Captain's account sends answers")])
     if kind not in BOT_KINDS:
-        raise CardRefused([Refusal("qd", "format", "the kind must be card, update, withdraw or comment")])
+        raise CardRefusedError([Refusal("qd", "format", "the kind must be card, update, withdraw or comment")])
     if not isinstance(payload, dict):
-        raise CardRefused([Refusal("body", "json", "must be one JSON object")])
+        raise CardRefusedError([Refusal("body", "json", "must be one JSON object")])
     obj = dict(payload)
     if obj.setdefault("qd", FORMAT[kind]) != FORMAT[kind]:
-        raise CardRefused([Refusal("qd", "format", f'must be "{FORMAT[kind]}" for a {PREFIX[kind]}: mail')])
+        raise CardRefusedError([Refusal("qd", "format", f'must be "{FORMAT[kind]}" for a {PREFIX[kind]}: mail')])
     if kind == "card":
         obj.setdefault("card", obj.get("id"))
         title = obj.get("title")
@@ -872,10 +872,10 @@ def build_mail(kind: str, payload: dict, *, now: datetime | None = None) -> Mail
     try:
         body = canonical(obj)
     except (TypeError, ValueError):
-        raise CardRefused([Refusal("body", "json", "must hold only JSON values (text, numbers, true, false, lists, objects)")]) from None
+        raise CardRefusedError([Refusal("body", "json", "must hold only JSON values (text, numbers, true, false, lists, objects)")]) from None
     parsed = parse_mail(subject, body, now=now)
     if parsed.refusals:
-        raise CardRefused(parsed.refusals)
+        raise CardRefusedError(parsed.refusals)
     return Mail(kind, subject, body, parsed.card, resend_key(kind, obj))
 
 
@@ -891,7 +891,7 @@ def build_answers(card: str, rev: int, pick: str, *, comment: str | None = None,
     body = canonical(obj)
     parsed = parse_mail(subject, body, now=now)
     if parsed.refusals:
-        raise CardRefused(parsed.refusals)
+        raise CardRefusedError(parsed.refusals)
     recipients = [poster] + ([registry.steward] if registry.steward != poster else [])
     named = f"{card}:{comment}" if comment is not None else card
     return [(to, Mail("answer", subject, body, card, f"answer:{named}:rev{rev}:{pick}:to-{to}")) for to in recipients], hits

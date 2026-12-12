@@ -235,9 +235,9 @@ class ServerConfigTests(unittest.TestCase):
                 ["bot-a", "fern"],
             )
             service.send_chat("fern", "Hi", "request-1")
-            with self.assertRaises(server.cards.CardRefused):
+            with self.assertRaises(server.cards.CardRefusedError):
                 service.send_chat("legacy", "Hi", "request-2")
-            with self.assertRaises(server.cards.CardRefused):
+            with self.assertRaises(server.cards.CardRefusedError):
                 service.chat("legacy")
 
     def test_a_runtime_chat_bots_value_alone_grants_nothing(self):
@@ -282,9 +282,9 @@ class ServerConfigTests(unittest.TestCase):
                 ["bot-a"],
             )
             for name in ("legacy", "fern"):
-                with self.assertRaises(server.cards.CardRefused):
+                with self.assertRaises(server.cards.CardRefusedError):
                     service.send_chat(name, "Hi", "request-1")
-                with self.assertRaises(server.cards.CardRefused):
+                with self.assertRaises(server.cards.CardRefusedError):
                     service.chat(name)
 
     def test_event_stream_never_writes_a_second_response_after_headers(self):
@@ -332,7 +332,7 @@ class ServerConfigTests(unittest.TestCase):
         class UnsignedApplication:
             @staticmethod
             def open_events(request, *, last_event_id):
-                raise application.AuthenticationRequired(
+                raise application.AuthenticationRequiredError(
                     "stand-in session missing"
                 )
 
@@ -662,8 +662,8 @@ class BodyLimitTests(unittest.TestCase):
 
     def test_a_gate_that_says_too_many_or_fails_is_answered_before_the_body(self):
         cases = (
-            (approval_security.ApprovalRateLimited("too many"), (429, {"error": "request refused"})),
-            (approval_security.ApprovalRefused("Captain auth service is unavailable"), REFUSED),
+            (approval_security.ApprovalRateLimitedError("too many"), (429, {"error": "request refused"})),
+            (approval_security.ApprovalRefusedError("Captain auth service is unavailable"), REFUSED),
             (RuntimeError("stand-in failure"), (503, {"error": "request unavailable"})),
         )
         for error, expected in cases:
@@ -711,7 +711,7 @@ class SignInServiceAdmissionTests(unittest.TestCase):
         approval = object.__new__(approval_app.ApprovalApplication)
         approval.state = state
         approval.sign_in = test_signin_support.production_sign_in(state, _NoGoogle())
-        self.addCleanup(setattr, approval.sign_in, "_authority", None)
+        self.addCleanup(setattr, approval.sign_in._Installed, "authority", None)
         approval.trusted_proxy = "127.0.0.1"
         approval.public_origin = "https://quarterdeck.invalid"
         approval.forwarded_host = "quarterdeck.invalid"
@@ -724,7 +724,7 @@ class SignInServiceAdmissionTests(unittest.TestCase):
             self.asked.append((payload["operation"], payload["request"]["method"], payload["request"]["path"]))
             try:
                 csrf, fresh_until = service._authorize(payload)
-            except approval_security.FreshSignInRequired:
+            except approval_security.FreshSignInRequiredError:
                 raise
             except Exception:
                 raise application.SessionRefused("Captain auth session was refused") from None
