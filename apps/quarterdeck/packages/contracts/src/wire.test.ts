@@ -5,11 +5,14 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   answerFromWire,
+  credentialsFromWire,
   eventFromWire,
   fleetsFromWire,
   kindOfMime,
   messageFromWire,
   metaFromWire,
+  mintFromWire,
+  revokeFromWire,
   seatsFromWire,
   STEP_UP_HREF,
   stepUpFromWire,
@@ -316,6 +319,43 @@ describe("reading home-api/2 replies", () => {
     for (const location of [null, "", "/captain/login", "//example.test/captain/step-up?next=x", "https://example.test/captain/step-up?next=x", "/captain/step-up?next=x#y", "/captain/step-up?next=javascript:1"]) {
       expect(stepUpFromWire(location)).toBe(STEP_UP_HREF);
     }
+  });
+
+  it("reads the access token list, and a mint reply only when it carries the bearer", () => {
+    const row = { credentialId: "0123456789abcdef", kind: "machine", seatId: null, realm: null, machineUid: "m-1", pushTier: "B", label: "devbox", createdAt: 1796847000, revokedAt: null };
+    const listed = credentialsFromWire({
+      credentials: [
+        row,
+        { ...row, credentialId: "fedcba9876543210", kind: "commander", seatId: "bot-a", realm: "seat:bot-a", machineUid: null, pushTier: "A", label: "Bot A", revokedAt: 1796847060 },
+        { ...row, credentialId: "" },
+        "nonsense",
+      ],
+      csrf: "word",
+    });
+    expect(listed).toEqual([
+      { credentialId: "0123456789abcdef", kind: "machine", label: "devbox", seatId: null, realm: null, machineUid: "m-1", pushTier: "B", createdAt: "2026-12-09T20:10:00.000Z", revokedAt: null },
+      { credentialId: "fedcba9876543210", kind: "commander", label: "Bot A", seatId: "bot-a", realm: "seat:bot-a", machineUid: null, pushTier: "A", createdAt: "2026-12-09T20:10:00.000Z", revokedAt: "2026-12-09T20:11:00.000Z" },
+    ]);
+    expect(credentialsFromWire({ credentials: [{ ...row, realm: 7 }, { ...row, realm: "" }] }).map((item) => item.realm)).toEqual([null, null]);
+    expect(credentialsFromWire("<!doctype html>")).toEqual([]);
+    const minted = { credentialId: "0123456789abcdef", token: "example-bearer", csrf: "word" };
+    expect(mintFromWire(200, minted)).toEqual({ outcome: "minted", credentialId: "0123456789abcdef", token: "example-bearer" });
+    expect(mintFromWire(200, { credentialId: "0123456789abcdef" })).toEqual({ outcome: "unknown" });
+    expect(mintFromWire(400, { error: "bad_request" })).toEqual({ outcome: "invalid" });
+    expect(mintFromWire(500, minted)).toEqual({ outcome: "unknown" });
+  });
+
+  it("reads a revoke reply as revoked or already revoked only when it says which", () => {
+    const reply = { credentialId: "0123456789abcdef", csrf: "word" };
+    expect(revokeFromWire(200, { ...reply, revoked: true })).toEqual({ outcome: "revoked" });
+    expect(revokeFromWire(200, { ...reply, revoked: false })).toEqual({ outcome: "already_revoked" });
+    for (const revoked of ["true", 1, 0, null]) {
+      expect(revokeFromWire(200, { ...reply, revoked })).toEqual({ outcome: "unknown" });
+    }
+    expect(revokeFromWire(200, reply)).toEqual({ outcome: "unknown" });
+    expect(revokeFromWire(200, "<!doctype html>")).toEqual({ outcome: "unknown" });
+    expect(revokeFromWire(404, { error: "not_found" })).toEqual({ outcome: "unknown" });
+    expect(revokeFromWire(500, { ...reply, revoked: true })).toEqual({ outcome: "unknown" });
   });
 
   it("turns server events into refresh notices and ignores names it does not know", () => {

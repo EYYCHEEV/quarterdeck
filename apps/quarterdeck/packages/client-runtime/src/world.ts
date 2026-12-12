@@ -3,6 +3,7 @@ import type {
   AnswerRequest,
   Ask,
   Card,
+  Credential,
   Draft,
   Fleets,
   ForwardRequest,
@@ -11,13 +12,14 @@ import type {
   MachineState,
   Message,
   Meta,
+  MintRequest,
   Mode,
   QdEvent,
   Seat,
   Theme,
 } from "@quarterdeck/contracts";
 
-import { mediaPath, type QdClient } from "./api.ts";
+import { mediaPath, type QdClient, seatRealm } from "./api.ts";
 import {
   BENCH_CARD_TITLE,
   BENCH_PROOF_LINE,
@@ -52,6 +54,9 @@ export interface World {
   readonly fetchProof: (cardId: string, sha256: string) => boolean;
   readonly fence: (machineUid: string) => boolean;
   readonly claimTwice: (ledgerId: string) => boolean;
+  readonly credentials: () => ReadonlyArray<Credential>;
+  readonly mint: (request: MintRequest) => { readonly credentialId: string; readonly token: string } | null;
+  readonly revoke: (credentialId: string) => boolean;
   readonly theme: () => Theme;
   readonly setTheme: (theme: Theme) => void;
   readonly subscribe: (listener: (event: QdEvent) => void) => () => void;
@@ -63,6 +68,8 @@ export interface World {
 
 export const DELIVER_AFTER_MS = 250;
 export const READ_AFTER_MS = 700;
+
+const CREDENTIAL_TARGET = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const benchCards = (cards: ReadonlyArray<Card>): ReadonlyArray<Card> =>
   cards.map((card) =>
@@ -82,6 +89,7 @@ export const createWorld = (options: WorldOptions): World => {
   let asks: ReadonlyArray<Ask> = exampleAsks().map((ask) =>
     bench && ask.cardId === CARD_DEPLOY ? { ...ask, title: BENCH_CARD_TITLE } : ask,
   );
+  let credentials: ReadonlyArray<Credential> = [];
   let theme: Theme = options.theme;
   let serial = 0;
   const threads = new Map<string, Array<Message>>(
@@ -383,6 +391,36 @@ export const createWorld = (options: WorldOptions): World => {
       emit({ kind: "stale", chats: false, threads: false, fleets: true });
       return true;
     },
+    credentials: () => credentials,
+    mint: (request) => {
+      const machineUid = request.kind === "machine" ? request.machineUid : null;
+      const seatId = request.kind === "machine" ? null : request.seatId;
+      if (request.label === "" || !CREDENTIAL_TARGET.test(machineUid ?? seatId ?? "")) return null;
+      serial += 1;
+      const credentialId = serial.toString(16).padStart(16, "0");
+      credentials = [
+        ...credentials,
+        {
+          credentialId,
+          kind: request.kind,
+          label: request.label,
+          seatId,
+          realm: seatId === null ? null : seatRealm(seatId),
+          machineUid,
+          pushTier: request.kind === "machine" ? "B" : request.pushTier,
+          createdAt: iso(),
+          revokedAt: null,
+        },
+      ];
+      return { credentialId, token: `qdb_example-${credentialId}` };
+    },
+    revoke: (credentialId) => {
+      if (!credentials.some((item) => item.credentialId === credentialId && item.revokedAt === null)) return false;
+      credentials = credentials.map((item) =>
+        item.credentialId === credentialId ? { ...item, revokedAt: iso() } : item,
+      );
+      return true;
+    },
   };
 };
 
@@ -420,6 +458,13 @@ export const createExampleClient = (world: World): QdClient => {
       world.fetchProof(card.id, sha256) ? { outcome: "applied" } : { outcome: "refused", state: "rejected", reason: "" },
     fenceMachine: async (machineUid) =>
       world.fence(machineUid) ? { outcome: "applied" } : { outcome: "refused", state: "rejected", reason: "" },
+    listCredentials: async () => world.credentials(),
+    mintCredential: async (request) => {
+      const made = world.mint(request);
+      return made === null ? { outcome: "invalid" } : { outcome: "minted", ...made };
+    },
+    revokeCredential: async (credentialId) =>
+      world.revoke(credentialId) ? { outcome: "revoked" } : { outcome: "already_revoked" },
     putTheme: async (theme) => world.setTheme(theme),
     mediaUrl: (sha256, realm, download) => EXAMPLE_FILES[sha256] ?? mediaPath(sha256, realm, download),
     subscribe: (onEvent, onLink) => {

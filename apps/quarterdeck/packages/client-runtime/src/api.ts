@@ -4,6 +4,8 @@ import {
   type Attachment,
   answerFromWire,
   type Card,
+  type Credential,
+  credentialsFromWire,
   csrfFromWire,
   type Draft,
   eventFromWire,
@@ -13,8 +15,13 @@ import {
   type Message,
   type Meta,
   metaFromWire,
+  type MintOutcome,
+  type MintRequest,
+  mintFromWire,
   type QdEvent,
   refusalFromWire,
+  type RevokeOutcome,
+  revokeFromWire,
   type Seat,
   seatsFromWire,
   stepUpFromWire,
@@ -38,6 +45,9 @@ export interface QdClient {
   readonly rankAsk: (askId: string, captainRank: number, requestKey: string) => Promise<AnswerOutcome>;
   readonly fetchProof: (card: Card, sha256: string, requestKey: string) => Promise<AnswerOutcome>;
   readonly fenceMachine: (machineUid: string) => Promise<AnswerOutcome>;
+  readonly listCredentials: () => Promise<ReadonlyArray<Credential>>;
+  readonly mintCredential: (request: MintRequest) => Promise<MintOutcome>;
+  readonly revokeCredential: (credentialId: string) => Promise<RevokeOutcome>;
   readonly putTheme: (theme: Theme) => Promise<void>;
   readonly mediaUrl: MediaUrl;
   readonly subscribe: (onEvent: (event: QdEvent) => void, onLink: (up: boolean) => void) => () => void;
@@ -49,6 +59,11 @@ export class SessionNeeded extends Error {
     this.name = "SessionNeeded";
   }
 }
+
+const LOOPBACK_HOSTS: ReadonlyArray<string> = ["127.0.0.1", "localhost", "[::1]"];
+
+export const isHostedOrigin = (place: Pick<URL, "protocol" | "hostname">): boolean =>
+  place.protocol === "https:" || !LOOPBACK_HOSTS.includes(place.hostname);
 
 export interface SseFrame {
   readonly event: string;
@@ -103,6 +118,7 @@ export const RETRY_MAX_MS = 15_000;
 
 const META_PATH = "/captain/api/meta";
 const SESSION_PATH = "/captain/api/session";
+const CREDENTIALS_PATH = "/captain/api/credentials";
 
 const seatPath = (seatId: string): string => `/captain/api/chat/${encodeURIComponent(seatId)}`;
 
@@ -158,11 +174,23 @@ const stepUpOf = (response: Response): string | null => {
 const outcomeOf = (reply: Reply): AnswerOutcome =>
   reply.stepUp === null ? answerFromWire(reply.status, reply.value) : { outcome: "step_up_required", href: reply.stepUp };
 
+export const createWriteQueue = (): (<T>(task: () => Promise<T>) => Promise<T>) => {
+  let tail: Promise<void> = Promise.resolve();
+  return (task) => {
+    const reply = tail.then(task);
+    tail = reply.then(
+      () => undefined,
+      () => undefined,
+    );
+    return reply;
+  };
+};
+
 export const createHttpClient = (deps: HttpDeps): QdClient => {
   let csrf: string | null = null;
   let csrfSpent = false;
   let bootstrap = deps.bootstrap;
-  let writes: Promise<unknown> = Promise.resolve();
+  const enqueue = createWriteQueue();
 
   const adopt = (value: unknown): boolean => {
     const issued = csrfFromWire(value);
@@ -217,11 +245,8 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
     return csrf === used ? first : attempt(method, path, body, keepalive);
   };
 
-  const write = (method: "POST" | "PUT", path: string, body: Body, keepalive = false): Promise<Reply> => {
-    const reply = writes.then(() => exchange(method, path, body, keepalive));
-    writes = reply.catch(() => undefined);
-    return reply;
-  };
+  const write = (method: "POST" | "PUT", path: string, body: Body, keepalive = false): Promise<Reply> =>
+    enqueue(() => exchange(method, path, body, keepalive));
 
   const sent = (reply: Reply, seatId: string): Message => {
     const page = reply.ok ? threadFromWire({ messages: [reply.value] }, seatId) : null;
@@ -383,6 +408,19 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
       const reply = await write("POST", `/captain/api/machines/${encodeURIComponent(machineUid)}/fence`, {});
       if (reply.stepUp !== null || !reply.ok) return outcomeOf(reply);
       return { outcome: "applied" };
+    },
+    listCredentials: async () => credentialsFromWire(await read(CREDENTIALS_PATH)),
+    mintCredential: async (request) => {
+      const reply = await write("POST", CREDENTIALS_PATH, { ...request });
+      return reply.stepUp === null
+        ? mintFromWire(reply.status, reply.value)
+        : { outcome: "step_up_required", href: reply.stepUp };
+    },
+    revokeCredential: async (credentialId) => {
+      const reply = await write("POST", `${CREDENTIALS_PATH}/${encodeURIComponent(credentialId)}/revoke`, {});
+      return reply.stepUp === null
+        ? revokeFromWire(reply.status, reply.value)
+        : { outcome: "step_up_required", href: reply.stepUp };
     },
     putTheme: async (theme) => {
       const reply = await write("PUT", "/captain/api/preferences", { theme }, true);

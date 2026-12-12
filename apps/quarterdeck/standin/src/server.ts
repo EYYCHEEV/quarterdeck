@@ -5,7 +5,15 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, resolve, sep } from "node:path";
 
 import { EXAMPLE_MEDIA, EXAMPLE_VIDEO_SHA, type World } from "@quarterdeck/client-runtime";
-import { type Attachment, kindOfMime, type MachineState, type QdEvent, type Theme } from "@quarterdeck/contracts";
+import {
+  type Attachment,
+  kindOfMime,
+  type MachineState,
+  type MintRequest,
+  PUSH_TIERS,
+  type QdEvent,
+  type Theme,
+} from "@quarterdeck/contracts";
 
 import { CSRF, fleetsToWire, messageToWire, metaToWire, seatCardsToWire, seatToWire, threadToWire } from "./wire.ts";
 
@@ -93,6 +101,8 @@ const BODIES: Readonly<Record<string, readonly [ReadonlyArray<string>, ReadonlyA
   rank: [["captainRank", "requestKey", "csrf"], []],
   "fetch-proof": [["proofSha256", "requestKey", "csrf"], []],
   fence: [["csrf"], []],
+  credentials: [["kind", "label", "csrf"], ["seatId", "machineUid", "pushTier"]],
+  revoke: [["csrf"], []],
   send: [["text", "clientId", "csrf"], ["quote", "attachments", "forwardedFrom"]],
   forward: [["fromSeatId", "messageId", "clientId", "csrf"], []],
 };
@@ -101,6 +111,21 @@ const CARD_ANSWER =
   /^\/captain\/cards\/((?:fleet:[0-9a-f-]{36}:[0-9]{1,9}|seat:[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}):[A-Za-z0-9._-]{1,80})\/answer$/;
 const ASK_ACTION = /^\/captain\/asks\/([0-9a-f-]{36}:[0-9]{1,9}:[a-z0-9][a-z0-9_-]{0,28})\/(rank|fetch-proof)$/;
 const MACHINE_FENCE = /^\/captain\/api\/machines\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/fence$/;
+const CREDENTIALS_PATH = "/captain/api/credentials";
+const CREDENTIAL_REVOKE = /^\/captain\/api\/credentials\/([0-9a-f]{16})\/revoke$/;
+
+const mintRequest = (body: Readonly<Record<string, unknown>>): MintRequest | null => {
+  const label = word(body.label);
+  if (body.kind === "machine") {
+    return body.seatId === undefined && typeof body.machineUid === "string"
+      ? { kind: "machine", label, machineUid: body.machineUid }
+      : null;
+  }
+  const pushTier = PUSH_TIERS.find((tier) => tier === (body.pushTier ?? "B"));
+  if (body.kind !== "commander" && body.kind !== "plain") return null;
+  if (body.machineUid !== undefined || typeof body.seatId !== "string" || pushTier === undefined) return null;
+  return { kind: body.kind, label, seatId: body.seatId, pushTier };
+};
 
 const shaped = (name: string, body: Readonly<Record<string, unknown>>): boolean => {
   const [required, optional] = BODIES[name] ?? [[], []];
@@ -355,6 +380,7 @@ export const createStandin = (options: StandinOptions): Server => {
       if (path === "/captain/api/chats") return json(response, 200, world.chats().map(seatToWire));
       if (path === "/captain/fleets") return json(response, 200, fleetsToWire(world.fleets()));
       if (path === "/captain/cards") return json(response, 200, seatCardsToWire(world.fleets()));
+      if (path === CREDENTIALS_PATH) return json(response, 200, { credentials: world.credentials(), csrf: CSRF });
       if (path === "/captain/events") return events(request, response);
       if (path.startsWith("/captain/api/chat/") && part.length === 5) {
         const seat = world.chats().find((item) => item.seatId === part[4]);
@@ -450,6 +476,16 @@ export const createStandin = (options: StandinOptions): Server => {
       const machineUid = fenced[1] ?? "";
       if (!world.fence(machineUid)) return json(response, 404, { error: "not_found" });
       return json(response, 200, { machineUid, revokedCredentials: 1, csrf: CSRF });
+    }
+    if (path === CREDENTIALS_PATH) {
+      const request = mintRequest(body);
+      const made = request === null ? null : world.mint(request);
+      return made === null ? json(response, 400, { error: "bad_request" }) : json(response, 200, { ...made, csrf: CSRF });
+    }
+    const revoked = CREDENTIAL_REVOKE.exec(path);
+    if (revoked !== null) {
+      const credentialId = revoked[1] ?? "";
+      return json(response, 200, { credentialId, revoked: world.revoke(credentialId), csrf: CSRF });
     }
     return json(response, 404, { error: "not_found" });
   };

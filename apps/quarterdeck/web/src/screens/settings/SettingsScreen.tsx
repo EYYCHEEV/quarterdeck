@@ -1,13 +1,13 @@
 import { healthIsRed, healthLine, ledgerWords, plainTime, waiterDownLine } from "@quarterdeck/client-runtime";
 import type { Machine, Theme } from "@quarterdeck/contracts";
 import { Link, useParams } from "@tanstack/react-router";
-import { type KeyboardEvent, useState } from "react";
+import type { KeyboardEvent } from "react";
 
 import { ShortcutList } from "../../shell/Overlays.tsx";
-import type { Notice } from "../../state/app.ts";
 import { useApp, useAppState } from "../../state/context.tsx";
 import { CopyRecovery } from "../../ui/CopyRecovery.tsx";
-import { StepUpLink } from "../../ui/kit.tsx";
+import { AccessTokens } from "./AccessTokens.tsx";
+import { TwoTap } from "./TwoTap.tsx";
 
 const SECTIONS = [
   ["appearance", "Appearance"],
@@ -81,48 +81,16 @@ function Appearance() {
 
 function Fence(props: { readonly machine: Machine }) {
   const app = useApp();
-  const offline = useAppState((state) => state.linkDownSince !== null);
-  const [step, setStep] = useState<"idle" | "armed" | "busy">("idle");
-  const [notice, setNotice] = useState<Notice | null>(null);
   const { label } = props.machine;
-  const press = (): void => {
-    setNotice(null);
-    if (step === "idle") {
-      setStep("armed");
-      return;
-    }
-    setStep("busy");
-    void app.fenceMachine(props.machine).then((result) => {
-      setNotice(result);
-      setStep("idle");
-    });
-  };
   return (
-    <span className="qd-hint qd-wide" data-testid="machine-fence">
-      <button
-        type="button"
-        className="qd-key"
-        data-testid="machine-fence-button"
-        data-armed={step === "armed" ? "true" : undefined}
-        disabled={offline || step === "busy"}
-        onClick={press}
-      >
-        {step === "busy" ? "Fencing" : step === "armed" ? `Confirm: fence ${label}` : `Fence ${label}`}
-      </button>
-      {step === "armed" ? (
-        <span role="alert" data-testid="machine-fence-armed">
-          {" "}
-          ONE-WAY · {label} loses its credentials and its ledgers pass to the other machine. Tap again to confirm.
-        </span>
-      ) : null}
-      {notice === null ? null : (
-        <span role="status" data-testid="machine-fence-notice">
-          {" "}
-          {notice.text}
-          <StepUpLink href={notice.stepUp} />
-        </span>
-      )}
-    </span>
+    <TwoTap
+      testId="machine-fence"
+      idle={`Fence ${label}`}
+      confirm={`Confirm: fence ${label}`}
+      busy="Fencing"
+      warning={`${label} loses its credentials and its ledgers pass to the other machine.`}
+      run={() => app.fenceMachine(props.machine)}
+    />
   );
 }
 
@@ -180,6 +148,7 @@ function Machines() {
           </li>
         ))}
       </ul>
+      {meta?.mode === "hosted" ? <AccessTokens /> : null}
       <p className="qd-hint">
         Mode {meta?.mode ?? "unknown"} · one-way policy {meta?.oneWayPolicy ?? "unknown"}
       </p>

@@ -1,6 +1,13 @@
 import "./styles/index.css";
 
-import { createExampleClient, createHttpClient, createWorld, parseTheme, THEME_KEY } from "@quarterdeck/client-runtime";
+import {
+  createExampleClient,
+  createHttpClient,
+  createWorld,
+  isHostedOrigin,
+  parseTheme,
+  THEME_KEY,
+} from "@quarterdeck/client-runtime";
 import { RouterProvider } from "@tanstack/react-router";
 import { createRoot } from "react-dom/client";
 
@@ -51,6 +58,7 @@ const http = createHttpClient({
 const app: App = createApp({
   client: shareLink(http),
   eager: bootstrap === null,
+  hosted: isHostedOrigin(window.location),
   example: () =>
     createExampleClient(
       createWorld({
