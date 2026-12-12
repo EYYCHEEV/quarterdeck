@@ -19,7 +19,7 @@ import type {
   Theme,
 } from "@quarterdeck/contracts";
 
-import { mediaPath, type QdClient } from "./api.ts";
+import { mediaPath, type QdClient, seatRealm } from "./api.ts";
 import {
   BENCH_CARD_TITLE,
   BENCH_PROOF_LINE,
@@ -405,6 +405,7 @@ export const createWorld = (options: WorldOptions): World => {
           kind: request.kind,
           label: request.label,
           seatId,
+          realm: seatId === null ? null : seatRealm(seatId),
           machineUid,
           pushTier: request.kind === "machine" ? "B" : request.pushTier,
           createdAt: iso(),
@@ -463,7 +464,7 @@ export const createExampleClient = (world: World): QdClient => {
       return made === null ? { outcome: "invalid" } : { outcome: "minted", ...made };
     },
     revokeCredential: async (credentialId) =>
-      world.revoke(credentialId) ? { outcome: "applied" } : { outcome: "refused", state: "rejected", reason: "" },
+      world.revoke(credentialId) ? { outcome: "revoked" } : { outcome: "already_revoked" },
     putTheme: async (theme) => world.setTheme(theme),
     mediaUrl: (sha256, realm, download) => EXAMPLE_FILES[sha256] ?? mediaPath(sha256, realm, download),
     subscribe: (onEvent, onLink) => {

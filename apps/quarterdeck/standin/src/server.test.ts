@@ -188,10 +188,24 @@ describe("the stand-in server", () => {
     const mixed = { kind: "machine", label: "devbox", machineUid: "m-1", seatId: "alba", csrf: CSRF };
     expect((await send("/captain/api/credentials", mixed)).status).toBe(400);
     const listed = await client.listCredentials();
-    expect(listed).toMatchObject([{ credentialId: minted.credentialId, kind: "commander", seatId: "alba", pushTier: "A", revokedAt: null }]);
+    expect(listed).toMatchObject([{ credentialId: minted.credentialId, kind: "commander", seatId: "alba", realm: seatRealm("alba"), pushTier: "A", revokedAt: null }]);
     expect(JSON.stringify(listed)).not.toContain(minted.token);
-    expect(await client.revokeCredential(minted.credentialId)).toEqual({ outcome: "applied" });
-    expect((await client.listCredentials())[0]?.revokedAt).not.toBeNull();
+    const machine = await client.mintCredential({ kind: "machine", label: "devbox", machineUid: "m-1" });
+    if (machine.outcome !== "minted") throw new Error("the stand-in minted no machine token");
+    const rows = (await bodyOf(await get("/captain/api/credentials"))).credentials as ReadonlyArray<Record<string, unknown>>;
+    expect(rows.map((row) => [row.credentialId, row.realm])).toEqual([
+      [minted.credentialId, "seat:alba"],
+      [machine.credentialId, null],
+    ]);
+    expect(await client.revokeCredential(minted.credentialId)).toEqual({ outcome: "revoked" });
+    expect(await client.revokeCredential(minted.credentialId)).toEqual({ outcome: "already_revoked" });
+    const path = `/captain/api/credentials/${machine.credentialId}/revoke`;
+    expect(await bodyOf(await send(path, { csrf: CSRF }))).toEqual({ credentialId: machine.credentialId, revoked: true, csrf: CSRF });
+    expect(await bodyOf(await send(path, { csrf: CSRF }))).toEqual({ credentialId: machine.credentialId, revoked: false, csrf: CSRF });
+    expect((await client.listCredentials()).map((item) => [item.realm, item.revokedAt === null])).toEqual([
+      ["seat:alba", false],
+      [null, false],
+    ]);
   });
 
   it("takes every write of the real client: answer, rank, proof fetch and machine fence", async () => {

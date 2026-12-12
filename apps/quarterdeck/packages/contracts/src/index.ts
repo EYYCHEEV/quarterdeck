@@ -282,6 +282,7 @@ export interface Credential {
   readonly kind: CredentialKind;
   readonly label: string;
   readonly seatId: string | null;
+  readonly realm: string | null;
   readonly machineUid: string | null;
   readonly pushTier: PushTier;
   readonly createdAt: string | null;
@@ -301,6 +302,12 @@ export type MintOutcome =
   | { readonly outcome: "minted"; readonly credentialId: string; readonly token: string }
   | { readonly outcome: "step_up_required"; readonly href: string }
   | { readonly outcome: "invalid" }
+  | { readonly outcome: "unknown" };
+
+export type RevokeOutcome =
+  | { readonly outcome: "revoked" }
+  | { readonly outcome: "already_revoked" }
+  | { readonly outcome: "step_up_required"; readonly href: string }
   | { readonly outcome: "unknown" };
 
 export type QdEvent =
@@ -798,6 +805,7 @@ const credentialFromWire = (value: unknown): Credential | null => {
     kind: oneOf(from.kind, CREDENTIAL_KINDS, "plain"),
     label: text(from.label, credentialId),
     seatId: textOrNull(from.seatId),
+    realm: textOrNull(from.realm),
     machineUid: textOrNull(from.machineUid),
     pushTier: oneOf(from.pushTier, PUSH_TIERS, "B"),
     createdAt: instant(from.createdAt),
@@ -816,6 +824,12 @@ export const mintFromWire = (status: number, value: unknown): MintOutcome => {
     return { outcome: "minted", credentialId, token };
   }
   return status === 400 ? { outcome: "invalid" } : { outcome: "unknown" };
+};
+
+export const revokeFromWire = (status: number, value: unknown): RevokeOutcome => {
+  const revoked = bag(value)?.revoked;
+  if (status < 200 || status >= 300 || typeof revoked !== "boolean") return { outcome: "unknown" };
+  return revoked ? { outcome: "revoked" } : { outcome: "already_revoked" };
 };
 
 export const eventFromWire = (name: string, value: unknown): QdEvent | null => {

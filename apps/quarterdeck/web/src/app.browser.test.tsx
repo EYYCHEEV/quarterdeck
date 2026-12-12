@@ -1173,6 +1173,27 @@ it("access tokens: a hosted captain mints a machine token and a commander token,
   ]);
   expect(all("credential-state").map((node) => node.textContent)).toEqual(["active", "revoked"]);
   expect(all("credential-revoke-button").length).toBe(1);
+  const result = await one("revoke-result");
+  expect([result.getAttribute("role"), result.textContent]).toEqual(["status", "Token revoked."]);
+  expect(world.credentials().map((item) => item.realm)).toEqual([null, "seat:alba"]);
+});
+
+it("access tokens: revoking a token that something else revoked first says it was already revoked", async () => {
+  const { world } = await start("/settings/machines", {
+    mode: "hosted",
+    before: (seeded) => {
+      seeded.mint({ kind: "plain", label: "Iris push", seatId: "iris", pushTier: "B" });
+    },
+  });
+  const revoke = await one("credential-revoke-button");
+  expect(all("credential-row").map((row) => row.dataset.state)).toEqual(["active"]);
+  expect(world.revoke(world.credentials()[0]?.credentialId ?? "")).toBe(true);
+  await userEvent.click(revoke);
+  await userEvent.click(revoke);
+  await until("the row to say revoked", () => all("credential-row")[0]?.dataset.state === "revoked");
+  expect((await one("revoke-result")).textContent).toBe("Token was already revoked.");
+  expect(all("credential-revoke-notice")).toEqual([]);
+  expect(all("credential-revoke-button")).toEqual([]);
 });
 
 it("access tokens: a mint or a revoke that needs a fresh sign-in offers the sign-in page, mints nothing and keeps the form", async () => {
@@ -1181,12 +1202,13 @@ it("access tokens: a mint or a revoke that needs a fresh sign-in offers the sign
     kind: "commander",
     label: "Dale push",
     seatId: "dale",
+    realm: "seat:dale",
     machineUid: null,
     pushTier: "C",
     createdAt: "2026-12-09T20:10:00.000Z",
     revokedAt: null,
   };
-  const gone: Credential = { ...active, credentialId: "fedcba9876543210", kind: "machine", label: "Old devbox", seatId: null, machineUid: "m-0", revokedAt: "2026-12-09T20:11:00.000Z" };
+  const gone: Credential = { ...active, credentialId: "fedcba9876543210", kind: "machine", label: "Old devbox", seatId: null, realm: null, machineUid: "m-0", revokedAt: "2026-12-09T20:11:00.000Z" };
   await start("/settings/machines", {
     mode: "hosted",
     wrap: (client) => ({
@@ -1215,9 +1237,10 @@ it("access tokens: a mint or a revoke that needs a fresh sign-in offers the sign
   await userEvent.click(revoke);
   await userEvent.click(revoke);
   const refused = await one("credential-revoke-notice");
-  expect(refused.textContent).toMatch(/fresh sign-in is needed/);
+  expect(refused.textContent).toMatch(/fresh sign-in is needed.*No token was revoked/);
   await one("step-up-link", refused);
   expect(all("credential-row")[0]?.dataset.state).toBe("active");
+  expect(all("revoke-result")).toEqual([]);
 });
 
 it("access tokens: a local Quarterdeck shows none and asks for none, and a hosted one that lost its link cannot mint or revoke", async () => {

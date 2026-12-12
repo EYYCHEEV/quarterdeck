@@ -250,13 +250,15 @@ describe("the HTTP client", () => {
 
   it("lists access tokens, and mints a machine token and a commander token with the csrf word", async () => {
     const row = { credentialId: "0123456789abcdef", kind: "machine", seatId: null, realm: null, machineUid: "m-1", pushTier: "B", label: "devbox", createdAt: 1796847000, revokedAt: null };
+    const seated = { ...row, credentialId: "89abcdef01234567", kind: "plain", seatId: "bot-b", realm: "seat:bot-b", machineUid: null, label: "Bot B" };
     const { client, calls } = harness((call, seen) =>
       call.method === "GET"
-        ? json(200, { credentials: [row], csrf: "word-1" })
+        ? json(200, { credentials: [row, seated], csrf: "word-1" })
         : json(200, { credentialId: "fedcba9876543210", token: "example-bearer", csrf: `word-${seen.length}` }),
     );
     expect(await client.listCredentials()).toEqual([
-      { credentialId: "0123456789abcdef", kind: "machine", label: "devbox", seatId: null, machineUid: "m-1", pushTier: "B", createdAt: "2026-12-09T20:10:00.000Z", revokedAt: null },
+      { credentialId: "0123456789abcdef", kind: "machine", label: "devbox", seatId: null, realm: null, machineUid: "m-1", pushTier: "B", createdAt: "2026-12-09T20:10:00.000Z", revokedAt: null },
+      { credentialId: "89abcdef01234567", kind: "plain", label: "Bot B", seatId: "bot-b", realm: "seat:bot-b", machineUid: null, pushTier: "B", createdAt: "2026-12-09T20:10:00.000Z", revokedAt: null },
     ]);
     const minted = { outcome: "minted", credentialId: "fedcba9876543210", token: "example-bearer" };
     expect(await client.mintCredential({ kind: "machine", label: "devbox", machineUid: "m-1" })).toEqual(minted);
@@ -272,15 +274,19 @@ describe("the HTTP client", () => {
     await expect(signedOut.client.listCredentials()).rejects.toBeInstanceOf(SessionNeeded);
   });
 
-  it("revokes an access token with the csrf word alone", async () => {
-    const { client, calls } = harness((call) =>
+  it("revokes an access token with the csrf word alone, and says when it was already revoked", async () => {
+    const said: ReadonlyArray<unknown> = [true, false, "true"];
+    const { client, calls } = harness((call, seen) =>
       call.method === "GET"
         ? json(200, { ...wireMeta, csrf: "word-1" })
-        : json(200, { credentialId: "0123456789abcdef", revoked: true, csrf: "word-2" }),
+        : json(200, { credentialId: "0123456789abcdef", revoked: said[seen.length - 2], csrf: `word-${seen.length}` }),
     );
-    expect(await client.revokeCredential("0123456789abcdef")).toEqual({ outcome: "applied" });
+    expect(await client.revokeCredential("0123456789abcdef")).toEqual({ outcome: "revoked" });
     expect(`${calls[1]?.method} ${calls[1]?.path}`).toBe("POST /captain/api/credentials/0123456789abcdef/revoke");
     expect(calls[1]?.body).toEqual({ csrf: "word-1" });
+    expect(await client.revokeCredential("0123456789abcdef")).toEqual({ outcome: "already_revoked" });
+    expect(calls[2]?.body).toEqual({ csrf: "word-2" });
+    expect(await client.revokeCredential("0123456789abcdef")).toEqual({ outcome: "unknown" });
     const refused = harness(() => json(404, { error: "not_found" }));
     expect(await refused.client.revokeCredential("no-such-token")).toEqual({ outcome: "unknown" });
   });

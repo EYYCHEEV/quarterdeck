@@ -46,6 +46,7 @@ import type {
   QdEvent,
   QueueEntry,
   Quote,
+  RevokeOutcome,
   Seat,
   Theme,
 } from "@quarterdeck/contracts";
@@ -118,6 +119,10 @@ export interface Minted {
   readonly token: string;
 }
 
+export interface Revoked {
+  readonly revoked: boolean;
+}
+
 export interface Find {
   readonly open: boolean;
   readonly query: string;
@@ -174,6 +179,7 @@ const ATTACHMENT_NAME_CHARS = 200;
 const LAND_MS = 2600;
 const UNKNOWN: AnswerOutcome = { outcome: "unknown" };
 const NOT_MINTED: MintOutcome = { outcome: "unknown" };
+const NOT_REVOKED: RevokeOutcome = { outcome: "unknown" };
 
 const noticeOf = (outcome: AnswerOutcome, place: string): Notice | null => {
   switch (outcome.outcome) {
@@ -311,7 +317,7 @@ export interface App {
   readonly fenceMachine: (machine: Machine) => Promise<Notice | null>;
   readonly listCredentials: () => Promise<ReadonlyArray<Credential> | null>;
   readonly mintCredential: (request: MintRequest) => Promise<Minted | Notice>;
-  readonly revokeCredential: (credential: Credential) => Promise<Notice | null>;
+  readonly revokeCredential: (credential: Credential) => Promise<Revoked | Notice>;
 }
 
 export const createApp = (options: AppOptions): App => {
@@ -1099,8 +1105,17 @@ export const createApp = (options: AppOptions): App => {
       }
     },
     revokeCredential: async (credential) => {
-      const outcome = await client.revokeCredential(credential.credentialId).catch(() => UNKNOWN);
-      return noticeOf(outcome, credential.label);
+      const outcome = await client.revokeCredential(credential.credentialId).catch(() => NOT_REVOKED);
+      switch (outcome.outcome) {
+        case "revoked":
+          return { revoked: true };
+        case "already_revoked":
+          return { revoked: false };
+        case "step_up_required":
+          return { text: "A fresh sign-in is needed first. No token was revoked.", stepUp: outcome.href };
+        case "unknown":
+          return { text: "Outcome unknown. Check here again before retrying.", stepUp: null };
+      }
     },
   };
 };

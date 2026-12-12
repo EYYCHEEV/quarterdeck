@@ -20,6 +20,8 @@ import {
   mintFromWire,
   type QdEvent,
   refusalFromWire,
+  type RevokeOutcome,
+  revokeFromWire,
   type Seat,
   seatsFromWire,
   stepUpFromWire,
@@ -45,7 +47,7 @@ export interface QdClient {
   readonly fenceMachine: (machineUid: string) => Promise<AnswerOutcome>;
   readonly listCredentials: () => Promise<ReadonlyArray<Credential>>;
   readonly mintCredential: (request: MintRequest) => Promise<MintOutcome>;
-  readonly revokeCredential: (credentialId: string) => Promise<AnswerOutcome>;
+  readonly revokeCredential: (credentialId: string) => Promise<RevokeOutcome>;
   readonly putTheme: (theme: Theme) => Promise<void>;
   readonly mediaUrl: MediaUrl;
   readonly subscribe: (onEvent: (event: QdEvent) => void, onLink: (up: boolean) => void) => () => void;
@@ -407,8 +409,9 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
     },
     revokeCredential: async (credentialId) => {
       const reply = await write("POST", `${CREDENTIALS_PATH}/${encodeURIComponent(credentialId)}/revoke`, {});
-      if (reply.stepUp !== null || !reply.ok) return outcomeOf(reply);
-      return { outcome: "applied" };
+      return reply.stepUp === null
+        ? revokeFromWire(reply.status, reply.value)
+        : { outcome: "step_up_required", href: reply.stepUp };
     },
     putTheme: async (theme) => {
       const reply = await write("PUT", "/captain/api/preferences", { theme }, true);

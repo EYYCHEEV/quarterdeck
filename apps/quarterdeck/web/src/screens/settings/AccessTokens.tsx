@@ -194,6 +194,7 @@ export function AccessTokens() {
   const app = useApp();
   const [listing, setListing] = useState<Listing>("loading");
   const [token, setToken] = useState<string | null>(null);
+  const [lastRevoke, setLastRevoke] = useState<boolean | null>(null);
   const reload = useCallback((): void => {
     void app.listCredentials().then((list) => setListing(list ?? "failed"));
   }, [app]);
@@ -240,18 +241,26 @@ export function AccessTokens() {
                     confirm={`Confirm: revoke ${credential.label}`}
                     busy="Revoking"
                     warning={`Whatever signs in with ${credential.label} is refused from now on.`}
-                    run={() =>
-                      app.revokeCredential(credential).then((notice) => {
+                    run={() => {
+                      setLastRevoke(null);
+                      return app.revokeCredential(credential).then((result) => {
                         reload();
-                        return notice;
-                      })
-                    }
+                        if ("text" in result) return result;
+                        setLastRevoke(result.revoked);
+                        return null;
+                      });
+                    }}
                   />
                 )}
               </li>
             );
           })}
         </ul>
+      )}
+      {lastRevoke === null ? null : (
+        <p className="qd-hint" role="status" data-testid="revoke-result">
+          {lastRevoke ? "Token revoked." : "Token was already revoked."}
+        </p>
       )}
       <Mint
         onMinted={(minted) => {
