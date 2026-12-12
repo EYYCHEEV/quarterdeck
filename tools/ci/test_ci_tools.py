@@ -284,6 +284,10 @@ def zip_bytes(files):
     return buffer.getvalue()
 
 
+def with_last_byte_flipped(data):
+    return data[:-1] + bytes([data[-1] ^ 0xFF])
+
+
 def pin_for(archive, **extra):
     script = b"#!/bin/sh\necho v1.2.3\n"
     pin = {
@@ -364,9 +368,11 @@ class FetchPinnedTest(unittest.TestCase):
             self.assertEqual(self.run_main(pin_for(self.archive)), 1)
 
     def test_a_wrong_archive_hash_fails_and_never_falls_back(self):
-        other = tar_gz({"tool/bin/tool": b"#!/bin/sh\necho v9\n"})
-        with self.serve(other, other):
-            self.assertEqual(self.run_main(pin_for(self.archive)), 1)
+        other = with_last_byte_flipped(self.archive)
+        self.assertEqual(len(other), len(self.archive))
+        with self.serve(other, other), mock.patch.object(self.module, "extract") as extract:
+            self.assertIn("tool: archive sha256 differs from the pin", self.failure(pin_for(self.archive)))
+        extract.assert_not_called()
         self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin" / "tool").exists())
 
     def test_a_wrong_size_fails(self):
@@ -399,6 +405,15 @@ class FetchPinnedTest(unittest.TestCase):
         folder = pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin"
         self.assertEqual((folder / "tool").read_bytes(), self.script)
         self.assertEqual(os.readlink(folder / "same"), "tool")
+
+    def test_a_conda_archive_with_a_wrong_hash_fails_before_extraction(self):
+        archive = self.conda({"tool/bin/tool": self.script})
+        tampered = with_last_byte_flipped(archive)
+        self.assertEqual(len(tampered), len(archive))
+        with self.serve(tampered, tampered), mock.patch.object(self.module, "extract") as extract:
+            self.assertIn("tool: archive sha256 differs from the pin", self.failure(pin_for(archive, format="conda")))
+        extract.assert_not_called()
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
 
     def test_a_conda_archive_is_unpacked_by_the_zstd_program_where_python_has_no_zstd(self):
         if shutil.which("zstd") is None:
