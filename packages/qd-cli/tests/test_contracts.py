@@ -3,6 +3,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import base64
 import hashlib
 import itertools
 import json
@@ -11,7 +12,8 @@ import shutil
 import tempfile
 import unittest
 
-from qd_cli import contracts, ed25519
+from qd_cli import command_verify, contracts
+from qd_cli.command_verify import ALG_COMPOSITE, ALG_ED25519
 
 REAL = contracts.default_contracts_dir()
 SUMS = contracts.SUMS_NAME
@@ -196,17 +198,21 @@ class RealContracts(unittest.TestCase):
         resolve = real("card-resolve-1.json")
         signed = resolve["signed"]
         card = real("fleet-1.json")["asks"][0]["card"]
-        self.assertEqual(signed["public_key_hex"], RFC_8032_TESTS[0][0])
-        self.assertEqual(signed["key_source"], "RFC 8032 section 7.1 TEST 1")
+        self.assertEqual(signed["public_key_hex"], base64.b64decode(command_verify.SELF_TEST_PUBLIC).hex())
+        self.assertEqual(signed["key_source"], "RFC 10073 Appendix E id-MLDSA87-ECDSA-P384-SHA512")
+        self.assertEqual((signed["alg"], signed["context"]), (ALG_COMPOSITE, "quarterdeck-command/2"))
         self.assertEqual(signed["header"]["payload_sha256"], plain_digest(signed["payload"]))
         self.assertEqual(signed["payload"]["note_sha256"], hashlib.sha256(b"").hexdigest())
         self.assertEqual(signed["payload"]["offer_hash"], card["offer_hash"])
         self.assertEqual(resolve["request"]["local_hold_token"], "<local-only>")
+        self.assertTrue(command_verify.signature_hex_valid(ALG_COMPOSITE, signed["signature_hex"]))
         self.assertTrue(
-            ed25519.verify(
+            command_verify.verify_signature(
+                ALG_COMPOSITE,
                 bytes.fromhex(signed["public_key_hex"]),
                 plain_canonical(signed["header"]).encode("utf-8"),
                 bytes.fromhex(signed["signature_hex"]),
+                ctx=b"quarterdeck-command/2",
             )
         )
 
@@ -527,7 +533,8 @@ class TamperedCopies(unittest.TestCase):
 
     def test_a_signature_bit_flip_is_caught(self):
         signature = bytes.fromhex(real("card-resolve-1.json")["signed"]["signature_hex"])
-        for index, bit in ((0, 0), (17, 3), (31, 7), (32, 0), (48, 5), (63, 4), (63, 7)):
+        last = len(signature) - 1
+        for index, bit in ((0, 0), (17, 3), (2400, 7), (4626, 0), (4627, 0), (4629, 5), (4680, 4), (last, 7)):
             with self.subTest(index=index, bit=bit):
                 self.rewrite("card-resolve-1.json", ((("signed", "signature_hex"), flip(signature, index, bit).hex()),))
                 self.assert_golden(["card-resolve-1.json: signature does not verify"])
@@ -550,6 +557,8 @@ class TamperedCopies(unittest.TestCase):
                 (((("signed", "public_key_hex"), RFC_8032_TESTS[1][0]),), [unsigned]),
                 (((("signed", "public_key_hex"), OFF_CURVE.hex()),), [unsigned]),
                 (((("signed", "signature_hex"), "0" * 128),), [unsigned]),
+                (((("signed", "signature_hex"), "00"),), [unsigned]),
+                (((("signed", "alg"), ALG_ED25519),), [unsigned]),
                 (((("request", "option_key"), "B"),), [disagree]),
                 (((("request", "request_key"), "rk-a42-0002"),), [disagree]),
                 (((("fence", "request", "target_request_key"), "rk-a42-0002"),), [disagree]),
@@ -572,7 +581,11 @@ class TamperedCopies(unittest.TestCase):
                 (((("replies", 1), {"result": "hold_superseded"}),), ["bad value for replies"]),
                 (((("replies", 2, "by"), 7),), ["bad value for replies"]),
                 (((("signed", "message"), "header"),), ["bad value for signed"]),
-                (((("signed", "signature_hex"), "00"),), ["bad value for signed"]),
+                (((("signed", "signature_hex"), "0G"),), ["bad value for signed"]),
+                (((("signed", "signature_hex"), "000"),), ["bad value for signed"]),
+                (((("signed", "public_key_hex"), ""),), ["bad value for signed"]),
+                (((("signed", "alg"), "rsa"),), ["bad value for signed"]),
+                (((("signed", "context"), "quarterdeck-command/1"),), ["bad value for signed"]),
                 (((("signed", "seed_hex"), "00"),), ["bad value for signed"]),
                 (((("format",), "card-resolve/2"),), ["bad value for format"]),
             ),
@@ -708,52 +721,57 @@ class TamperedCopies(unittest.TestCase):
         )
 
 
+def ed25519_verify(public, message, signature):
+    return command_verify.verify_signature(ALG_ED25519, public, message, signature)
+
+
 class Ed25519(unittest.TestCase):
     def test_rfc_8032_test_vectors_verify(self):
         for public, message, signature in rfc_vectors():
             with self.subTest(public=public.hex()):
-                self.assertTrue(ed25519.verify(public, message, signature))
+                self.assertTrue(ed25519_verify(public, message, signature))
 
     def test_rfc_8032_test_vectors_reject_on_mutation(self):
         vectors = rfc_vectors()
         for number, (public, message, signature) in enumerate(vectors):
             other_public, other_message, other_signature = vectors[(number + 1) % len(vectors)]
             with self.subTest(public=public.hex()):
-                self.assertFalse(ed25519.verify(public, message + b"\x00", signature))
-                self.assertFalse(ed25519.verify(public, other_message, signature))
-                self.assertFalse(ed25519.verify(other_public, message, signature))
-                self.assertFalse(ed25519.verify(public, message, other_signature))
-                self.assertFalse(ed25519.verify(public, message, signature[32:] + signature[:32]))
+                self.assertFalse(ed25519_verify(public, message + b"\x00", signature))
+                self.assertFalse(ed25519_verify(public, other_message, signature))
+                self.assertFalse(ed25519_verify(other_public, message, signature))
+                self.assertFalse(ed25519_verify(public, message, other_signature))
+                self.assertFalse(ed25519_verify(public, message, signature[32:] + signature[:32]))
                 for index in range(64):
-                    self.assertFalse(ed25519.verify(public, message, flip(signature, index, index % 8)))
+                    self.assertFalse(ed25519_verify(public, message, flip(signature, index, index % 8)))
                 for index in range(32):
-                    self.assertFalse(ed25519.verify(flip(public, index, index % 8), message, signature))
+                    self.assertFalse(ed25519_verify(flip(public, index, index % 8), message, signature))
                 for index in range(len(message)):
-                    self.assertFalse(ed25519.verify(public, flip(message, index, index % 8), signature))
+                    self.assertFalse(ed25519_verify(public, flip(message, index, index % 8), signature))
 
     def test_wrong_lengths_are_rejected(self):
         public, message, signature = rfc_vectors()[0]
         for key in (b"", public[:31], public + b"\x00"):
-            self.assertFalse(ed25519.verify(key, message, signature))
+            self.assertFalse(ed25519_verify(key, message, signature))
         for candidate in (b"", signature[:63], signature + b"\x00", signature[:32]):
-            self.assertFalse(ed25519.verify(public, message, candidate))
+            self.assertFalse(ed25519_verify(public, message, candidate))
 
     def test_non_canonical_response_scalar_is_rejected(self):
+        order = command_verify.GROUP_ORDER
         for public, message, signature in rfc_vectors():
             response = int.from_bytes(signature[32:], "little")
-            self.assertLess(response, ed25519.GROUP_ORDER)
-            shifted = signature[:32] + (response + ed25519.GROUP_ORDER).to_bytes(32, "little")
-            self.assertFalse(ed25519.verify(public, message, shifted))
-        self.assertFalse(ed25519.verify(public, message, signature[:32] + ed25519.GROUP_ORDER.to_bytes(32, "little")))
-        self.assertFalse(ed25519.verify(public, message, signature[:32] + bytes([255] * 32)))
+            self.assertLess(response, order)
+            shifted = signature[:32] + (response + order).to_bytes(32, "little")
+            self.assertFalse(ed25519_verify(public, message, shifted))
+        self.assertFalse(ed25519_verify(public, message, signature[:32] + order.to_bytes(32, "little")))
+        self.assertFalse(ed25519_verify(public, message, signature[:32] + bytes([255] * 32)))
 
     def test_undecodable_points_are_rejected(self):
         public, message, signature = rfc_vectors()[0]
-        for encoded in (OFF_CURVE, ABOVE_FIELD, SIGNED_ZERO, ed25519.FIELD_PRIME.to_bytes(32, "little")):
+        for encoded in (OFF_CURVE, ABOVE_FIELD, SIGNED_ZERO, command_verify.FIELD_PRIME.to_bytes(32, "little")):
             with self.subTest(encoded=encoded.hex()):
-                self.assertFalse(ed25519.verify(encoded, message, signature))
-                self.assertFalse(ed25519.verify(public, message, encoded + signature[32:]))
-                self.assertFalse(ed25519.verify(encoded, message, encoded + bytes(32)))
+                self.assertFalse(ed25519_verify(encoded, message, signature))
+                self.assertFalse(ed25519_verify(public, message, encoded + signature[32:]))
+                self.assertFalse(ed25519_verify(encoded, message, encoded + bytes(32)))
 
 
 class SeededProperties(unittest.TestCase):
@@ -798,23 +816,24 @@ class SeededProperties(unittest.TestCase):
                 for earlier, later in itertools.pairwise(ranked):
                     self.assertTrue(comes_first(earlier, later))
 
-    def test_ed25519_rejects_200_random_single_bit_mutations(self):
+    def test_each_algorithm_rejects_200_random_single_bit_mutations(self):
         signed = real("card-resolve-1.json")["signed"]
         golden = (
+            signed["alg"],
             bytes.fromhex(signed["public_key_hex"]),
             plain_canonical(signed["header"]).encode("utf-8"),
             bytes.fromhex(signed["signature_hex"]),
         )
-        vectors = [*rfc_vectors(), golden]
+        vectors = [*((ALG_ED25519, *vector) for vector in rfc_vectors()), golden]
         rng = random.Random(8032)
         for case in range(200):
-            parts = list(rng.choice(vectors))
-            self.assertTrue(ed25519.verify(*parts))
+            alg, *parts = rng.choice(vectors)
+            self.assertTrue(command_verify.verify_signature(alg, *parts))
             which = rng.choice([index for index, part in enumerate(parts) if part])
             index, bit = rng.randrange(len(parts[which])), rng.randrange(8)
             parts[which] = flip(parts[which], index, bit)
-            with self.subTest(case=case, which=which, index=index, bit=bit):
-                self.assertFalse(ed25519.verify(*parts))
+            with self.subTest(case=case, alg=alg, which=which, index=index, bit=bit):
+                self.assertFalse(command_verify.verify_signature(alg, *parts))
 
 
 if __name__ == "__main__":

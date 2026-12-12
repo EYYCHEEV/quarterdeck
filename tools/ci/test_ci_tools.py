@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -255,15 +256,24 @@ class FileKindsTest(unittest.TestCase):
                 self.assertIn(expected, result.stdout)
 
 
-def tar_gz(files):
+def tar_bytes(files, links=None, mode="w"):
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+    with tarfile.open(fileobj=buffer, mode=mode) as bundle:
         for name, data in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mode = 0o755
             bundle.addfile(info, io.BytesIO(data))
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            bundle.addfile(info)
     return buffer.getvalue()
+
+
+def tar_gz(files):
+    return tar_bytes(files, mode="w:gz")
 
 
 def zip_bytes(files):
@@ -272,6 +282,10 @@ def zip_bytes(files):
         for name, data in files.items():
             bundle.writestr(name, data)
     return buffer.getvalue()
+
+
+def with_last_byte_flipped(data):
+    return data[:-1] + bytes([data[-1] ^ 0xFF])
 
 
 def pin_for(archive, **extra):
@@ -320,6 +334,26 @@ class FetchPinnedTest(unittest.TestCase):
         with mock.patch.object(self.module, "PINS_FILE", pins):
             return self.module.main(["fetch-pinned", "tool"])
 
+    def failure(self, pin):
+        shown = io.StringIO()
+        with contextlib.redirect_stderr(shown):
+            self.assertEqual(self.run_main(pin), 1)
+        return shown.getvalue()
+
+    def zstd(self, data):
+        zstd = self.module.zstd_module()
+        if zstd is not None:
+            return zstd.compress(data)
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd is not installed")
+        return subprocess.run(["zstd", "-c"], input=data, capture_output=True, check=True).stdout
+
+    def conda(self, files, links=None, payloads=("pkg-tool-1.2.3-0.tar.zst",)):
+        packed = self.zstd(tar_bytes(files, links))
+        members = {"metadata.json": b"{}", "info-tool-1.2.3-0.tar.zst": self.zstd(tar_bytes({}))}
+        members.update(dict.fromkeys(payloads, packed))
+        return zip_bytes(members)
+
     def test_a_matching_download_is_unpacked_and_verified(self):
         with self.serve(self.archive):
             self.assertEqual(self.run_main(pin_for(self.archive)), 0)
@@ -334,9 +368,11 @@ class FetchPinnedTest(unittest.TestCase):
             self.assertEqual(self.run_main(pin_for(self.archive)), 1)
 
     def test_a_wrong_archive_hash_fails_and_never_falls_back(self):
-        other = tar_gz({"tool/bin/tool": b"#!/bin/sh\necho v9\n"})
-        with self.serve(other, other):
-            self.assertEqual(self.run_main(pin_for(self.archive)), 1)
+        other = with_last_byte_flipped(self.archive)
+        self.assertEqual(len(other), len(self.archive))
+        with self.serve(other, other), mock.patch.object(self.module, "extract") as extract:
+            self.assertIn("tool: archive sha256 differs from the pin", self.failure(pin_for(self.archive)))
+        extract.assert_not_called()
         self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin" / "tool").exists())
 
     def test_a_wrong_size_fails(self):
@@ -362,12 +398,83 @@ class FetchPinnedTest(unittest.TestCase):
         with self.serve(evil):
             self.assertEqual(self.run_main(pin_for(evil, format="zip")), 1)
 
+    def test_a_conda_archive_is_unpacked_and_verified(self):
+        archive = self.conda({"tool/bin/tool": self.script}, {"tool/bin/same": "tool"})
+        with self.serve(archive):
+            self.assertEqual(self.run_main(pin_for(archive, format="conda")), 0)
+        folder = pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin"
+        self.assertEqual((folder / "tool").read_bytes(), self.script)
+        self.assertEqual(os.readlink(folder / "same"), "tool")
+
+    def test_a_conda_archive_with_a_wrong_hash_fails_before_extraction(self):
+        archive = self.conda({"tool/bin/tool": self.script})
+        tampered = with_last_byte_flipped(archive)
+        self.assertEqual(len(tampered), len(archive))
+        with self.serve(tampered, tampered), mock.patch.object(self.module, "extract") as extract:
+            self.assertIn("tool: archive sha256 differs from the pin", self.failure(pin_for(archive, format="conda")))
+        extract.assert_not_called()
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_archive_is_unpacked_by_the_zstd_program_where_python_has_no_zstd(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd is not installed")
+        archive = self.conda({"tool/bin/tool": self.script})
+        with self.serve(archive), mock.patch.object(self.module, "zstd_module", return_value=None):
+            self.assertEqual(self.run_main(pin_for(archive, format="conda")), 0)
+        self.assertEqual((pathlib.Path(self.temp.name) / "pinned" / "tool" / "bin" / "tool").read_bytes(), self.script)
+
+    def test_a_conda_archive_fails_where_there_is_no_zstd_at_all(self):
+        archive = self.conda({"tool/bin/tool": self.script})
+        with (
+            self.serve(archive),
+            mock.patch.object(self.module, "zstd_module", return_value=None),
+            mock.patch.object(self.module.shutil, "which", return_value=None),
+        ):
+            self.assertIn("tool: zstd is required to unpack conda archives", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_payload_that_is_not_zstd_fails_in_python_and_in_the_zstd_program(self):
+        archive = zip_bytes({"pkg-tool-1.2.3-0.tar.zst": b"not zstd"})
+        python = self.module.zstd_module()
+        unpackers = {} if python is None else {"python": python}
+        if shutil.which("zstd") is not None:
+            unpackers["program"] = None
+        for unpacker, module in unpackers.items():
+            with self.subTest(unpacker), self.serve(archive), mock.patch.object(self.module, "zstd_module", return_value=module):
+                self.assertIn("tool: zstd could not unpack the conda archive", self.failure(pin_for(archive, format="conda")))
+
+    def test_a_conda_archive_without_exactly_one_package_payload_fails(self):
+        none = zip_bytes({"metadata.json": b"{}", "info-tool-1.2.3-0.tar.zst": b""})
+        two = self.conda({"tool/bin/tool": self.script}, payloads=("pkg-tool-1.2.3-0.tar.zst", "pkg-tool-1.2.3-1.tar.zst"))
+        for name, archive in (("none", none), ("two", two)):
+            with self.subTest(name), self.serve(archive):
+                self.assertIn("tool: conda archive does not hold exactly one pkg-*.tar.zst", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_payload_name_that_leaves_its_folder_fails(self):
+        archive = self.conda({"tool/bin/tool": self.script}, payloads=("pkg-/../../escape.tar.zst",))
+        with self.serve(archive):
+            self.assertIn("tool: archive member leaves the target folder", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "pinned" / "tool").exists())
+
+    def test_a_conda_member_that_leaves_the_target_folder_fails(self):
+        archive = self.conda({"../escape": b"x"})
+        with self.serve(archive):
+            self.assertIn("tool: archive member leaves the target folder", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse((pathlib.Path(self.temp.name) / "escape").exists())
+
+    def test_a_conda_symlink_that_leaves_the_target_folder_fails(self):
+        archive = self.conda({"tool/bin/tool": self.script}, {"tool/out": "../../outside"})
+        with self.serve(archive):
+            self.assertIn("tool: archive link leaves the target folder", self.failure(pin_for(archive, format="conda")))
+        self.assertFalse(os.path.lexists(pathlib.Path(self.temp.name) / "pinned" / "tool"))
+
     def test_an_unknown_name_is_a_usage_error(self):
         self.assertEqual(self.module.main(["fetch-pinned", "nothing-like-this"]), 2)
 
     def test_the_committed_pins_name_every_check(self):
         pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(pins), ["chrome-headless-shell", "gitleaks", "node", "uv"])
+        self.assertEqual(sorted(pins), ["chrome-headless-shell", "gitleaks", "node", "openssl", "uv"])
         for name, pin in pins.items():
             self.assertEqual(len(pin["sha256"]), 64, name)
             self.assertTrue(pin["url"].startswith("https://"), name)
@@ -1435,27 +1542,37 @@ HOME_PAIR_STEPS = (
     "\n      - name: Built app against a real local home and a real hosted home\n"
     "        env:\n"
     "          QD_APP_DIST: apps/quarterdeck/dist\n"
+    "          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/openssl/lib\n"
     "        run: python3 -B -m unittest -v apps/server/qd-web/tests/test_home_pair.py\n"
+)
+HOME_PAIR_FETCH = (
+    "      - name: Fetch the pinned Node, browser and OpenSSL\n"
+    "        run: python3 tools/ci/fetch-pinned node chrome-headless-shell openssl\n",
+    "      - name: Fetch the pinned Node and browser\n"
+    "        run: python3 tools/ci/fetch-pinned node chrome-headless-shell\n",
 )
 
 
 def without_home_pair(text):
-    if text.count(HOME_PAIR_STEPS) > 1:
+    if text.count(HOME_PAIR_STEPS) > 1 or text.count(HOME_PAIR_FETCH[0]) > 1:
         raise ValueError("unexpected home pair steps: found more than once")
-    return text.replace(HOME_PAIR_STEPS, "")
+    return text.replace(HOME_PAIR_STEPS, "").replace(*HOME_PAIR_FETCH)
 
 
 class HomePairReconstructionTest(unittest.TestCase):
     def test_doubled_steps_are_refused_and_never_silently_kept(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(text.count(HOME_PAIR_STEPS), 1)
-        doubled = text.replace(HOME_PAIR_STEPS, HOME_PAIR_STEPS + HOME_PAIR_STEPS, 1)
-        with self.assertRaisesRegex(ValueError, "unexpected home pair steps: found more than once"):
-            without_home_pair(doubled)
+        for piece in (HOME_PAIR_STEPS, HOME_PAIR_FETCH[0]):
+            with self.subTest(piece=piece.strip().splitlines()[0]):
+                self.assertEqual(text.count(piece), 1)
+                doubled = text.replace(piece, piece + piece, 1)
+                with self.assertRaisesRegex(ValueError, "unexpected home pair steps: found more than once"):
+                    without_home_pair(doubled)
 
     def test_taking_the_steps_out_leaves_no_trace_of_them(self):
         original = without_home_pair(WORKFLOW.read_text(encoding="utf-8"))
         self.assertNotIn("test_home_pair.py", original)
+        self.assertNotIn("openssl", original[original.index("  app-browser:\n"):original.index("  pr-title:\n")].lower())
         self.assertEqual(without_home_pair(original), original)
 
     def test_the_pair_runs_in_the_lane_that_has_the_pinned_browser_and_cannot_skip_there(self):
@@ -1464,6 +1581,15 @@ class HomePairReconstructionTest(unittest.TestCase):
         self.assertIn(HOME_PAIR_STEPS, lane)
         self.assertLess(lane.index("QD_CHROME="), lane.index(HOME_PAIR_STEPS))
         self.assertLess(lane.index('test -x "$QD_CHROME"'), lane.index(HOME_PAIR_STEPS))
+
+    def test_only_the_pair_loads_the_pinned_openssl_that_the_lane_fetched(self):
+        pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
+        folder = pathlib.PurePosixPath(pins["openssl"]["binary"]).parent.as_posix()
+        text = WORKFLOW.read_text(encoding="utf-8")
+        lane = text[text.index("  app-browser:\n"):text.index("  pr-title:\n")]
+        self.assertLess(lane.index(HOME_PAIR_FETCH[0]), lane.index(HOME_PAIR_STEPS))
+        self.assertEqual(lane.count("LD_LIBRARY_PATH"), 1)
+        self.assertIn("          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/" + folder + "\n", HOME_PAIR_STEPS)
 
 
 RELEASE_BUILD_PIECES = (

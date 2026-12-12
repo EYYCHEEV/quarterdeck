@@ -506,7 +506,10 @@ def add_uplink_commands(commands: "argparse._SubParsersAction[argparse.ArgumentP
     link.add_argument("--server", help=f"hosted origin; default {UPLINK_SERVER_ENV}")
     link.add_argument("--machine-uid", help=f"this machine's id; default {MACHINE_UID_ENV}")
     link.add_argument("--token-file", help=f"private file with the machine token; default {UPLINK_TOKEN_FILE_ENV}")
-    link.add_argument("--keys-dir", help="directory of pinned 0444 <key_id>.pub files; default <state-dir>/keys")
+    link.add_argument(
+        "--keys-dir",
+        help="directory of the pinned 0444 command-keys.json and <key_id>.pub files; default <state-dir>/keys",
+    )
     link.add_argument("--fleet", action="append", default=[], help="registered fleet; default every fleet found")
     run = actions.add_parser("run", parents=[shared, link], help="sync fleet projections and run signed commands")
     run.set_defaults(handler=cmd_uplink_run)

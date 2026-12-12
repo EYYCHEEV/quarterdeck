@@ -1,25 +1,34 @@
+import ctypes
+import functools
 import hashlib
 import json
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_size_t, c_ubyte, c_uint, c_void_p
 from dataclasses import dataclass
 from typing import NoReturn
 
-FIELD_PRIME = 2**255 - 19
-GROUP_ORDER = 2**252 + 27742317777372353535851937790883648493
-CURVE_D = -121665 * pow(121666, -1, FIELD_PRIME) % FIELD_PRIME
-SQRT_MINUS_ONE = pow(2, (FIELD_PRIME - 1) // 4, FIELD_PRIME)
-BASE_Y = 4 * pow(5, -1, FIELD_PRIME) % FIELD_PRIME
-SCALAR_BITS = 256
-SEED_BYTES = 32
-SEED_LINE = re.compile(rb"[0-9a-f]{64}\n")
+import command_verify
+from command_verify import ALG_COMPOSITE, ALG_ED25519, COMMAND_CONTEXT, RFC10073_LABEL
+
+SIGNING_KEY_FORMAT = "command-signing-key/2"
+SIGNING_KEY_FIELDS = frozenset({"format", "alg", "private_key_hex"})
+KEY_FILE_BYTES = 2048
 KEY_FILE_MODE = 0o400
+MLDSA87_SEED_BYTES = 32
+ED25519_SEED_BYTES = 32
+EVP_PKEY_EC = 408
+SELECT_KEYPAIR = 0x87
+GROUP_NAME_BYTES = 64
+P384_GROUPS = (b"secp384r1", b"P-384")
+P384_KEYGEN = (command_verify.text(b"group", command_verify.P384_GROUP),)
+RFC5915_P384 = re.compile(rb"\x30(?:[\x00-\x7f]|\x81[\x80-\xff])\x02\x01\x01\x04\x30")
 KEY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 REQUEST_KEY = re.compile(r"[A-Za-z0-9_-]{8,80}")
 HEX_64 = re.compile(r"[0-9a-f]{64}")
-HEX_128 = re.compile(r"[0-9a-f]{128}")
 FENCE_KIND = "card_resolve_fence"
 FENCE_PREFIX = "fence-"
 FENCE_REQUEST_KEY = re.compile(FENCE_PREFIX + REQUEST_KEY.pattern)
@@ -44,128 +53,263 @@ HEADER_KEYS = frozenset(
     }
 )
 ENVELOPE_KEYS = frozenset({"header", "payload", "signature_hex"})
-
-Point = tuple[int, int, int, int]
-
-IDENTITY: Point = (0, 1, 1, 0)
+SIGN_SYMBOLS: tuple[command_verify.Symbol, ...] = (
+    ("OSSL_PARAM_BLD_push_int", c_int, (c_void_p, c_char_p, c_int)),
+    ("OSSL_PARAM_BLD_push_uint", c_int, (c_void_p, c_char_p, c_uint)),
+    ("EVP_PKEY_new_raw_private_key_ex", c_void_p, (c_void_p, c_char_p, c_char_p, c_char_p, c_size_t)),
+    ("EVP_PKEY_keygen_init", c_int, (c_void_p,)),
+    ("EVP_PKEY_CTX_set_params", c_int, (c_void_p, c_void_p)),
+    ("EVP_PKEY_keygen", c_int, (c_void_p, POINTER(c_void_p))),
+    ("EVP_PKEY_set_int_param", c_int, (c_void_p, c_char_p, c_int)),
+    ("EVP_PKEY_get_utf8_string_param", c_int, (c_void_p, c_char_p, c_char_p, c_size_t, POINTER(c_size_t))),
+    ("EVP_PKEY_get_octet_string_param", c_int, (c_void_p, c_char_p, c_char_p, c_size_t, POINTER(c_size_t))),
+    ("d2i_PrivateKey", c_void_p, (c_int, POINTER(c_void_p), POINTER(POINTER(c_ubyte)), c_long)),
+    ("i2d_PrivateKey", c_int, (c_void_p, POINTER(POINTER(c_ubyte)))),
+    ("EVP_PKEY_sign_message_init", c_int, (c_void_p, c_void_p, c_void_p)),
+    ("EVP_PKEY_sign", c_int, (c_void_p, c_char_p, POINTER(c_size_t), c_char_p, c_size_t)),
+    ("EVP_DigestSignInit_ex", c_int, (c_void_p, c_void_p, c_char_p, c_void_p, c_char_p, c_void_p, c_void_p)),
+    ("EVP_DigestSign", c_int, (c_void_p, c_char_p, POINTER(c_size_t), c_char_p, c_size_t)),
+    ("OPENSSL_cleanse", None, (c_void_p, c_size_t)),
+)
 
 
 class SignerRefusedError(RuntimeError):
     pass
 
 
-def _recover_x(y: int, sign: int) -> int | None:
-    if y >= FIELD_PRIME:
-        return None
-    numerator = (y * y - 1) % FIELD_PRIME
-    denominator = (CURVE_D * y * y + 1) % FIELD_PRIME
-    x_squared = numerator * pow(denominator, -1, FIELD_PRIME) % FIELD_PRIME
-    if x_squared == 0:
-        return None if sign else 0
-    x = pow(x_squared, (FIELD_PRIME + 3) // 8, FIELD_PRIME)
-    if (x * x - x_squared) % FIELD_PRIME != 0:
-        x = x * SQRT_MINUS_ONE % FIELD_PRIME
-    if (x * x - x_squared) % FIELD_PRIME != 0:
-        return None
-    return x if x & 1 == sign else FIELD_PRIME - x
+@functools.cache
+def _bound(lib: ctypes.CDLL) -> ctypes.CDLL:
+    command_verify.bind(lib, SIGN_SYMBOLS)
+    return lib
 
 
-def _base_point() -> Point:
-    x = _recover_x(BASE_Y, 0)
-    if x is None:
-        raise SignerRefusedError("curve base point is invalid")
-    return (x, BASE_Y, 1, x * BASE_Y % FIELD_PRIME)
+def libcrypto() -> command_verify.LibCrypto:
+    crypto = command_verify.load_libcrypto()
+    _bound(crypto.lib)
+    return crypto
 
 
-def _add(left: Point, right: Point) -> Point:
-    a = (left[1] - left[0]) * (right[1] - right[0]) % FIELD_PRIME
-    b = (left[1] + left[0]) * (right[1] + right[0]) % FIELD_PRIME
-    c = 2 * left[3] * right[3] * CURVE_D % FIELD_PRIME
-    d = 2 * left[2] * right[2] % FIELD_PRIME
-    e, f, g, h = b - a, d - c, d + c, b + a
-    return (
-        e * f % FIELD_PRIME,
-        g * h % FIELD_PRIME,
-        f * g % FIELD_PRIME,
-        e * h % FIELD_PRIME,
-    )
+@contextmanager
+def _openssl(refusal: str) -> Iterator[command_verify.LibCrypto]:
+    try:
+        yield libcrypto()
+    except command_verify.OpenSSLRequiredError as required:
+        raise SignerRefusedError(str(required)) from None
+    except command_verify.OpenSSLCallError:
+        raise SignerRefusedError(refusal) from None
 
 
-def _multiply(scalar: int, point: Point) -> Point:
-    total = IDENTITY
-    for bit in reversed(range(SCALAR_BITS)):
-        total = _add(total, total)
-        added = _add(total, point)
-        total = added if (scalar >> bit) & 1 else total
-    return total
+def _integer(name: bytes, value: int) -> command_verify.Push:
+    return lambda lib, builder: lib.OSSL_PARAM_BLD_push_int(builder, name, value)
 
 
-def _same(left: Point, right: Point) -> bool:
-    return (left[0] * right[2] - right[0] * left[2]) % FIELD_PRIME == 0 and (
-        left[1] * right[2] - right[1] * left[2]
-    ) % FIELD_PRIME == 0
+def _unsigned(name: bytes, value: int) -> command_verify.Push:
+    return lambda lib, builder: lib.OSSL_PARAM_BLD_push_uint(builder, name, value)
 
 
-def _encode(point: Point) -> bytes:
-    inverse = pow(point[2], -1, FIELD_PRIME)
-    x = point[0] * inverse % FIELD_PRIME
-    y = point[1] * inverse % FIELD_PRIME
-    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+def _sized(lib: ctypes.CDLL, call: Callable[[object, int, object], object]) -> bytes:
+    size = c_size_t()
+    command_verify.expect_one(lib, call(None, 0, byref(size)))
+    out = ctypes.create_string_buffer(size.value)
+    try:
+        command_verify.expect_one(lib, call(out, len(out), byref(size)))
+        return out.raw[: size.value]
+    finally:
+        lib.OPENSSL_cleanse(out, len(out))
 
 
-def _decode(encoded: bytes) -> Point | None:
-    packed = int.from_bytes(encoded, "little")
-    y = packed & ((1 << 255) - 1)
-    x = _recover_x(y, packed >> 255)
-    return None if x is None else (x, y, 1, x * y % FIELD_PRIME)
+def octet_param(lib: ctypes.CDLL, key: int, name: bytes) -> bytes:
+    return _sized(lib, lambda out, room, size: lib.EVP_PKEY_get_octet_string_param(key, name, out, room, size))
 
 
-BASE = _base_point()
+def _group_name(lib: ctypes.CDLL, key: int) -> bytes:
+    name = ctypes.create_string_buffer(GROUP_NAME_BYTES)
+    size = c_size_t()
+    command_verify.expect_one(lib, lib.EVP_PKEY_get_utf8_string_param(key, b"group", name, len(name), byref(size)))
+    return name.raw[: size.value]
 
 
-def _expand(seed: bytes) -> tuple[int, bytes]:
-    if len(seed) != SEED_BYTES:
-        raise SignerRefusedError("signing seed must be 32 bytes")
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    return scalar, digest[32:]
+@contextmanager
+def mldsa87_seed_key(lib: ctypes.CDLL, seed: bytes) -> Iterator[int]:
+    if len(seed) != MLDSA87_SEED_BYTES:
+        raise command_verify.OpenSSLCallError
+    pushes = (command_verify.octets(b"seed", seed),)
+    with command_verify.key_from_data(lib, b"ML-DSA-87", SELECT_KEYPAIR, pushes) as key:
+        yield key
 
 
-def _reduced(*parts: bytes) -> int:
-    digest = hashlib.sha512(b"".join(parts)).digest()
-    return int.from_bytes(digest, "little") % GROUP_ORDER
+@contextmanager
+def p384_der_key(lib: ctypes.CDLL, der: bytes) -> Iterator[int]:
+    if RFC5915_P384.match(der) is None:
+        raise command_verify.OpenSSLCallError
+    buffer = (c_ubyte * len(der)).from_buffer_copy(der)
+    cursor = ctypes.cast(buffer, POINTER(c_ubyte))
+    try:
+        key = lib.d2i_PrivateKey(EVP_PKEY_EC, None, byref(cursor), len(der))
+        consumed = (ctypes.cast(cursor, c_void_p).value or 0) - ctypes.addressof(buffer)
+    finally:
+        lib.OPENSSL_cleanse(buffer, len(der))
+    with command_verify.owned(lib, key, lib.EVP_PKEY_free) as handle:
+        if consumed != len(der) or _group_name(lib, handle) not in P384_GROUPS:
+            raise command_verify.OpenSSLCallError
+        command_verify.public_check(lib, handle)
+        yield handle
 
 
-def public_key(seed: bytes) -> bytes:
-    scalar, _ = _expand(seed)
-    return _encode(_multiply(scalar, BASE))
+@contextmanager
+def ed25519_seed_key(lib: ctypes.CDLL, seed: bytes) -> Iterator[int]:
+    if len(seed) != ED25519_SEED_BYTES:
+        raise command_verify.OpenSSLCallError
+    key = lib.EVP_PKEY_new_raw_private_key_ex(None, b"ED25519", None, seed, len(seed))
+    with command_verify.owned(lib, key, lib.EVP_PKEY_free) as handle:
+        yield handle
 
 
-def sign(seed: bytes, message: bytes) -> bytes:
-    scalar, prefix = _expand(seed)
-    public = _encode(_multiply(scalar, BASE))
-    nonce = _reduced(prefix, message)
-    commitment = _encode(_multiply(nonce, BASE))
-    challenge = _reduced(commitment, public, message)
-    response = (nonce + challenge * scalar) % GROUP_ORDER
-    return commitment + response.to_bytes(32, "little")
+@contextmanager
+def generated_key(lib: ctypes.CDLL, algorithm: bytes, pushes: Sequence[command_verify.Push] = ()) -> Iterator[int]:
+    slot = c_void_p()
+    named = lib.EVP_PKEY_CTX_new_from_name(None, algorithm, None)
+    with command_verify.owned(lib, named, lib.EVP_PKEY_CTX_free) as context:
+        command_verify.expect_one(lib, lib.EVP_PKEY_keygen_init(context))
+        if pushes:
+            with command_verify.ossl_params(lib, pushes) as params:
+                command_verify.expect_one(lib, lib.EVP_PKEY_CTX_set_params(context, params))
+        command_verify.expect_one(lib, lib.EVP_PKEY_keygen(context, byref(slot)))
+    with command_verify.owned(lib, slot.value, lib.EVP_PKEY_free) as key:
+        yield key
 
 
-def verify(public: bytes, message: bytes, signature: bytes) -> bool:
-    if len(public) != 32 or len(signature) != 64:
-        return False
-    key_point = _decode(public)
-    commitment = _decode(signature[:32])
-    response = int.from_bytes(signature[32:], "little")
-    if key_point is None or commitment is None or response >= GROUP_ORDER:
-        return False
-    challenge = _reduced(signature[:32], public, message)
-    return _same(
-        _multiply(response, BASE),
-        _add(commitment, _multiply(challenge, key_point)),
-    )
+def ec_private_der(lib: ctypes.CDLL, key: int) -> bytes:
+    command_verify.expect_one(lib, lib.EVP_PKEY_set_int_param(key, b"include-public", 0))
+    size = int(lib.i2d_PrivateKey(key, None))
+    command_verify.expect_one(lib, size > 0)
+    buffer = (c_ubyte * size)()
+    cursor = ctypes.cast(buffer, POINTER(c_ubyte))
+    try:
+        command_verify.expect_one(lib, lib.i2d_PrivateKey(key, byref(cursor)) == size)
+        return bytes(buffer)
+    finally:
+        lib.OPENSSL_cleanse(buffer, size)
+
+
+def mldsa87_sign(
+    crypto: command_verify.LibCrypto,
+    key: int,
+    message: bytes,
+    *,
+    context: bytes,
+    deterministic: bool = False,
+    test_entropy: bytes | None = None,
+) -> bytes:
+    lib = crypto.lib
+    pushes = [command_verify.octets(b"context-string", context)]
+    if deterministic:
+        pushes.append(_integer(b"deterministic", 1))
+    if test_entropy is not None:
+        pushes.append(command_verify.octets(b"test-entropy", test_entropy))
+    with command_verify.key_operation(lib, key) as operation:
+        with command_verify.ossl_params(lib, pushes) as params:
+            command_verify.expect_one(lib, lib.EVP_PKEY_sign_message_init(operation, crypto.mldsa87, params))
+        return _sized(lib, lambda out, _, size: lib.EVP_PKEY_sign(operation, out, size, message, len(message)))
+
+
+def _digest_sign(
+    lib: ctypes.CDLL, key: int, digest: bytes | None, message: bytes, pushes: Sequence[command_verify.Push]
+) -> bytes:
+    with command_verify.owned(lib, lib.EVP_MD_CTX_new(), lib.EVP_MD_CTX_free) as state:
+        with command_verify.ossl_params(lib, pushes) as params:
+            command_verify.expect_one(lib, lib.EVP_DigestSignInit_ex(state, None, digest, None, None, key, params))
+        return _sized(lib, lambda out, _, size: lib.EVP_DigestSign(state, out, size, message, len(message)))
+
+
+def p384_sign(lib: ctypes.CDLL, key: int, message: bytes, *, deterministic_rfc6979: bool = False) -> bytes:
+    pushes = (_unsigned(b"nonce-type", 1),) if deterministic_rfc6979 else ()
+    return _digest_sign(lib, key, command_verify.P384_DIGEST, message, pushes)
+
+
+@contextmanager
+def _composite_keys(lib: ctypes.CDLL, private_key: bytes) -> Iterator[tuple[int, int]]:
+    seed, der = private_key[:MLDSA87_SEED_BYTES], private_key[MLDSA87_SEED_BYTES:]
+    with mldsa87_seed_key(lib, seed) as mldsa, p384_der_key(lib, der) as ecdsa:
+        yield mldsa, ecdsa
+
+
+def composite_sign(
+    crypto: command_verify.LibCrypto,
+    private_key: bytes,
+    message: bytes,
+    *,
+    ctx: bytes = COMMAND_CONTEXT,
+    deterministic: bool = False,
+    test_entropy: bytes | None = None,
+    deterministic_rfc6979: bool = False,
+) -> bytes:
+    prime = command_verify.rfc10073_m_prime(message, ctx)
+    with _composite_keys(crypto.lib, private_key) as (mldsa, ecdsa):
+        return mldsa87_sign(
+            crypto, mldsa, prime, context=RFC10073_LABEL, deterministic=deterministic, test_entropy=test_entropy
+        ) + p384_sign(crypto.lib, ecdsa, prime, deterministic_rfc6979=deterministic_rfc6979)
+
+
+def public_key(private_key: bytes, alg: str = ALG_COMPOSITE) -> bytes:
+    with _openssl("signing key is invalid") as crypto:
+        lib = crypto.lib
+        if alg == ALG_COMPOSITE:
+            with _composite_keys(lib, private_key) as (mldsa, ecdsa):
+                return octet_param(lib, mldsa, b"pub") + octet_param(lib, ecdsa, b"pub")
+        if alg == ALG_ED25519:
+            with ed25519_seed_key(lib, private_key) as key:
+                return octet_param(lib, key, b"pub")
+    raise SignerRefusedError("signing algorithm is unsupported")
+
+
+def sign(
+    private_key: bytes,
+    message: bytes,
+    *,
+    alg: str = ALG_COMPOSITE,
+    ctx: bytes = COMMAND_CONTEXT,
+    deterministic: bool = False,
+    test_entropy: bytes | None = None,
+    deterministic_rfc6979: bool = False,
+) -> bytes:
+    if len(ctx) > command_verify.MAX_CONTEXT_BYTES:
+        raise SignerRefusedError("signing context is too long")
+    with _openssl("signing key is invalid") as crypto:
+        if alg == ALG_COMPOSITE:
+            return composite_sign(
+                crypto,
+                private_key,
+                message,
+                ctx=ctx,
+                deterministic=deterministic,
+                test_entropy=test_entropy,
+                deterministic_rfc6979=deterministic_rfc6979,
+            )
+        if alg == ALG_ED25519:
+            with ed25519_seed_key(crypto.lib, private_key) as key:
+                return _digest_sign(crypto.lib, key, None, message, ())
+    raise SignerRefusedError("signing algorithm is unsupported")
+
+
+def verify(
+    public: bytes, message: bytes, signature: bytes, *, alg: str = ALG_COMPOSITE, ctx: bytes = COMMAND_CONTEXT
+) -> bool:
+    return command_verify.verify_signature(alg, public, message, signature, ctx=ctx)
+
+
+def generate_keypair(alg: str = ALG_COMPOSITE) -> tuple[bytes, bytes]:
+    with _openssl("key generation failed") as crypto:
+        lib = crypto.lib
+        if alg == ALG_COMPOSITE:
+            with generated_key(lib, b"ML-DSA-87") as mldsa, generated_key(lib, b"EC", P384_KEYGEN) as ecdsa:
+                private_key = octet_param(lib, mldsa, b"seed") + ec_private_der(lib, ecdsa)
+        elif alg == ALG_ED25519:
+            with generated_key(lib, b"ED25519") as key:
+                private_key = octet_param(lib, key, b"priv")
+        else:
+            raise SignerRefusedError("signing algorithm is unsupported")
+    return private_key, public_key(private_key, alg)
 
 
 def canonical_json(value: object) -> str:
@@ -272,7 +416,7 @@ class SignedCommand:
         }
 
 
-def verify_command(public: bytes, envelope: Mapping[str, object]) -> bool:
+def verify_command(public: bytes, envelope: Mapping[str, object], *, alg: str = ALG_COMPOSITE) -> bool:
     if set(envelope) != ENVELOPE_KEYS:
         return False
     header = envelope["header"]
@@ -282,25 +426,44 @@ def verify_command(public: bytes, envelope: Mapping[str, object]) -> bool:
         not isinstance(header, dict)
         or not isinstance(payload, dict)
         or not isinstance(signature, str)
-        or HEX_128.fullmatch(signature) is None
+        or not command_verify.signature_hex_valid(alg, signature)
         or not _header_valid(header)
         or not _payload_valid(str(header["command_kind"]), payload)
         or header["payload_sha256"] != payload_digest(payload)
     ):
         return False
     message = canonical_json(header).encode("utf-8")
-    return verify(public, message, bytes.fromhex(signature))
+    return verify(public, message, bytes.fromhex(signature), alg=alg)
+
+
+def _signing_key(content: bytes) -> tuple[bytes, str]:
+    try:
+        document = json.loads(content.decode("ascii"))
+    except (ValueError, RecursionError):
+        raise SignerRefusedError("signing key file is malformed") from None
+    if not isinstance(document, dict) or set(document) != SIGNING_KEY_FIELDS:
+        raise SignerRefusedError("signing key file is malformed")
+    alg, encoded = document["alg"], document["private_key_hex"]
+    if (
+        document["format"] != SIGNING_KEY_FORMAT
+        or not isinstance(alg, str)
+        or not isinstance(encoded, str)
+        or command_verify.LOWER_HEX.fullmatch(encoded) is None
+    ):
+        raise SignerRefusedError("signing key file is malformed")
+    return bytes.fromhex(encoded), alg
 
 
 class CommandSigner:
-    __slots__ = ("_seed", "key_id", "public_key_hex")
+    __slots__ = ("_private_key", "alg", "key_id", "public_key_hex")
 
-    def __init__(self, seed: bytes, key_id: str) -> None:
+    def __init__(self, private_key: bytes, key_id: str, alg: str = ALG_COMPOSITE) -> None:
         if KEY_ID.fullmatch(key_id) is None:
             raise SignerRefusedError("signing key id is invalid")
-        self.public_key_hex = public_key(seed).hex()
-        self._seed = bytes(seed)
+        self.public_key_hex = public_key(private_key, alg).hex()
+        self._private_key = bytes(private_key)
         self.key_id = key_id
+        self.alg = alg
 
     @classmethod
     def load(cls, path: str | os.PathLike[str], key_id: str) -> "CommandSigner":
@@ -317,12 +480,13 @@ class CommandSigner:
                 or metadata.st_nlink != 1
             ):
                 raise SignerRefusedError("signing key file is unsafe")
-            content = os.read(descriptor, 2 * SEED_BYTES + 2)
+            content = os.read(descriptor, KEY_FILE_BYTES + 1)
         finally:
             os.close(descriptor)
-        if SEED_LINE.fullmatch(content) is None:
+        if len(content) > KEY_FILE_BYTES:
             raise SignerRefusedError("signing key file is malformed")
-        return cls(bytes.fromhex(content[:-1].decode("ascii")), key_id)
+        private_key, alg = _signing_key(content)
+        return cls(private_key, key_id, alg)
 
     def _signed(
         self,
@@ -350,7 +514,7 @@ class CommandSigner:
         if not _header_valid(header):
             raise SignerRefusedError("command header is invalid")
         message = canonical_json(header).encode("utf-8")
-        return SignedCommand(header, body, sign(self._seed, message).hex())
+        return SignedCommand(header, body, sign(self._private_key, message, alg=self.alg).hex())
 
     def sign_pair(
         self,
@@ -388,7 +552,7 @@ class CommandSigner:
         return primary, fence
 
     def __repr__(self) -> str:
-        return f"CommandSigner(key_id={self.key_id!r}, <hidden>)"
+        return f"CommandSigner(key_id={self.key_id!r}, alg={self.alg!r}, <hidden>)"
 
     __str__ = __repr__
 

@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import http.server
+import importlib
 import json
 import os
 import pathlib
@@ -8,12 +9,14 @@ import queue
 import re
 import socket
 import sqlite3
+import sys
 import threading
 import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import TypeVar
+from typing import Any, TypeVar
+from unittest import mock
 
-from qd_cli import ed25519
+from qd_cli.command_verify import ALG_COMPOSITE, ALG_ED25519, KEY_FILE_FORMAT, KEYS_FORMAT
 from qd_cli.contracts import canonical_json
 from qd_cli.fsutil import sha256_hex
 from qd_cli.uplink import (
@@ -23,6 +26,7 @@ from qd_cli.uplink import (
     HOLD_TOKENS_FILE,
     KEY_MODE,
     KEY_SUFFIX,
+    KEYS_FILE,
     LEDGER_FILE,
     PROJECTION_DIR,
     SOCKET_NAME,
@@ -60,34 +64,52 @@ def promptly(action: Callable[[], Result], timeout: float = 5.0) -> Result:
         raise AssertionError("the call blocked or failed") from None
 
 
-def encode_point(point: ed25519.Point) -> bytes:
-    inverse = pow(point[2], -1, ed25519.FIELD_PRIME)
-    x, y = point[0] * inverse % ed25519.FIELD_PRIME, point[1] * inverse % ed25519.FIELD_PRIME
-    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+QD_WEB = pathlib.Path(__file__).resolve().parents[3] / "apps" / "server" / "qd-web"
+P384_DER_HEAD = bytes.fromhex("303e0201010430")
+P384_DER_TAIL = bytes.fromhex("a00706052b81040022")
+
+with mock.patch.object(sys, "path", [str(QD_WEB), *sys.path]):
+    hosted_signer: Any = importlib.import_module("signer")
+
+
+def private_key(label: bytes, alg: str) -> bytes:
+    seed = hashlib.sha256(label).digest()
+    if alg == ALG_ED25519:
+        return seed
+    return seed + P384_DER_HEAD + hashlib.sha384(label).digest() + P384_DER_TAIL
+
+
+def write_pin(path: pathlib.Path, document: Mapping[str, object], mode: int = KEY_MODE) -> pathlib.Path:
+    if path.exists():
+        path.chmod(0o644)
+    path.write_text(canonical_json(dict(document)) + "\n", encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def pin_ring(directory: pathlib.Path, entries: Iterable[Mapping[str, object]], mode: int = KEY_MODE) -> pathlib.Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o755)
+    return write_pin(directory / KEYS_FILE, {"format": KEYS_FORMAT, "keys": [dict(entry) for entry in entries]}, mode)
 
 
 class Signer:
-    def __init__(self, label: bytes = b"comp2 uplink test signer") -> None:
-        expanded = hashlib.sha512(hashlib.sha256(label).digest()).digest()
-        scalar = int.from_bytes(expanded[:32], "little")
-        self.scalar = (scalar & ((1 << 254) - 8)) | (1 << 254)
-        self.prefix = expanded[32:]
-        self.public = encode_point(ed25519._multiply(self.scalar, ed25519.BASE))
+    def __init__(self, label: bytes = b"comp2 uplink test signer", alg: str = ALG_COMPOSITE) -> None:
+        self.alg = alg
+        self.private = private_key(label, alg)
+        self.public: bytes = hosted_signer.public_key(self.private, alg)
 
     def sign(self, message: bytes) -> bytes:
-        order = ed25519.GROUP_ORDER
-        nonce = int.from_bytes(hashlib.sha512(self.prefix + message).digest(), "little") % order
-        commitment = encode_point(ed25519._multiply(nonce, ed25519.BASE))
-        challenge = int.from_bytes(hashlib.sha512(commitment + self.public + message).digest(), "little") % order
-        return commitment + ((nonce + challenge * self.scalar) % order).to_bytes(32, "little")
+        signature: bytes = hosted_signer.sign(self.private, message, alg=self.alg)
+        return signature
+
+    def entry(self, key_id: str = KEY_ID) -> dict[str, object]:
+        return {"alg": self.alg, "key_id": key_id, "public_key": self.public.hex()}
 
     def pin(self, directory: pathlib.Path, key_id: str = KEY_ID, mode: int = KEY_MODE) -> pathlib.Path:
         directory.mkdir(parents=True, exist_ok=True)
         directory.chmod(0o755)
-        path = directory / f"{key_id}{KEY_SUFFIX}"
-        path.write_text(self.public.hex() + "\n", encoding="ascii")
-        path.chmod(mode)
-        return path
+        return write_pin(directory / f"{key_id}{KEY_SUFFIX}", {"format": KEY_FILE_FORMAT, **self.entry(key_id)}, mode)
 
     def command(
         self,

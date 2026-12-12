@@ -5,7 +5,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any, TypeGuard
 
-from qd_cli import ed25519
+from qd_cli import command_verify
 
 Check = Callable[[object], bool]
 Shape = Mapping[str, Check]
@@ -27,9 +27,9 @@ ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,127}")
 RECEIPT_ID_PATTERN = re.compile(r"receipt-(?:delivered|read)-[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,127}")
 SUMS_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*)")
 HEX_64 = re.compile(r"[0-9a-f]{64}")
-HEX_128 = re.compile(r"[0-9a-f]{128}")
 HOLD_TOKEN_MARK = "hold_token"
 NOT_CANONICAL = "not one canonical JSON object and a newline"
+SIGNED_CONTEXT = command_verify.COMMAND_CONTEXT.decode("ascii")
 LOCAL_ONLY = "<local-only>"
 SIGNED_MESSAGE = "canonical JSON of header"
 MINIMUM_QUEUE_VECTORS = 12
@@ -338,6 +338,8 @@ CARD_RESOLVE_SHAPE: Shape = {
                     "request_key": _is_str,
                 }
             ),
+            "alg": _one_of(command_verify.ALG_COMPOSITE, command_verify.ALG_ED25519),
+            "context": _one_of(SIGNED_CONTEXT),
             "key_source": _is_str,
             "message": _one_of(SIGNED_MESSAGE),
             "payload": _shaped(
@@ -350,8 +352,8 @@ CARD_RESOLVE_SHAPE: Shape = {
                     "rev": _is_int,
                 }
             ),
-            "public_key_hex": _matches(HEX_64),
-            "signature_hex": _matches(HEX_128),
+            "public_key_hex": _matches(command_verify.LOWER_HEX),
+            "signature_hex": _matches(command_verify.LOWER_HEX),
         }
     ),
 }
@@ -463,21 +465,36 @@ def _flipped(data: bytes) -> bytes:
     return bytes([data[0] ^ 1]) + data[1:]
 
 
+def _signature_problem(signed: Document) -> str | None:
+    alg, signature_hex = signed["alg"], signed["signature_hex"]
+    public_key = bytes.fromhex(signed["public_key_hex"])
+    message = canonical_json(signed["header"]).encode("utf-8")
+    try:
+        if not command_verify.validate_public_key(alg, public_key):
+            return "signature does not verify"
+        if not command_verify.signature_hex_valid(alg, signature_hex):
+            return "signature does not verify"
+        signature = bytes.fromhex(signature_hex)
+        if not command_verify.verify_signature(alg, public_key, message, signature):
+            return "signature does not verify"
+        if command_verify.verify_signature(
+            alg, public_key, _flipped(message), signature
+        ) or command_verify.verify_signature(alg, public_key, message, _flipped(signature)):
+            return "a flipped bit still verifies"
+    except command_verify.OpenSSLRequiredError as required:
+        return f"signature cannot be checked here ({required})"
+    return None
+
+
 def _card_resolve_problems(resolve: Document) -> list[str]:
     problems = []
     request, signed = resolve["request"], resolve["signed"]
     header, payload = signed["header"], signed["payload"]
     if header["payload_sha256"] != _digest(payload):
         problems.append("card-resolve-1.json: payload_sha256 does not match the payload")
-    public_key = bytes.fromhex(signed["public_key_hex"])
-    signature = bytes.fromhex(signed["signature_hex"])
-    message = canonical_json(header).encode("utf-8")
-    if not ed25519.verify(public_key, message, signature):
-        problems.append("card-resolve-1.json: signature does not verify")
-    elif ed25519.verify(public_key, _flipped(message), signature) or ed25519.verify(
-        public_key, message, _flipped(signature)
-    ):
-        problems.append("card-resolve-1.json: a flipped bit still verifies")
+    unsigned = _signature_problem(signed)
+    if unsigned is not None:
+        problems.append(f"card-resolve-1.json: {unsigned}")
     requested = [request[name] for name in ("request_key", "ledger_id", "epoch", "expected_rev", "expected_offer_hash")]
     requested += [request[name] for name in ("ask_id", "raw_card_id", "option_key", "note_sha256")]
     vouched = [header[name] for name in ("request_key", "ledger_id", "epoch")]

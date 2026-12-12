@@ -448,7 +448,7 @@ class CaptainCommandTests(RouteCase):
         )
         ((machine, data),) = self.sent
         envelope = data["command"]
-        public = support.signer.public_key(support.SEED)
+        public = support.public_key()
         self.assertEqual(machine, "m-1")
         self.assertTrue(support.signer.verify_command(public, envelope))
         self.assertEqual(data["note"], "Go ahead")
@@ -539,7 +539,7 @@ class CaptainCommandTests(RouteCase):
         frames.close()
         self.assertTrue(heard[0].startswith("event: fence\n"))
         fence = json.loads(heard[0].split("data: ", 1)[1])
-        self.assertTrue(support.signer.verify_command(support.signer.public_key(support.SEED), fence))
+        self.assertTrue(support.signer.verify_command(support.public_key(), fence))
         voided = support.answer_receipt("req-0001", "voided")
         self.assertEqual(
             self.bot("POST", "/bot/fleet/answer-receipt", self.machine, voided).payload,
@@ -618,7 +618,7 @@ class CaptainCommandTests(RouteCase):
         self.assertEqual(self.answer(longest).payload["answerState"], "unknown")
         fence = self.store.pending(longest).fence
         self.assertEqual(fence["header"]["request_key"], "fence-" + longest)
-        self.assertTrue(support.signer.verify_command(support.signer.public_key(support.SEED), fence))
+        self.assertTrue(support.signer.verify_command(support.public_key(), fence))
         self.assertEqual(self.refused(lambda: self.answer("b" * 81)).status, 400)
         self.assertEqual(len(self.sent), 5)
 

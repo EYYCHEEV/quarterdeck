@@ -253,8 +253,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the pinned uv and gitleaks
-        run: python3 tools/ci/fetch-pinned uv gitleaks
+      - name: Fetch the pinned uv, gitleaks and OpenSSL
+        run: python3 tools/ci/fetch-pinned uv gitleaks openssl
 
       - name: Put the pinned uv and gitleaks first on the path
         run: |
@@ -262,16 +262,20 @@ jobs:
           echo "$RUNNER_TEMP/pinned/gitleaks" >> "$GITHUB_PATH"
 
       - name: Static checks
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/openssl/lib
         run: python3 -B tools/ci/check_static.py --no-comments --lint --format --types --dead-code --secrets --contracts
 
       - name: qd-cli unit tests
         env:
           QD_REQUIRE_STATIC_TOOLS: "1"
+          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/openssl/lib
         run: python3 -B -m unittest discover -s packages/qd-cli/tests -p 'test_*.py' -v
 
       - name: qd-cli property tests
         env:
           QD_REQUIRE_HYPOTHESIS: "1"
+          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/openssl/lib
         run: uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py -v
 
   web-static:
@@ -616,8 +620,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the pinned Node and browser
-        run: python3 tools/ci/fetch-pinned node chrome-headless-shell
+      - name: Fetch the pinned Node, browser and OpenSSL
+        run: python3 tools/ci/fetch-pinned node chrome-headless-shell openssl
 
       - name: Point QD_CHROME at the pinned browser
         run: echo "QD_CHROME=$RUNNER_TEMP/pinned/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
@@ -647,6 +651,7 @@ jobs:
       - name: Built app against a real local home and a real hosted home
         env:
           QD_APP_DIST: apps/quarterdeck/dist
+          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/openssl/lib
         run: python3 -B -m unittest -v apps/server/qd-web/tests/test_home_pair.py
 
   pr-title:

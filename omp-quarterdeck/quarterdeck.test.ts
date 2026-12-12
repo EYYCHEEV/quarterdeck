@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { appendFile, chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -302,7 +303,10 @@ const realExecPath = process.execPath;
 const realHolderPath = join(import.meta.dir, "lock-holder.py");
 const lockProbePath = join(import.meta.dir, "test", "lock-probe.py");
 const qdCliPath = join(import.meta.dir, "..", "packages", "qd-cli");
-const pythonRunsQdCli = Bun.spawnSync(["python3", "-c", "import sys; raise SystemExit(sys.version_info < (3, 11))"]).exitCode === 0;
+const pythonRunsQdCli =
+  existsSync(join(qdCliPath, "qd_cli")) &&
+  existsSync(join(qdCliPath, "tests", "home_servers.py")) &&
+  Bun.spawnSync(["python3", "-c", "import sys; raise SystemExit(sys.version_info < (3, 11))"]).exitCode === 0;
 
 async function processField(field: string, pid: number) {
   const child = Bun.spawn(["ps", "-o", `${field}=`, "-p", String(pid)], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
@@ -5468,8 +5472,8 @@ describe("Plane A parity", () => {
     return JSON.parse(printed);
   }
 
-  async function startHomeStore(kind: "local" | "hosted", root: string) {
-    await mkdir(root, { mode: 0o700 });
+  async function startHomeStore(kind: "local" | "hosted") {
+    const root = await mkdtemp(join(await realpath("/tmp"), "qd-h-"));
     const child = Bun.spawn(["python3", "-B", join(qdCliPath, "tests", "home_servers.py"), kind, root], {
       env: { HOME: root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
       stdin: "pipe",
@@ -5499,16 +5503,24 @@ describe("Plane A parity", () => {
       const messages = (await ask({ do: "thread" })).messages as Array<Record<string, unknown>>;
       return messages.filter((message) => message.from === sender);
     };
-    return {
-      environment: (await line()).env as Record<string, string>,
-      ask,
-      receipts: async () => (await thread("captain")).map((message) => [message.id, message.state]),
-      answers: async () => (await thread("bot")).map((message) => [message.text, message.answers]),
-      stop: async () => {
-        await child.stdin.end();
-        await child.exited;
-      },
-    };
+    try {
+      return {
+        environment: (await line()).env as Record<string, string>,
+        ask,
+        receipts: async () => (await thread("captain")).map((message) => [message.id, message.state]),
+        answers: async () => (await thread("bot")).map((message) => [message.text, message.answers]),
+        stop: async () => {
+          await child.stdin.end();
+          await child.exited;
+          await rm(root, { recursive: true, force: true });
+        },
+      };
+    } catch (error) {
+      child.kill();
+      await child.exited;
+      await rm(root, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   for (const kind of ["local", "hosted"] as const) {
@@ -5516,7 +5528,7 @@ describe("Plane A parity", () => {
       const harness = await seatHarness();
       const clock = useClock(harness);
       clock.now = seatEpochMs;
-      const home = await startHomeStore(kind, join(harness.root, "home-store"));
+      const home = await startHomeStore(kind);
       try {
         const environment = { HOME: harness.root, PATH: process.env.PATH ?? "/usr/bin:/bin", ...home.environment };
         const rich = Object.fromEntries(["QD_HOME_SOCK", "QD_HOME_URL"].map((name) => [name, home.environment[name]]));

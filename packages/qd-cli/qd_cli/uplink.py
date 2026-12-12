@@ -18,7 +18,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from qd_cli import ed25519, sockline
+from qd_cli import command_verify, sockline
+from qd_cli.command_verify import KEY_FILE_FORMAT, KEYS_FORMAT, PinnedKey
 from qd_cli.contracts import canonical_json
 from qd_cli.envelope import is_int, is_token
 from qd_cli.fsutil import open_regular, process_alive, sha256_hex, temporary_name
@@ -56,9 +57,12 @@ MAX_SNAPSHOT_DEPTH = 64
 FLEET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,23}")
 KEY_MODE = 0o444
 KEY_SUFFIX = ".pub"
-KEY_FILE_BYTES = 256
+KEYS_FILE = "command-keys.json"
+KEY_FILE_BYTES = 16384
+KEYS_FILE_BYTES = 65536
+KEY_FIELDS = frozenset({"alg", "key_id", "public_key"})
+KEYS_FIELDS = frozenset({"format", "keys"})
 OTHERS_MAY_WRITE = 0o022
-SIGNATURE_HEX = re.compile(r"[0-9a-f]{128}")
 FLEET_FAULTS = (
     ArithmeticError,
     AttributeError,
@@ -400,33 +404,93 @@ def hold_token_values(root: pathlib.Path) -> frozenset[str]:
     return frozenset(token for token in map(hold_token_of, hold_entries(root)) if token is not None)
 
 
+def pinned_entry(entry: object) -> PinnedKey:
+    if not isinstance(entry, dict) or set(entry) != KEY_FIELDS:
+        raise ValueError("a pinned key needs key_id, alg and public_key")
+    key_id, alg, public_key = entry["key_id"], entry["alg"], entry["public_key"]
+    if not is_token(key_id) or not isinstance(alg, str) or not isinstance(public_key, str):
+        raise ValueError("a pinned key field has the wrong type")
+    if command_verify.LOWER_HEX.fullmatch(public_key) is None:
+        raise ValueError("a pinned public key is not lowercase hex")
+    return PinnedKey(key_id, alg, bytes.fromhex(public_key))
+
+
+def key_usable(key: PinnedKey, wanted: bool) -> bool:
+    try:
+        return command_verify.validate_public_key(key.alg, key.public_key)
+    except command_verify.OpenSSLRequiredError:
+        if wanted:
+            raise
+        return True
+
+
 class KeyRing:
     def __init__(self, directory: pathlib.Path) -> None:
         self.directory = directory
 
-    def _pinned(self, name: str) -> bytes:
+    def _document(self, name: str, limit: int) -> dict[str, object] | None:
         directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             holder = os.fstat(directory)
             if holder.st_uid != os.geteuid() or stat.S_IMODE(holder.st_mode) & OTHERS_MAY_WRITE:
-                return b""
+                raise ValueError("the keys directory is not private to its owner")
             descriptor = open_regular(name, dir_fd=directory)
+        except FileNotFoundError:
+            return None
         finally:
             os.close(directory)
-        try:
-            pinned = stat.S_IMODE(os.fstat(descriptor).st_mode) == KEY_MODE
-            return os.read(descriptor, KEY_FILE_BYTES) if pinned else b""
-        finally:
-            os.close(descriptor)
+        with os.fdopen(descriptor, "rb") as stream:
+            found = os.fstat(descriptor)
+            if stat.S_IMODE(found.st_mode) != KEY_MODE or found.st_uid != os.geteuid() or found.st_nlink != 1:
+                raise ValueError(f"{name} is not a 0444 file with one link owned by this user")
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"{name} is larger than {limit} bytes")
+        document = json.loads(data.decode("utf-8"), parse_constant=sockline.reject_constant)
+        if not isinstance(document, dict):
+            raise ValueError(f"{name} is not a JSON object")
+        return document
 
-    def public_key(self, key_id: object) -> bytes | None:
+    def _ring(self) -> dict[str, PinnedKey]:
+        document = self._document(KEYS_FILE, KEYS_FILE_BYTES)
+        if document is None:
+            return {}
+        entries = document.get("keys")
+        if set(document) != KEYS_FIELDS or document["format"] != KEYS_FORMAT or not isinstance(entries, list):
+            raise ValueError(f"{KEYS_FILE} is not a {KEYS_FORMAT} document")
+        ring = {key.key_id: key for key in map(pinned_entry, entries)}
+        if len(ring) != len(entries):
+            raise ValueError(f"{KEYS_FILE} repeats a key_id")
+        return ring
+
+    def _single(self, key_id: str) -> PinnedKey | None:
+        document = self._document(f"{key_id}{KEY_SUFFIX}", KEY_FILE_BYTES)
+        if document is None:
+            return None
+        if document.get("format") != KEY_FILE_FORMAT:
+            raise ValueError(f"{key_id}{KEY_SUFFIX} is not a {KEY_FILE_FORMAT} document")
+        key = pinned_entry({name: item for name, item in document.items() if name != "format"})
+        if key.key_id != key_id:
+            raise ValueError(f"{key_id}{KEY_SUFFIX} names another key")
+        return key
+
+    def pinned_key(self, key_id: object) -> PinnedKey | None:
         if not is_token(key_id):
             return None
         try:
-            key = bytes.fromhex(self._pinned(f"{key_id}{KEY_SUFFIX}").decode("ascii").strip())
-        except (OSError, ValueError):
+            ring = self._ring()
+            single = self._single(key_id)
+        except (OSError, ValueError, RecursionError):
             return None
-        return key if len(key) == 32 else None
+        wanted = ring.get(key_id, single)
+        if wanted is None or single not in (None, wanted):
+            return None
+        ring[key_id] = wanted
+        try:
+            command_verify.validate_key_ring(ring)
+        except command_verify.KeyReuseError:
+            return None
+        return wanted if all(key_usable(key, key is wanted) for key in ring.values()) else None
 
 
 def verify_command(raw: object, keys: KeyRing, machine_uid: str) -> Command:
@@ -442,13 +506,16 @@ def verify_command(raw: object, keys: KeyRing, machine_uid: str) -> Command:
     wanted = PAYLOAD_KEYS.get(kind) if isinstance(kind, str) else None
     if not isinstance(kind, str) or wanted is None:
         raise CommandRejectedError("unknown_command_kind")
-    public_key = keys.public_key(header["key_id"])
-    if public_key is None:
-        raise CommandRejectedError("unpinned_key")
-    if SIGNATURE_HEX.fullmatch(signature) is None:
-        raise CommandRejectedError("bad_signature")
-    if not ed25519.verify(public_key, signed, bytes.fromhex(signature)):
-        raise CommandRejectedError("bad_signature")
+    try:
+        pinned = keys.pinned_key(header["key_id"])
+        if pinned is None:
+            raise CommandRejectedError("unpinned_key")
+        if not command_verify.signature_hex_valid(pinned.alg, signature) or not command_verify.verify_signature(
+            pinned.alg, pinned.public_key, signed, bytes.fromhex(signature)
+        ):
+            raise CommandRejectedError("bad_signature")
+    except command_verify.OpenSSLRequiredError as required:
+        raise CommandRejectedError(str(required)) from required
     if header["payload_sha256"] != sha256_hex(hashed) or set(payload) != wanted:
         raise CommandRejectedError("payload_mismatch")
     if header["machine_uid"] != machine_uid:

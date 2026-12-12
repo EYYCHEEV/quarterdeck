@@ -364,7 +364,7 @@ class PropertyTests(unittest.TestCase):
     def test_a_signed_command_verifies_and_any_change_breaks_it(self) -> None:
         st = strategies()
         signer = support.signer
-        public = signer.public_key(support.SEED)
+        public = support.public_key()
         name = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=12)
         given = st.tuples(name, st.integers(0, 99), st.integers(0, 9), name)
 

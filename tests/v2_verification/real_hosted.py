@@ -637,14 +637,20 @@ class HostedStack:
         self._count = 0
         self._refresh = threading.Lock()
         self._signing = self._root / "signing"
-        seed = secrets.token_bytes(32)
-        self._signing.write_bytes(seed.hex().encode("ascii") + b"\n")
+        private_key, public_key = self._shop.signer.generate_keypair()
+        signing_key = {
+            "format": self._shop.signer.SIGNING_KEY_FORMAT,
+            "alg": self._shop.signer.ALG_COMPOSITE,
+            "private_key_hex": private_key.hex(),
+        }
+        self._signing.write_text(json.dumps(signing_key) + "\n", encoding="ascii")
         os.chmod(self._signing, 0o400)
-        self._key = (KEY_ID, str(self._shop.signer.public_key(seed).hex()))
+        self._key = (KEY_ID, str(self._shop.signer.ALG_COMPOSITE), str(public_key.hex()))
         self._keys = self._root / "keys"
         self._keys.mkdir(mode=0o700)
         pinned = self._keys / f"{KEY_ID}.pub"
-        pinned.write_text(f"{self._key[1]}\n", encoding="ascii")
+        entry = {"format": "command-key/2", "key_id": KEY_ID, "alg": self._key[1], "public_key": self._key[2]}
+        pinned.write_text(json.dumps(entry) + "\n", encoding="ascii")
         os.chmod(pinned, 0o444)
         self._template = self._root / "template"
         self._template.mkdir(mode=0o700)

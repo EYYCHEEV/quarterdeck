@@ -542,9 +542,9 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `pending.fence_sig` | QD | `apps/server/qd-web/v2_store.py:148` | `pending_commands` | `"fence_sig TEXT, expires_at_unix INTEGER NOT NULL` | Stores the fence signature and the primary's expiry. |
 | `pending` (written) | QD | `apps/server/qd-web/v2_store.py:1570` | `V2Store.record_command` | `"INSERT INTO pending_commands VALUES(` | Commits primary and fence in one transaction. |
 | `pending.fence_sig` (written) | QD | `apps/server/qd-web/v2_store.py:1566` | `V2Store.record_command` | `fence_sig = None if fence is None else as_text(fence["signature_hex"])` | Splits the fence signature out of its envelope. |
-| `pending` (signing) | QD | `apps/server/qd-web/signer.py:355` | `CommandSigner.sign_pair` | `def sign_pair(` | Signs the primary and a void-only fence together. |
-| `pending` (fence has no expiry) | QD | `apps/server/qd-web/signer.py:385` | `CommandSigner.sign_pair` | `None,` | Fence header `expires_at_unix` is `None`. |
-| `pending` (fence key) | QD | `apps/server/qd-web/signer.py:189` | `fence_request_key` | `def fence_request_key(` | Fence header key is `fence-<target key>`. |
+| `pending` (signing) | QD | `apps/server/qd-web/signer.py:519` | `CommandSigner.sign_pair` | `def sign_pair(` | Signs the primary and a void-only fence together. |
+| `pending` (fence has no expiry) | QD | `apps/server/qd-web/signer.py:549` | `CommandSigner.sign_pair` | `None,` | Fence header `expires_at_unix` is `None`. |
+| `pending` (fence key) | QD | `apps/server/qd-web/signer.py:333` | `fence_request_key` | `def fence_request_key(` | Fence header key is `fence-<target key>`. |
 | `pending.mintedFrom` | none | none | none | none | Proof-only (section 13). |
 | `request_receipts` | SF | `sfleet/db.py:108` | `_SCHEMA` (`request_receipts`) | `CREATE TABLE IF NOT EXISTS request_receipts (` | Durable per-key outcome. Columns are `payload_sha256`, `outcome` and `detail_json`. |
 | `request_receipts` (key) | SF | `sfleet/db.py:109` | `request_receipts` | `request_key TEXT PRIMARY KEY,` | One row per key. |
@@ -554,8 +554,8 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `reply` | SF | `sfleet/writer.py:1261` | `_serve_locked` | `reply = db.wire_reply(reply)` | Every signed op gets a result word. |
 | `reply` (sent) | SF | `sfleet/writer.py:1263` | `_serve_locked` | `peer.sendall(client._encode(reply))` | Sends the reply after commit. A dead client loses it. |
 | `reply` (lost, local) | QD | `apps/server/qd-local/fleetbridge.py:421` | `sock_call` | `the fleet socket did not answer` | A lost reply becomes `SockFailedError`. |
-| `reply` (hosted carrier) | QD | `packages/qd-cli/qd_cli/uplink.py:744` | `Uplink.settle` | `reply = self.ask(fleet, socket_request(command, hold_token, note))` | The uplink reads the writer's result word off the fleet socket. |
-| `reply` (hosted carrier, receipt) | QD | `packages/qd-cli/qd_cli/uplink.py:1029` | `HttpUplinkServer.post_answer_receipt` | `self._post_json("/bot/fleet/answer-receipt", receipt)` | Posts the result to qd-web as the receipt that `answer_receipt` built (line 522). |
+| `reply` (hosted carrier) | QD | `packages/qd-cli/qd_cli/uplink.py:811` | `Uplink.settle` | `reply = self.ask(fleet, socket_request(command, hold_token, note))` | The uplink reads the writer's result word off the fleet socket. |
+| `reply` (hosted carrier, receipt) | QD | `packages/qd-cli/qd_cli/uplink.py:1096` | `HttpUplinkServer.post_answer_receipt` | `self._post_json("/bot/fleet/answer-receipt", receipt)` | Posts the result to qd-web as the receipt that `answer_receipt` built (line 589). |
 | `answer_receipts` | QD | `apps/server/qd-web/v2_store.py:152` | `STATE_SCHEMA` (`answer_receipts`) | `"CREATE TABLE IF NOT EXISTS answer_receipts(` | Durable terminal answer per key. |
 | `answer_receipts` (first wins) | QD | `apps/server/qd-web/v2_store.py:1602` | `V2Store._settle` | `"INSERT OR IGNORE INTO answer_receipts` | A later receipt cannot replace a terminal one. Only an `unverifiable` receipt gives way, to a terminal receipt from the ledger's owner (line 1675). |
 | `answer_receipts` (read) | QD | `apps/server/qd-web/v2_store.py:1516` | `V2Store.receipt` | `def receipt(self, request_key` | Reads a receipt by key. |
@@ -588,7 +588,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `Outage` (stream close) | QD | `apps/server/qd-web/v2_live.py:158` | `CommandHub.frames` | `closed()` | Runs on stream end. |
 | `LoseReply` | SF | `sfleet/writer.py:1263` | `_serve_locked` | `peer.sendall(client._encode(reply))` | The receipt is committed before the send, so a lost reply leaves it intact. |
 | `LoseReply` | QD | `apps/server/qd-local/fleetbridge.py:421` | `sock_call` | `the fleet socket did not answer` | Local analogue. |
-| `LoseReply` (hosted) | QD | `packages/qd-cli/qd_cli/uplink.py:741` | `Uplink.ask` | `raise SocketDownError(type(error).__name__) from error` | A fleet socket that fails or stays silent loses the reply. `Uplink.execute` counts `socket_down` and posts no receipt. It keeps a fence for another try (line 787) and does not send a primary again. |
+| `LoseReply` (hosted) | QD | `packages/qd-cli/qd_cli/uplink.py:808` | `Uplink.ask` | `raise SocketDownError(type(error).__name__) from error` | A fleet socket that fails or stays silent loses the reply. `Uplink.execute` counts `socket_down` and posts no receipt. It keeps a fence for another try (line 854) and does not send a primary again. |
 | `Reconnect` | QD | `apps/server/qd-web/v2_store.py:816` | `V2Store.stream_opened` | `def stream_opened(self, machine_uid` | Opening the stream marks the machine reachable. |
 | `Reconnect` | QD | `apps/server/qd-web/v2_live.py:135` | `CommandHub.frames` | `opened()` | Runs on stream start. |
 | `Reconnect` | QD | `apps/server/qd-web/v2_store.py:377` | `machine_state` | `if not stream_open and session_active and silent < STALE_AFTER:` | A live session without a stream is `syncing`. |
@@ -608,11 +608,11 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `DeliverPrimary` (nested shape) | SF | `sfleet/projection.py:240` | `command_parts` | `def command_parts(` | Accepts the nested `{"command": {header, payload, signature_hex}}` shape qd-web publishes. |
 | `DeliverPrimary` (push) | QD | `apps/server/qd-web/v2_live.py:101` | `CommandHub.publish` | `def publish(self, machine_uid` | Pushes to streams open now. |
 | `DeliverPrimary` (no replay) | QD | `apps/server/qd-web/v2_live.py:107` | `CommandHub.publish` | `stream.put(text)` | No stream means the command is dropped. Nothing re-sends the stored envelope. |
-| `DeliverPrimary` (stream client) | QD | `packages/qd-cli/qd_cli/uplink.py:987` | `HttpUplinkServer.open_commands` | `parts = urllib.parse.urlsplit(f"{self.base_url}/bot/fleet/commands")` | The uplink holds the SSE stream open. `SseStream` (line 947) yields each frame and `Uplink.drain` hands it to `Uplink.handle` (line 873). |
-| `DeliverPrimary` (verify) | QD | `packages/qd-cli/qd_cli/uplink.py:450` | `verify_command` | `if not ed25519.verify(public_key, signed, bytes.fromhex(signature)):` | Checks the Ed25519 signature against a pinned key before anything reaches the socket. A frame for another machine is refused (line 454). |
-| `DeliverPrimary` (token attach) | QD | `packages/qd-cli/qd_cli/uplink.py:754` | `Uplink.card_resolve` | `return self.settle(fleet, command, read_hold_token(fleet.root, command.payload), note)` | Reads the token for this card, rev and offer from `projection/hold-tokens.json` (`read_hold_token`, line 392). A missing or stale token goes on as `None`. |
-| `DeliverPrimary` (forward) | QD | `packages/qd-cli/qd_cli/uplink.py:501` | `socket_request` | `"local_hold_token": hold_token,` | Puts the token beside the signed envelope, outside the signed bytes, in the request to the fleet's `s.sock`. |
-| `DeliverPrimary` (token never uploaded) | QD | `packages/qd-cli/qd_cli/uplink.py:278` | `load_snapshot` | `carries a hold token and is never uploaded` | A snapshot that names or holds a token is not sent to qd-web. |
+| `DeliverPrimary` (stream client) | QD | `packages/qd-cli/qd_cli/uplink.py:1054` | `HttpUplinkServer.open_commands` | `parts = urllib.parse.urlsplit(f"{self.base_url}/bot/fleet/commands")` | The uplink holds the SSE stream open. `SseStream` (line 1014) yields each frame and `Uplink.drain` hands it to `Uplink.handle` (line 940). |
+| `DeliverPrimary` (verify) | QD | `packages/qd-cli/qd_cli/uplink.py:513` | `verify_command` | `if not command_verify.signature_hex_valid(pinned.alg, signature) or not command_verify.verify_signature(` | Checks the signature with the algorithm of the pinned key, the RFC 10073 composite or Ed25519, before anything reaches the socket. A frame for another machine is refused (line 521). |
+| `DeliverPrimary` (token attach) | QD | `packages/qd-cli/qd_cli/uplink.py:821` | `Uplink.card_resolve` | `return self.settle(fleet, command, read_hold_token(fleet.root, command.payload), note)` | Reads the token for this card, rev and offer from `projection/hold-tokens.json` (`read_hold_token`, line 392). A missing or stale token goes on as `None`. |
+| `DeliverPrimary` (forward) | QD | `packages/qd-cli/qd_cli/uplink.py:568` | `socket_request` | `"local_hold_token": hold_token,` | Puts the token beside the signed envelope, outside the signed bytes, in the request to the fleet's `s.sock`. |
+| `DeliverPrimary` (token never uploaded) | QD | `packages/qd-cli/qd_cli/uplink.py:282` | `load_snapshot` | `carries a hold token and is never uploaded` | A snapshot that names or holds a token is not sent to qd-web. |
 | `TryLocal` (peer class) | SF | `sfleet/writer.py:323` | `_stamp_actor` | `def _stamp_actor(` | Classifies the caller from kernel facts. |
 | `TryLocal` (peer class) | SF | `sfleet/writer.py:1172` | `_serve_locked` | `actor = _stamp_actor(conn, pins, actor_config, _peer_pid(peer))` | Runs at socket accept. |
 | `TryLocal` (peer class) | SF | `sfleet/writer.py:132` | `_peer_pid` | `def _peer_pid(` | Reads the peer pid. |
@@ -671,11 +671,11 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `Fence` (reconnect) | QD | `apps/server/qd-web/v2_store.py:1062` | `_due_fences` | `"UPDATE pending_commands SET fence_dispatched_at = ?` | Marks the fence dispatched. |
 | `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:500` | `fence` | `def fence(transport` | Sends an unsigned `card_resolve_fence`. |
 | `Fence` (local twin) | QD | `apps/server/qd-local/fleetbridge.py:497` | `command` | `return fence(transport, fleet_dir, str(request["request_key"]))` | A dead socket falls back to a fence. |
-| `Fence` (uplink, from the stream) | QD | `packages/qd-cli/qd_cli/uplink.py:923` | `HANDLERS` | `FENCE: Uplink.forward,` | A fence frame is verified like any command and forwarded with no token and no note. |
-| `Fence` (uplink, from the snapshot ACK) | QD | `packages/qd-cli/qd_cli/uplink.py:649` | `Uplink.adopt_fences` | `command = verify_command(raw, self.keys, self.config.machine_uid)` | Each fence the ACK lists is verified, checked to be a fence for that fleet's ledger (line 650) and queued. |
-| `Fence` (uplink, void only) | QD | `packages/qd-cli/qd_cli/uplink.py:465` | `verify_command` | `raise CommandRejectedError("fence_not_void_only")` | A fence that is not `void_if_absent` is refused. |
-| `Fence` (uplink, request) | QD | `packages/qd-cli/qd_cli/uplink.py:483` | `socket_request` | `"op": FENCE,` | Sends `card_resolve_fence` with the signed envelope to the fleet socket. |
-| `Fence` (uplink, retry) | QD | `packages/qd-cli/qd_cli/uplink.py:787` | `Uplink.execute` | `self.keep_fence(fleet, command)` | A fence the socket did not take stays in `Fleet.fences`. `Uplink.push` tries it again with backoff through `push_fences` (line 694). |
+| `Fence` (uplink, from the stream) | QD | `packages/qd-cli/qd_cli/uplink.py:990` | `HANDLERS` | `FENCE: Uplink.forward,` | A fence frame is verified like any command and forwarded with no token and no note. |
+| `Fence` (uplink, from the snapshot ACK) | QD | `packages/qd-cli/qd_cli/uplink.py:716` | `Uplink.adopt_fences` | `command = verify_command(raw, self.keys, self.config.machine_uid)` | Each fence the ACK lists is verified, checked to be a fence for that fleet's ledger (line 717) and queued. |
+| `Fence` (uplink, void only) | QD | `packages/qd-cli/qd_cli/uplink.py:532` | `verify_command` | `raise CommandRejectedError("fence_not_void_only")` | A fence that is not `void_if_absent` is refused. |
+| `Fence` (uplink, request) | QD | `packages/qd-cli/qd_cli/uplink.py:550` | `socket_request` | `"op": FENCE,` | Sends `card_resolve_fence` with the signed envelope to the fleet socket. |
+| `Fence` (uplink, retry) | QD | `packages/qd-cli/qd_cli/uplink.py:854` | `Uplink.execute` | `self.keep_fence(fleet, command)` | A fence the socket did not take stays in `Fleet.fences`. `Uplink.push` tries it again with backoff through `push_fences` (line 761). |
 | `RecordAnswer` | QD | `apps/server/qd-web/bot_routes.py:195` | `BotRoutes._answer` | `def _answer(self, credential` | Route `POST /bot/fleet/answer-receipt`. |
 | `RecordAnswer` | QD | `apps/server/qd-web/bot_routes.py:200` | `_answer` | `receipt = self.store.record_receipt(machine_uid, document)` | Hands the receipt to the store. |
 | `RecordAnswer` | QD | `apps/server/qd-web/v2_store.py:1632` | `V2Store.record_receipt` | `def record_receipt(` | Validates and settles. |
@@ -703,9 +703,9 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `EveryInFlightCommandEventuallySettles` | QD | `apps/server/qd-web/bot_routes.py:383` | `BotRoutes.sweep` | `def sweep(self)` | Expiry fences go out each sweep. |
 | `EveryInFlightCommandEventuallySettles` | QD | `apps/server/qd-web/v2_http.py:422` | `Hosted._run` | `while not self._stop.wait(SWEEP_SECONDS):` | Sweeps once a second. |
 | `EveryInFlightCommandEventuallySettles` | QD | `apps/server/qd-web/v2_http.py:35` | `SWEEP_SECONDS` | `SWEEP_SECONDS = 1.0` | Sweep period. |
-| `EveryInFlightCommandEventuallySettles` | QD | `packages/qd-cli/qd_cli/uplink.py:748` | `Uplink.settle` | `self.server.post_answer_receipt(receipt)` | The settling side. A delivered command is answered once. A fence the socket did not take is tried again until it settles (line 727). |
+| `EveryInFlightCommandEventuallySettles` | QD | `packages/qd-cli/qd_cli/uplink.py:815` | `Uplink.settle` | `self.server.post_answer_receipt(receipt)` | The settling side. A delivered command is answered once. A fence the socket did not take is tried again until it settles (line 794). |
 | `WF_vars(Tick)` / `WF_vars(Fence(TRUE))` / `SF_vars(RecordAnswer)` | QD | `apps/server/qd-web/v2_http.py:422` | `Hosted._run` | `self._stop.wait(SWEEP_SECONDS)` | qd-web's only retry loop is the 1 s sweep. |
-| `WF_vars(Fence(TRUE))` (uplink) | QD | `packages/qd-cli/qd_cli/uplink.py:727` | `Uplink.push` | `if fleet.fences and not fleet.settling and self.clock() >= fleet.retry_at:` | The uplink's retry loop: each 1 s tick tries the kept fences again once their backoff has passed. |
+| `WF_vars(Fence(TRUE))` (uplink) | QD | `packages/qd-cli/qd_cli/uplink.py:794` | `Uplink.push` | `if fleet.fences and not fleet.settling and self.clock() >= fleet.retry_at:` | The uplink's retry loop: each 1 s tick tries the kept fences again once their backoff has passed. |
 
 ### 11.3 Fairness and scope
 
@@ -721,7 +721,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
   fairness is imposed on reconnect, click, primary delivery or link failure.
 - One Hosted key and one local key contend over one `one_way` card across two revisions. Signature
   successes are symbolic and bound to their modeled operation and bytes. This is not a proof of
-  Ed25519, of OS isolation or against a hostile process of the same UID.
+  the signature algorithms, of OS isolation or against a hostile process of the same UID.
 - Rank edits, proof media and loss of the durable database are outside this model. Terminal states
   and physical inactivity may stutter; the temporal property, not TLC deadlock checking, tests the
   progress duty of a pending command.
@@ -763,13 +763,13 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `links` (nonce note) | QD | `apps/server/qd-web/v2_store.py:921` | `_note_session` | `def _note_session(` | Stores the nonce and session start. |
 | `links` (restart) | QD | `apps/server/qd-web/v2_http.py:208` | `Hosted.__init__` | `self.store.reset_streams()` | A process restart closes all streams. |
 | `links` (timing) | QD | `apps/server/qd-web/v2_store.py:43` | `STALE_AFTER` | `STALE_AFTER = 45` | Stale after 45 s. Offline after 180 s (line 44). |
-| `links` (nonce rotation client) | QD | `packages/qd-cli/qd_cli/uplink.py:596` | `Uplink.rotate` | `self.session_nonce = self.nonce()` | A fresh nonce at each session start (line 876) and after a rewound snapshot (line 642). |
-| `links` (heartbeat client) | QD | `packages/qd-cli/qd_cli/uplink.py:675` | `Uplink.heartbeat_due` | `return self.monotonic() - fleet.pushed_at >= self.config.heartbeat_seconds` | An unchanged snapshot is posted again every 25 s (`HEARTBEAT_SECONDS`, line 108), inside the 45 s stale limit. |
+| `links` (nonce rotation client) | QD | `packages/qd-cli/qd_cli/uplink.py:663` | `Uplink.rotate` | `self.session_nonce = self.nonce()` | A fresh nonce at each session start (line 943) and after a rewound snapshot (line 709). |
+| `links` (heartbeat client) | QD | `packages/qd-cli/qd_cli/uplink.py:742` | `Uplink.heartbeat_due` | `return self.monotonic() - fleet.pushed_at >= self.config.heartbeat_seconds` | An unchanged snapshot is posted again every 25 s (`HEARTBEAT_SECONDS`, line 108), inside the 45 s stale limit. |
 | `pendingFences` | QD | `apps/server/qd-web/v2_store.py:1172` | `_ledger_facts` | `fence_dispatched_at IS NOT NULL` | Derived: a fence was sent and its pending row still exists. |
 | `pendingFences` (returned) | QD | `apps/server/qd-web/v2_store.py:306` | `Ingest.acknowledgement` | `"fences": list(self.fences),` | The snapshot ACK carries them. |
 | `pendingFences` (settles) | SF | `sfleet/db.py:1279` | `_run_receipt_command` | `outcome, detail = "voided"` | The writer settles only its own ledger. |
-| `resend` | QD | `packages/qd-cli/qd_cli/uplink.py:682` | `Uplink.push_snapshot` | `if fleet.pushed == current and not self.heartbeat_due(fleet):` | No stored set. A fleet owes its snapshot while the latest one differs from `Fleet.pushed` or the heartbeat is due. A refused push backs off (`Fleet.defer`, line 184) and is tried again. |
-| `resend` (cleared by rotation) | QD | `packages/qd-cli/qd_cli/uplink.py:599` | `Uplink.rotate` | `fleet.pushed = None` | A new nonce forgets what was sent, so every fleet offers its snapshot again. |
+| `resend` | QD | `packages/qd-cli/qd_cli/uplink.py:749` | `Uplink.push_snapshot` | `if fleet.pushed == current and not self.heartbeat_due(fleet):` | No stored set. A fleet owes its snapshot while the latest one differs from `Fleet.pushed` or the heartbeat is due. A refused push backs off (`Fleet.defer`, line 184) and is tried again. |
+| `resend` (cleared by rotation) | QD | `packages/qd-cli/qd_cli/uplink.py:666` | `Uplink.rotate` | `fleet.pushed = None` | A new nonce forgets what was sent, so every fleet offers its snapshot again. |
 | `handoff` | SF | `sfleet/ops.py:2218` | `mark_source_moved` | `def mark_source_moved(` | Marks the source ledger moved. |
 | `handoff` (next epoch) | SF | `sfleet/ops.py:2228` | `mark_source_moved` | `"epoch": old_epoch + 1,` | `moved_to.epoch` is the local epoch plus 1. |
 | `handoff` (next epoch) | SF | `sfleet/ops.py:2222` | `mark_source_moved` | `old_epoch = db.ledger_epoch(conn)` | Local epoch, not QD's highest seen. |
@@ -827,9 +827,9 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `Receive` (lag repair) | QD | `apps/server/qd-web/v2_store.py:1018` | `ingest_snapshot` | `decision.outcome == "refresh" and self._installed(ledger_id) != (machine_uid, epoch, seq, digest)` | An equal stamp reinstalls if the installed row is absent, different, or from another machine. |
 | `Receive` (unsupported format) | QD | `apps/server/qd-web/v2_store.py:930` | `_flag_unsupported` | `def _flag_unsupported(` | Foreign sender becomes a claimer. The owner gets `mismatch(unsupported_format)`. |
 | `Receive` (broken variant) | QD | `apps/server/qd-web/v2_store.py:440` | `ingest_decision` | `if binding.machine_uid != machine_uid:` | The planted bug has no code. It would be the lower-position check (line 451) running before this owner check. The order here is correct. |
-| `OfferMatching` | QD | `packages/qd-cli/qd_cli/uplink.py:685` | `Uplink.push_snapshot` | `ack = self.server.post_snapshot(self.session_nonce, document)` | Offers the latest `fleet/1` bytes with the session nonce. |
-| `OfferMatching` (sender) | QD | `packages/qd-cli/qd_cli/uplink.py:1019` | `HttpUplinkServer.post_snapshot` | `self._post_json("/bot/fleet/snapshot", body)` | `POST /bot/fleet/snapshot`. A `claimed_twice` or `mismatch` answer is a refusal (line 1024). |
-| `OfferMatching` (latest bytes) | QD | `packages/qd-cli/qd_cli/uplink.py:284` | `load_snapshot` | `if digest != snapshot_digest(document):` | Only a `fleet/1` file that matches its own digest is offered. |
+| `OfferMatching` | QD | `packages/qd-cli/qd_cli/uplink.py:752` | `Uplink.push_snapshot` | `ack = self.server.post_snapshot(self.session_nonce, document)` | Offers the latest `fleet/1` bytes with the session nonce. |
+| `OfferMatching` (sender) | QD | `packages/qd-cli/qd_cli/uplink.py:1086` | `HttpUplinkServer.post_snapshot` | `self._post_json("/bot/fleet/snapshot", body)` | `POST /bot/fleet/snapshot`. A `claimed_twice` or `mismatch` answer is a refusal (line 1091). |
+| `OfferMatching` (latest bytes) | QD | `packages/qd-cli/qd_cli/uplink.py:288` | `load_snapshot` | `if digest != snapshot_digest(document):` | Only a `fleet/1` file that matches its own digest is offered. |
 | `OfferMatching` (SF latest bytes) | SF | `sfleet/writer.py:1108` | `_serve_locked` | `projection.publish(conn, locations["root"], fleet, cfg, writer_up=writer_up)` | The writer keeps the latest bytes current. |
 | `InstallMatching` | QD | `apps/server/qd-web/v2_store.py:1000` | `ingest_snapshot` | `elif decision.outcome == "refresh":` | Equal-stamp acceptance. |
 | `InstallMatching` | QD | `apps/server/qd-web/v2_store.py:1018` | `ingest_snapshot` | `self._installed(ledger_id) != (machine_uid, epoch, seq, digest)` | Reinstall for that ledger only. |
@@ -848,8 +848,8 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/v2_store.py:816` | `stream_opened` | `def stream_opened(self, machine_uid` | Stream opens at once, with no wait on any snapshot. |
 | `ChangeLink` / `UpdateLink` | QD | `apps/server/qd-web/bot_routes.py:379` | `BotRoutes.commands` | `opened=lambda: store.stream_opened(machine_uid),` | Binds the stream hooks. |
 | `ChangeLink` / `UpdateLink` (nonce) | QD | `apps/server/qd-web/v2_store.py:983` | `ingest_snapshot` | `self._note_session(state, machine_uid, session_nonce, now)` | Records the nonce on each snapshot. |
-| `ChangeLink` / `UpdateLink` (nonce rotation) | QD | `packages/qd-cli/qd_cli/uplink.py:876` | `Uplink.session` | `self.rotate()` | Each new stream session starts with a new nonce. |
-| `ChangeLink` / `UpdateLink` (reconnect) | QD | `packages/qd-cli/qd_cli/uplink.py:898` | `Uplink.run` | `self.rest(stop, self.backoff)` | A lost link ends the session. The uplink waits 1 s to 60 s and opens a new one. |
+| `ChangeLink` / `UpdateLink` (nonce rotation) | QD | `packages/qd-cli/qd_cli/uplink.py:943` | `Uplink.session` | `self.rotate()` | Each new stream session starts with a new nonce. |
+| `ChangeLink` / `UpdateLink` (reconnect) | QD | `packages/qd-cli/qd_cli/uplink.py:965` | `Uplink.run` | `self.rest(stop, self.backoff)` | A lost link ends the session. The uplink waits 1 s to 60 s and opens a new one. |
 | `ExpireRestart` | QD | `apps/server/qd-web/v2_store.py:389` | `restart_grace` | `return lifecycle == "restarting" and grace_until is not None and now < grace_until` | Server time past `grace_until` turns `restarting` into `down`. |
 | `RebuildProjection` | QD | `apps/server/qd-web/v2_store.py:692` | `V2Store.drop_projection` | `def drop_projection(self)` | Deletes `projection.db` and recreates it empty. Only tests call it. |
 | `RebuildProjection` | QD | `apps/server/qd-web/v2_store.py:698` | `drop_projection` | `self._projection = _open(self.projection_path, PROJECTION_SCHEMA)` | `state.db` is untouched. |
@@ -900,7 +900,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | `SiblingLedgerIndependence` | QD | `apps/server/qd-web/v2_store.py:1258` | `V2Store.fleets` | `def fleets(self, seat_cards` | Loops ledgers independently. |
 | `SiblingLedgerIndependence` | QD | `apps/server/qd-web/v2_store.py:1172` | `_ledger_facts` | `WHERE ledger_id = ? AND fence_dispatched_at IS NOT NULL` | Fences are scoped to one ledger. |
 | `HealthyProjectionEventuallyCatchesUp` | QD | `apps/server/qd-web/v2_store.py:1018` | `ingest_snapshot` | `self._installed(ledger_id) != (machine_uid, epoch, seq, digest)` | An equal-stamp snapshot repairs a missing or lagging projection, or one a former owner installed. |
-| `Fairness` (`WF` on Offer and Install) | none | none | none | none | No code. Offer is the uplink's 1 s tick (`Uplink.push`, `packages/qd-cli/qd_cli/uplink.py:723`). Install runs when a snapshot arrives. |
+| `Fairness` (`WF` on Offer and Install) | none | none | none | none | No code. Offer is the uplink's 1 s tick (`Uplink.push`, `packages/qd-cli/qd_cli/uplink.py:790`). Install runs when a snapshot arrives. |
 | `LedgerState(l)` | QD | `apps/server/qd-web/v2_store.py:404` | `ledger_state` | `def ledger_state(` | The model's `LedgerState`. |
 | `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:415` | `ledger_state` | `if claimed_twice:` | 1. `claimed_twice`. |
 | `LedgerState(l)` precedence | QD | `apps/server/qd-web/v2_store.py:417` | `ledger_state` | `if mismatch:` | 2. `mismatch`. |
@@ -948,7 +948,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 | Item | What was searched | Result |
 | --- | --- | --- |
 | Replay of a primary the stream missed | `v2_live.py:107` drops a command when no stream is open. `packages/qd-cli/qd_cli/uplink.py` asks for no replay: `Uplink.handle` (`:793`) takes only what the stream sends. | ABSENT on both sides. The command stays `unknown` until its fence settles it. |
-| A durable uplink queue | `Fleet.pushed` and `Fleet.fences` are fields in memory (`packages/qd-cli/qd_cli/uplink.py:175`, `:177`). | ABSENT. A restart opens a new session: every snapshot goes out again and qd-web returns the due fences (`v2_store.py:1059`). |
+| A durable uplink queue | `Fleet.pushed` and `Fleet.fences` are fields in memory (`packages/qd-cli/qd_cli/uplink.py:179`, `:177`). | ABSENT. A restart opens a new session: every snapshot goes out again and qd-web returns the due fences (`v2_store.py:1059`). |
 | `qd-local` "registered daemon" | `grep bridge_register|bridge_pid|whoami` over QD: none. `bridge_register` is SF `sfleet/writer.py:1195`. `qd-local/seatsock.py:142` `_register` is chat seat registration. | ABSENT. |
 | `require_human_confirmation` in `qd-local` | `grep require_human_confirmation|human_tty` over `apps/server`: none. | ABSENT in QD. It is SF `sfleet/ops.py:284`. |
 | `CompleteHandoff` as "confirm final `moved_to`, rotate successor nonce" | `grep moved_to` in `apps/server/qd-web`: only `v2_store.py:68` (`SNAPSHOT_KEYS`) and test support. `moved_to` is never read. | ABSENT. The nearest code is the owner-change in `fence_machine` (`v2_store.py:862`). |
@@ -963,7 +963,7 @@ The `.tla` and `.cfg` files carry no comments by repo rule. These notes replace 
 
 - `HoldTokensAndOffline`: `pending.mintedFrom`, `voidedFences`, `applyCount`, `auditFailures`, and `Tick` and `now` as a bounded clock. Also the observer `ObserveResolve`, the `Offer`/`Token` abstractions, and `Unknown` as a derived predicate.
 - `CrossMachineLedger`: `incidents`, `bindingHistory`, `receiptHistory`, `DurableView`. `Digest` and `Stamp` are symbolic stand-ins for the canonical digest at `v2_store.py:320`. The `Healthy` and `CaughtUp` predicates are derived in `_ledger_facts`, with no variable of their own.
-- Fairness clauses (`WF_vars`, `SF_vars`) have no code. The nearest are the 1 s sweep at `v2_http.py:422` and the uplink's 1 s tick at `packages/qd-cli/qd_cli/uplink.py:723`.
+- Fairness clauses (`WF_vars`, `SF_vars`) have no code. The nearest are the 1 s sweep at `v2_http.py:422` and the uplink's 1 s tick at `packages/qd-cli/qd_cli/uplink.py:790`.
 
 ## 14. Where the code differs from the models
 

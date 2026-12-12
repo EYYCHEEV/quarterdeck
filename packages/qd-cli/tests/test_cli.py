@@ -24,6 +24,7 @@ from qd_cli.procinfo import process_start_time, system_table
 HOOK_BUDGET_S = 0.2
 NETWORK_MODULES = ("socket", "ssl", "http.client", "urllib.request", "asyncio")
 HOOK_EVENTS = ("SessionStart", "PreInvocation", "PostInvocation", "Stop")
+LOADER_PATHS = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
 
 
 class CliCase(unittest.TestCase):
@@ -41,6 +42,7 @@ class CliCase(unittest.TestCase):
             "QD_SEAT_DIR": str(self.seat_dir),
             "QD_OWNER_PID": str(os.getpid()),
             "QD_OWNER_START": start,
+            **{name: os.environ[name] for name in LOADER_PATHS if name in os.environ},
         }
         self.children: list[subprocess.Popen[str]] = []
         self.addCleanup(self.reap)
@@ -151,6 +153,15 @@ class SeatCommandsTest(CliCase):
         tampered = self.qd("contracts", "verify", "--dir", str(copy))
         self.assertEqual(tampered.returncode, 1)
         self.assertIn("seat-notice-1.json", tampered.stdout)
+
+    def test_the_seat_env_forwards_a_loader_path_only_when_one_is_set(self) -> None:
+        for name in LOADER_PATHS:
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: "/pinned/openssl/lib"}):
+                self.setUp()
+                self.assertEqual(self.env[name], "/pinned/openssl/lib")
+                del os.environ[name]
+                self.setUp()
+                self.assertNotIn(name, self.env)
 
     def test_the_launcher_never_writes_bytecode_into_the_checkout(self) -> None:
         copy = self.tmp / "package"

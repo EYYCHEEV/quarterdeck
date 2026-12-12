@@ -34,7 +34,6 @@ from comp2_uplink_support import (
     Signer,
     card_of,
     digested,
-    encode_point,
     fleet_document,
     ledger_reply,
     promptly,
@@ -46,10 +45,12 @@ from comp2_uplink_support import (
     write_atomic,
     write_fleet,
     write_hold_token,
+    write_pin,
     writer_problem,
 )
 
-from qd_cli import cli, ed25519, sockline, uplink
+from qd_cli import cli, command_verify, sockline, uplink
+from qd_cli.command_verify import ALG_ED25519, KEY_FILE_FORMAT
 from qd_cli.contracts import canonical_json, default_contracts_dir
 from qd_cli.fsutil import sha256_hex
 from qd_cli.httpwire import Secret
@@ -101,6 +102,7 @@ RFC_8032_VECTORS = (
 )
 HOLD = "hold-7f3a"
 TOKEN = "machine-token-for-tests"
+ED25519_BASE = "5866666666666666666666666666666666666666666666666666666666666666"
 LOW_ORDER_POINTS = (
     "0100000000000000000000000000000000000000000000000000000000000000",
     "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
@@ -147,12 +149,16 @@ def writer(request: dict[str, object]) -> dict[str, object]:
     return ledger_reply("applied", request)
 
 
+def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
+    return command_verify.verify_signature(ALG_ED25519, public, message, signature)
+
+
 class Ed25519Test(unittest.TestCase):
     def test_rfc_8032_golden_vectors_verify(self) -> None:
         for public_hex, message_hex, signature_hex in RFC_8032_VECTORS:
             with self.subTest(message=message_hex):
                 public, message = bytes.fromhex(public_hex), bytes.fromhex(message_hex)
-                self.assertTrue(ed25519.verify(public, message, bytes.fromhex(signature_hex)))
+                self.assertTrue(ed25519_verify(public, message, bytes.fromhex(signature_hex)))
 
     def test_a_tampered_signature_message_or_key_is_rejected(self) -> None:
         for public_hex, message_hex, signature_hex in RFC_8032_VECTORS:
@@ -160,35 +166,39 @@ class Ed25519Test(unittest.TestCase):
             signature = bytes.fromhex(signature_hex)
             with self.subTest(message=message_hex):
                 for index in (0, 31, 32, 63):
-                    self.assertFalse(ed25519.verify(public, message, flipped(signature, index)))
-                self.assertFalse(ed25519.verify(public, message + b"\x00", signature))
-                self.assertFalse(ed25519.verify(flipped(public), message, signature))
+                    self.assertFalse(ed25519_verify(public, message, flipped(signature, index)))
+                self.assertFalse(ed25519_verify(public, message + b"\x00", signature))
+                self.assertFalse(ed25519_verify(flipped(public), message, signature))
 
     def test_malformed_and_non_canonical_inputs_are_rejected(self) -> None:
         public, signature = (bytes.fromhex(RFC_8032_VECTORS[0][index]) for index in (0, 2))
-        response = int.from_bytes(signature[32:], "little") + ed25519.GROUP_ORDER
-        self.assertFalse(ed25519.verify(public, b"", signature[:32] + response.to_bytes(32, "little")))
-        self.assertFalse(ed25519.verify(public, b"", signature[:63]))
-        self.assertFalse(ed25519.verify(public, b"", signature + b"\x00"))
-        self.assertFalse(ed25519.verify(public[:31], b"", signature))
-        self.assertFalse(ed25519.verify(public + b"\x00", b"", signature))
-        self.assertFalse(ed25519.verify(b"\xff" * 32, b"", signature))
-        self.assertFalse(ed25519.verify(public, b"", b"\xff" * 32 + signature[32:]))
+        response = int.from_bytes(signature[32:], "little") + command_verify.GROUP_ORDER
+        self.assertFalse(ed25519_verify(public, b"", signature[:32] + response.to_bytes(32, "little")))
+        self.assertFalse(ed25519_verify(public, b"", signature[:63]))
+        self.assertFalse(ed25519_verify(public, b"", signature + b"\x00"))
+        self.assertFalse(ed25519_verify(public[:31], b"", signature))
+        self.assertFalse(ed25519_verify(public + b"\x00", b"", signature))
+        self.assertFalse(ed25519_verify(b"\xff" * 32, b"", signature))
+        self.assertFalse(ed25519_verify(public, b"", b"\xff" * 32 + signature[32:]))
 
-    def test_the_test_signer_agrees_with_the_verifier(self) -> None:
-        signer = Signer()
-        signature = signer.sign(b"canonical header")
-        self.assertTrue(ed25519.verify(signer.public, b"canonical header", signature))
-        self.assertFalse(ed25519.verify(signer.public, b"canonical headeR", signature))
-        self.assertFalse(ed25519.verify(Signer(b"another signer").public, b"canonical header", signature))
+    def test_the_test_signer_agrees_with_the_verifier_for_each_algorithm(self) -> None:
+        for alg in (command_verify.ALG_COMPOSITE, ALG_ED25519):
+            with self.subTest(alg=alg):
+                signer = Signer(alg=alg)
+                signature = signer.sign(b"canonical header")
+                other = Signer(b"another signer", alg).public
+                self.assertTrue(command_verify.verify_signature(alg, signer.public, b"canonical header", signature))
+                self.assertFalse(command_verify.verify_signature(alg, signer.public, b"canonical headeR", signature))
+                self.assertFalse(command_verify.verify_signature(alg, other, b"canonical header", signature))
 
     def test_a_low_order_public_key_is_never_trusted(self) -> None:
-        forged = encode_point(ed25519.BASE) + (1).to_bytes(32, "little")
+        forged = bytes.fromhex(ED25519_BASE) + (1).to_bytes(32, "little")
         for encoded in LOW_ORDER_POINTS:
             with self.subTest(public=encoded):
                 public = bytes.fromhex(encoded)
-                accepted = [number for number in range(64) if ed25519.verify(public, bytes([number]), forged)]
+                accepted = [number for number in range(64) if ed25519_verify(public, bytes([number]), forged)]
                 self.assertEqual(accepted, [])
+                self.assertFalse(command_verify.validate_public_key(ALG_ED25519, public))
 
 
 class UplinkCase(unittest.TestCase):
@@ -599,48 +609,78 @@ class KeyRingTest(unittest.TestCase):
         self.pinned.write_text(text, encoding="ascii")
         self.pinned.chmod(0o444)
 
+    def document(self, **changes: object) -> str:
+        return canonical_json({"format": KEY_FILE_FORMAT, **self.signer.entry(), **changes})
+
+    def assert_pinned(self) -> None:
+        pinned = self.keys.pinned_key(KEY_ID)
+        assert pinned is not None
+        self.assertEqual((pinned.key_id, pinned.alg, pinned.public_key), (KEY_ID, self.signer.alg, self.signer.public))
+
     def test_a_pinned_key_is_read_by_its_key_id(self) -> None:
-        self.assertEqual(self.keys.public_key(KEY_ID), self.signer.public)
-        self.assertIsNone(self.keys.public_key("qd-web-test-9"))
-        self.assertIsNone(KeyRing(self.tmp / "absent").public_key(KEY_ID))
+        self.assert_pinned()
+        self.assertIsNone(self.keys.pinned_key("qd-web-test-9"))
+        self.assertIsNone(KeyRing(self.tmp / "absent").pinned_key(KEY_ID))
 
     def test_a_public_key_file_that_is_not_0444_is_not_trusted(self) -> None:
         for mode in (0o644, 0o600, 0o664, 0o400, 0o440, 0o445, 0o555):
             with self.subTest(mode=oct(mode)):
                 self.pinned.chmod(mode)
-                self.assertIsNone(self.keys.public_key(KEY_ID))
+                self.assertIsNone(self.keys.pinned_key(KEY_ID))
         self.pinned.chmod(0o444)
-        self.assertEqual(self.keys.public_key(KEY_ID), self.signer.public)
+        self.assert_pinned()
 
-    def test_a_symlinked_key_file_is_not_trusted(self) -> None:
+    def test_a_symlinked_or_hard_linked_key_file_is_not_trusted(self) -> None:
+        os.link(self.pinned, self.keys_dir / "second-name")
+        self.assertIsNone(self.keys.pinned_key(KEY_ID))
+        (self.keys_dir / "second-name").unlink()
+        self.assert_pinned()
         real = self.keys_dir / "elsewhere"
         self.pinned.rename(real)
         self.pinned.symlink_to(real)
-        self.assertIsNone(self.keys.public_key(KEY_ID))
+        self.assertIsNone(self.keys.pinned_key(KEY_ID))
 
-    def test_a_key_file_that_is_not_one_32_byte_hex_key_is_not_trusted(self) -> None:
+    def test_a_key_file_that_is_not_one_command_key_document_is_not_trusted(self) -> None:
         good = self.signer.public.hex()
-        for text in ("not hex\n", "", good[:-2] + "\n", good + "00\n", f"{good}\n{good}\n", good[:-1] + "g\n"):
-            with self.subTest(text=text):
+        malformed = (
+            "not json\n",
+            "",
+            good + "\n",
+            self.document(format="command-key/1"),
+            self.document(key_id="qd-web-test-9"),
+            self.document(alg=ALG_ED25519),
+            self.document(alg="rsa"),
+            self.document(public_key=good[:-2]),
+            self.document(public_key=good + "00"),
+            self.document(public_key=good.upper()),
+            self.document(public_key=good[:-1] + "g"),
+            self.document(public_key=flipped(self.signer.public, len(self.signer.public) - 1).hex()),
+            self.document(note="extra"),
+            canonical_json(self.signer.entry()),
+            canonical_json([self.document()]),
+            self.document() + " " * uplink.KEY_FILE_BYTES,
+        )
+        for text in malformed:
+            with self.subTest(text=text[:60]):
                 self.repin(text)
-                self.assertIsNone(self.keys.public_key(KEY_ID))
-        self.repin(f"  {good}\n\n")
-        self.assertEqual(self.keys.public_key(KEY_ID), self.signer.public)
+                self.assertIsNone(self.keys.pinned_key(KEY_ID))
+        self.repin(f"  {self.document()}\n\n")
+        self.assert_pinned()
 
     def test_a_keys_directory_that_others_can_write_or_own_is_not_trusted(self) -> None:
         for mode in (0o775, 0o757, 0o777, 0o722):
             with self.subTest(mode=oct(mode)):
                 self.keys_dir.chmod(mode)
-                self.assertIsNone(self.keys.public_key(KEY_ID))
+                self.assertIsNone(self.keys.pinned_key(KEY_ID))
         self.keys_dir.chmod(0o755)
         with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
-            self.assertIsNone(self.keys.public_key(KEY_ID))
+            self.assertIsNone(self.keys.pinned_key(KEY_ID))
         self.keys_dir.chmod(0o700)
-        self.assertEqual(self.keys.public_key(KEY_ID), self.signer.public)
+        self.assert_pinned()
 
     def test_a_key_id_never_reaches_outside_the_keys_directory(self) -> None:
         outside = self.tmp / "outside.pub"
-        outside.write_text(self.signer.public.hex() + "\n", encoding="ascii")
+        shutil.copy(self.pinned, outside)
         outside.chmod(0o444)
         nested = self.keys_dir / "nested"
         nested.mkdir()
@@ -648,12 +688,12 @@ class KeyRingTest(unittest.TestCase):
         (nested / "inner.pub").chmod(0o444)
         for key_id in ("../outside", "nested/inner", str(self.tmp / "outside"), "", ".", "..", None, 7, [KEY_ID]):
             with self.subTest(key_id=key_id):
-                self.assertIsNone(self.keys.public_key(key_id))
+                self.assertIsNone(self.keys.pinned_key(key_id))
 
     def test_a_fifo_in_place_of_the_public_key_never_blocks(self) -> None:
         self.pinned.unlink()
         os.mkfifo(self.pinned, 0o444)
-        self.assertIsNone(promptly(lambda: self.keys.public_key(KEY_ID)))
+        self.assertIsNone(promptly(lambda: self.keys.pinned_key(KEY_ID)))
 
 
 class VerificationTest(UplinkCase):
@@ -687,9 +727,9 @@ class VerificationTest(UplinkCase):
         assert isinstance(signed, dict)
         keys_dir = self.tmp / "contract-keys"
         keys_dir.mkdir(mode=0o755)
-        pinned = keys_dir / f"{signed['header']['key_id']}.pub"
-        pinned.write_text(f"{signed['public_key_hex']}\n", encoding="ascii")
-        pinned.chmod(0o444)
+        key_id = str(signed["header"]["key_id"])
+        entry = {"alg": signed["alg"], "key_id": key_id, "public_key": signed["public_key_hex"]}
+        write_pin(keys_dir / f"{key_id}.pub", {"format": KEY_FILE_FORMAT, **entry})
         envelope = {name: signed[name] for name in ("header", "payload", "signature_hex")}
         command = verify_command(envelope, KeyRing(keys_dir), "machine-host-a")
         self.assertEqual(
@@ -915,10 +955,9 @@ class CardResolveTest(UplinkCase):
         assert isinstance(request, dict)
         ledger_id = str(request["ledger_id"])
         write_fleet(self.fleets_root, "gold", fleet_document(ledger_id, fleet="gold"))
-        pinned = self.keys_dir / f"{signed['header']['key_id']}.pub"
-        pinned.chmod(0o644)
-        pinned.write_text(f"{signed['public_key_hex']}\n", encoding="ascii")
-        pinned.chmod(0o444)
+        key_id = str(signed["header"]["key_id"])
+        entry = {"alg": signed["alg"], "key_id": key_id, "public_key": signed["public_key_hex"]}
+        write_pin(self.keys_dir / f"{key_id}.pub", {"format": KEY_FILE_FORMAT, **entry})
         self.step()
         envelope = {name: signed[name] for name in ("header", "payload", "signature_hex")}
         self.assertEqual(self.uplink.handle({"command": envelope, "note": ""}), "applied")

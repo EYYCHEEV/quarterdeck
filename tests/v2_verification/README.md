@@ -129,7 +129,7 @@ What is real and what stands in:
 |---|---|---|
 | Home | The real `qd-local serve` process with its own store, session and `seat.sock` | The real `qd-web`, put together by `deploy/server_lane.assemble_qd_web` and served by its own `PrivateServer` |
 | App | The built app, served by the home | The built app, served by the home |
-| Fleet | Two real sfleet writers, `main` and `side`, started with `sfleet up --no-herdr` | The same, with the home's Ed25519 command key pinned |
+| Fleet | Two real sfleet writers, `main` and `side`, started with `sfleet up --no-herdr` | The same, with the home's composite (ML-DSA-87 with ECDSA P-384) command key pinned |
 | Decisions | `qd-local` calls the fleet socket as the `web` peer | The home signs each command; sfleet checks the signature |
 | Mail | None | The real `CaptainMailbox` over the product's `FakeStalwart` |
 | Sign-in | The real bootstrap and session cookie | A stand-in gate with two sessions, because the real approval gate refuses a plain `http://127.0.0.1` origin |
@@ -265,7 +265,7 @@ The reference app is a stand-in with the real app's routes, test ids and wire ca
 
 ## Limits
 
-- The reference signer uses keyed HMAC-SHA256 where production uses Ed25519. The fuzzer treats a signature as opaque bytes, so forged, stripped and replayed envelopes are tested the same way.
+- The reference signer uses keyed HMAC-SHA256 where production uses the RFC 10073 composite of ML-DSA-87 and ECDSA P-384. The fuzzer treats a signature as opaque bytes, so forged, stripped and replayed envelopes are tested the same way.
 - The reference server and app are a stand-in. Passing against them proves the suite, not a deployment. Only a run against a real target with `real:` or `wire:` proves that target.
 - The oracle judges from public state plus what the control plane shows. A target with no control plane gets fewer local checks.
 
