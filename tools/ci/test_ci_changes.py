@@ -536,7 +536,7 @@ class RepoStaticWorkflowTest(unittest.TestCase):
     def test_the_steps_are_the_pinned_tools_the_static_checks_and_the_qd_cli_tests_in_order(self):
         self.assertEqual([step_value(step, "name") for step in self.steps], [
             "Checkout",
-            "Fetch the pinned uv and gitleaks",
+            "Fetch the pinned uv, gitleaks and OpenSSL",
             "Put the pinned uv and gitleaks first on the path",
             "Static checks",
             "qd-cli unit tests",
@@ -550,28 +550,48 @@ class RepoStaticWorkflowTest(unittest.TestCase):
 
     def test_uv_and_gitleaks_come_from_the_pins_and_their_folders_go_first_on_the_path(self):
         pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
-        self.assertEqual(step_value(self.steps[1], "run"), "python3 tools/ci/fetch-pinned uv gitleaks")
+        self.assertEqual(step_value(self.steps[1], "run"), "python3 tools/ci/fetch-pinned uv gitleaks openssl")
         self.assertEqual(step_value(self.steps[2], "run").split("\n"), [
             'echo "$RUNNER_TEMP/pinned/' + pathlib.PurePosixPath(pins[name]["binary"]).parent.as_posix() + '" >> "$GITHUB_PATH"'
             for name in ("uv", "gitleaks")
         ])
 
-    def test_the_static_step_runs_the_same_line_as_the_commit_hook(self):
-        self.assertEqual(self.lines(self.steps[3]), ["      - name: Static checks", "        run: " + STATIC_COMMAND])
+    def openssl_line(self):
+        pins = json.loads((HERE / "pins.json").read_text(encoding="utf-8"))
+        folder = pathlib.PurePosixPath(pins["openssl"]["binary"]).parent.as_posix()
+        return "          LD_LIBRARY_PATH: ${{ runner.temp }}/pinned/" + folder
+
+    def test_the_static_step_runs_the_same_line_as_the_commit_hook_with_the_pinned_openssl(self):
+        self.assertEqual(self.lines(self.steps[3]), [
+            "      - name: Static checks",
+            "        env:",
+            self.openssl_line(),
+            "        run: " + STATIC_COMMAND,
+        ])
 
     def test_the_qd_cli_tests_fail_and_never_skip_when_a_tool_is_missing(self):
         self.assertEqual(self.lines(self.steps[4]), [
             "      - name: qd-cli unit tests",
             "        env:",
             '          QD_REQUIRE_STATIC_TOOLS: "1"',
+            self.openssl_line(),
             "        run: python3 -B -m unittest discover -s packages/qd-cli/tests -p 'test_*.py' -v",
         ])
         self.assertEqual(self.lines(self.steps[5]), [
             "      - name: qd-cli property tests",
             "        env:",
             '          QD_REQUIRE_HYPOTHESIS: "1"',
+            self.openssl_line(),
             "        run: uvx --with hypothesis==6.170.36 python3 -B -m unittest packages/qd-cli/tests/test_properties.py -v",
         ])
+
+    def test_the_pinned_openssl_is_loaded_by_the_checks_alone_and_never_by_the_whole_job(self):
+        self.assertEqual([step_value(step, "name") for step in self.steps if self.openssl_line() in step["lines"]], [
+            "Static checks",
+            "qd-cli unit tests",
+            "qd-cli property tests",
+        ])
+        self.assertEqual("\n".join(self.block).count("LD_LIBRARY_PATH"), 3)
 
 
 if __name__ == "__main__":

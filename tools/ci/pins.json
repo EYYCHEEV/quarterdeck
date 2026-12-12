@@ -25,6 +25,19 @@
     "version_args": ["--version"],
     "version_output": "Google Chrome for Testing 156.0.8078.80"
   },
+  "openssl": {
+    "version": "3.5.10",
+    "platform": "linux-64",
+    "url": "https://conda.anaconda.org/conda-forge/linux-64/openssl-3.5.10-h781a0a9_0.conda",
+    "format": "conda",
+    "bytes": 3164517,
+    "sha256": "57e4df9df78560e0399ed0c43d13889f9f3196a7d34da00b804dd22477dbf735",
+    "extract_dir": "openssl",
+    "binary": "openssl/lib/libcrypto.so.3",
+    "binary_sha256": "78d4b2dfc77dcd90d25ee91b07d53387d6096911e09963e68ecfab463685f93e",
+    "version_args": null,
+    "version_output": null
+  },
   "gitleaks": {
     "version": "8.30.1",
     "platform": "linux_x64",

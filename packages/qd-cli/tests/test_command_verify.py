@@ -1,5 +1,6 @@
 import ast
 import base64
+import contextlib
 import hashlib
 import json
 import pathlib
@@ -40,6 +41,7 @@ RFC_SIGNATURES = (
     (RFC_CONTEXT, base64.b64decode(command_verify.SELF_TEST_SIGNATURE_WITH_CONTEXT)),
 )
 OLD_OPENSSL = OpenSSLRequiredError("openssl_3_5_required")
+FAKE_LIBCRYPTO = "/fake/libcrypto"
 RFC_8032_PUBLIC = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 RFC_8032_SIGNATURE = bytes.fromhex(
     "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46b"
@@ -407,6 +409,15 @@ class OldOpenSSLTest(unittest.TestCase):
         library.OpenSSL_version_num.return_value = version
         return library
 
+    @contextlib.contextmanager
+    def located_library(self, **opened: Any) -> Iterator[mock.MagicMock]:
+        with (
+            mock.patch.object(command_verify, "dyld_libcrypto", return_value=FAKE_LIBCRYPTO),
+            mock.patch.object(command_verify, "mapped_libcrypto", return_value=FAKE_LIBCRYPTO),
+            mock.patch.object(command_verify.ctypes, "CDLL", **opened) as cdll,
+        ):
+            yield cdll
+
     def test_without_openssl_3_5_the_composite_fails_closed_and_ed25519_falls_back(self) -> None:
         with mock.patch.object(command_verify, "load_libcrypto", side_effect=OLD_OPENSSL) as load:
             for call in (
@@ -428,15 +439,16 @@ class OldOpenSSLTest(unittest.TestCase):
         for version in (0x30000000, 0x300000D0, 0x30400020, 0x1010117F):
             with (
                 self.subTest(version=hex(version)),
-                mock.patch.object(command_verify.ctypes, "CDLL", return_value=self.fake_library(version)),
+                self.located_library(return_value=self.fake_library(version)) as opened,
                 self.assertRaisesRegex(OpenSSLRequiredError, "^openssl_3_5_required$"),
             ):
                 command_verify.open_libcrypto()
+            opened.assert_called_once_with(FAKE_LIBCRYPTO)
         for linked in ("LibreSSL 2.8.3", "OpenSSL 1.1.1w  11 Sep 2023", "BoringSSL"):
             with (
                 self.subTest(linked=linked),
                 mock.patch.object(ssl, "OPENSSL_VERSION", linked),
-                mock.patch.object(command_verify.ctypes, "CDLL") as opened,
+                self.located_library() as opened,
                 self.assertRaisesRegex(OpenSSLRequiredError, "^openssl_3_5_required$"),
             ):
                 command_verify.open_libcrypto()
@@ -450,15 +462,56 @@ class OldOpenSSLTest(unittest.TestCase):
         for name, opened in (("no ML-DSA-87", {"return_value": lacking}), ("no symbol", {"return_value": partial})):
             with (
                 self.subTest(name),
-                mock.patch.object(command_verify.ctypes, "CDLL", **opened),
+                self.located_library(**opened),
                 self.assertRaisesRegex(OpenSSLRequiredError, "^openssl_3_5_required$"),
             ):
                 command_verify.open_libcrypto()
         with (
-            mock.patch.object(command_verify.ctypes, "CDLL", side_effect=OSError("not found")),
+            self.located_library(side_effect=OSError("not found")),
             self.assertRaisesRegex(OpenSSLRequiredError, "^openssl_3_5_required$"),
         ):
             command_verify.open_libcrypto()
+
+    def test_the_mac_loader_reads_the_loaded_images_and_never_guesses(self) -> None:
+        def images(*paths: bytes | None) -> mock.MagicMock:
+            loaded = mock.MagicMock()
+            loaded._dyld_image_count.return_value = len(paths)
+            loaded._dyld_get_image_name.side_effect = lambda index: paths[index]
+            return loaded
+
+        found = (
+            (
+                (b"/usr/lib/libSystem.B.dylib", None, b"/opt/open ssl/lib/libcrypto.3.dylib"),
+                "/opt/open ssl/lib/libcrypto.3.dylib",
+            ),
+            ((b"/usr/lib/libssl.3.dylib", b"/opt/lib/libcrypto.3.6.3.dylib"), "/opt/lib/libcrypto.3.6.3.dylib"),
+            ((b"/opt/lib/libcrypto.3.6.3.dylib", b"/usr/lib/libcrypto.3.dylib"), "/opt/lib/libcrypto.3.6.3.dylib"),
+        )
+        for paths, path in found:
+            with (
+                self.subTest(path=path),
+                mock.patch.object(command_verify.ctypes, "CDLL", return_value=images(*paths)) as opened,
+            ):
+                self.assertEqual(command_verify.dyld_libcrypto(), path)
+            opened.assert_called_once_with(None)
+        absent = (
+            (),
+            (None, b""),
+            (b"/usr/lib/libcrypto.44.dylib", b"/usr/lib/libcrypto.1.1.dylib", b"/usr/lib/libcrypto.35.dylib"),
+            (
+                b"/usr/lib/libcrypto.dylib",
+                b"/usr/lib/xlibcrypto.3.dylib",
+                b"/usr/lib/libcrypto.3.dylib.old",
+                b"/usr/lib/libssl.3.dylib",
+            ),
+        )
+        for paths in absent:
+            with (
+                self.subTest(paths=paths),
+                mock.patch.object(command_verify.ctypes, "CDLL", return_value=images(*paths)),
+                self.assertRaisesRegex(OpenSSLRequiredError, "^openssl_3_5_required$"),
+            ):
+                command_verify.dyld_libcrypto()
 
     def test_a_failed_self_test_fails_closed_and_the_answer_is_kept(self) -> None:
         with (
