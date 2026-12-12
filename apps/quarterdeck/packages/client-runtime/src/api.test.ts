@@ -10,6 +10,7 @@ import {
   encodeColonPathId,
   fleetRealm,
   type HttpDeps,
+  isHostedOrigin,
   quoteAsText,
   RETRY_FIRST_MS,
   seatRealm,
@@ -121,6 +122,15 @@ describe("the event stream parser", () => {
       { event: "message", data: "a", id: "3" },
       { event: "message", data: "b", id: "3" },
     ]);
+  });
+});
+
+describe("the origin", () => {
+  it("is hosted over https or on any host but loopback, and local on loopback over http", () => {
+    const hosted = ["https://quarterdeck.example.test/", "http://quarterdeck.example.test/", "https://127.0.0.1:8787/", "http://192.0.2.7:8787/"];
+    const local = ["http://127.0.0.1:8787/", "http://localhost:5810/settings/machines", "http://[::1]:8787/"];
+    expect(hosted.map((href) => isHostedOrigin(new URL(href)))).toEqual([true, true, true, true]);
+    expect(local.map((href) => isHostedOrigin(new URL(href)))).toEqual([false, false, false]);
   });
 });
 
@@ -236,6 +246,54 @@ describe("the HTTP client", () => {
     expect(calls[1]?.body).toEqual({ csrf: "word-1" });
     const refused = harness(() => json(404, { error: "not_found" }));
     expect(await refused.client.fenceMachine("m-9")).toEqual({ outcome: "unknown" });
+  });
+
+  it("lists access tokens, and mints a machine token and a commander token with the csrf word", async () => {
+    const row = { credentialId: "0123456789abcdef", kind: "machine", seatId: null, realm: null, machineUid: "m-1", pushTier: "B", label: "devbox", createdAt: 1796847000, revokedAt: null };
+    const { client, calls } = harness((call, seen) =>
+      call.method === "GET"
+        ? json(200, { credentials: [row], csrf: "word-1" })
+        : json(200, { credentialId: "fedcba9876543210", token: "example-bearer", csrf: `word-${seen.length}` }),
+    );
+    expect(await client.listCredentials()).toEqual([
+      { credentialId: "0123456789abcdef", kind: "machine", label: "devbox", seatId: null, machineUid: "m-1", pushTier: "B", createdAt: "2026-12-09T20:10:00.000Z", revokedAt: null },
+    ]);
+    const minted = { outcome: "minted", credentialId: "fedcba9876543210", token: "example-bearer" };
+    expect(await client.mintCredential({ kind: "machine", label: "devbox", machineUid: "m-1" })).toEqual(minted);
+    expect(await client.mintCredential({ kind: "commander", label: "Bot A", seatId: "bot-a", pushTier: "A" })).toEqual(minted);
+    expect(calls.map((call) => [call.method, call.path, call.body])).toEqual([
+      ["GET", "/captain/api/credentials", null],
+      ["POST", "/captain/api/credentials", { kind: "machine", label: "devbox", machineUid: "m-1", csrf: "word-1" }],
+      ["POST", "/captain/api/credentials", { kind: "commander", label: "Bot A", seatId: "bot-a", pushTier: "A", csrf: "word-2" }],
+    ]);
+    const refused = harness((call) => (call.method === "GET" ? json(200, { ...wireMeta, csrf: "word-1" }) : json(400, { error: "bad_request" })));
+    expect(await refused.client.mintCredential({ kind: "plain", label: "Bot B", seatId: "no/such", pushTier: "B" })).toEqual({ outcome: "invalid" });
+    const signedOut = harness(() => json(401, { error: "session" }));
+    await expect(signedOut.client.listCredentials()).rejects.toBeInstanceOf(SessionNeeded);
+  });
+
+  it("revokes an access token with the csrf word alone", async () => {
+    const { client, calls } = harness((call) =>
+      call.method === "GET"
+        ? json(200, { ...wireMeta, csrf: "word-1" })
+        : json(200, { credentialId: "0123456789abcdef", revoked: true, csrf: "word-2" }),
+    );
+    expect(await client.revokeCredential("0123456789abcdef")).toEqual({ outcome: "applied" });
+    expect(`${calls[1]?.method} ${calls[1]?.path}`).toBe("POST /captain/api/credentials/0123456789abcdef/revoke");
+    expect(calls[1]?.body).toEqual({ csrf: "word-1" });
+    const refused = harness(() => json(404, { error: "not_found" }));
+    expect(await refused.client.revokeCredential("no-such-token")).toEqual({ outcome: "unknown" });
+  });
+
+  it("reports a fresh sign-in redirect on a mint or a revoke as step-up required, with no bearer", async () => {
+    const location = "/captain/step-up?next=%2Fcaptain%2Fcards";
+    const machine = { kind: "machine", label: "devbox", machineUid: "m-1" } as const;
+    const named = harness(() => new Response(null, { status: 303, headers: { Location: location } }));
+    expect(await named.client.mintCredential(machine)).toEqual({ outcome: "step_up_required", href: location });
+    expect(named.calls[1]?.redirect).toBe("manual");
+    const opaque = harness(opaqueRedirect);
+    expect(await opaque.client.mintCredential(machine)).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
+    expect(await opaque.client.revokeCredential("0123456789abcdef")).toEqual({ outcome: "step_up_required", href: STEP_UP_HREF });
   });
 
   it("reports a fresh sign-in redirect as step-up required, never as an unknown outcome", async () => {

@@ -60,6 +60,14 @@ const get = (path: string, headers: Record<string, string> = {}) => fetch(`${bas
 const send = (path: string, body: unknown, method: "POST" | "PUT" = "POST") =>
   fetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const bodyOf = async (response: Response) => (await response.json()) as Record<string, unknown>;
+const realClient = () =>
+  createHttpClient({
+    fetch: (path, init) => fetch(`${base}${path}`, init),
+    online: () => true,
+    onOnline: () => () => undefined,
+    later: () => () => undefined,
+    bootstrap: null,
+  });
 const messagesOf = async (path: string) => {
   const page = await bodyOf(await get(path));
   return { ids: (page.messages as ReadonlyArray<{ readonly id: string }>).map((message) => message.id), older: page.older };
@@ -171,14 +179,23 @@ describe("the stand-in server", () => {
     expect(await bodyOf(await send(`/captain/asks/${ask}/fetch-proof`, proof))).toMatchObject({ answerState: "applied" });
   });
 
+  it("lists, mints and revokes access tokens for the real client, and never lists a bearer", async () => {
+    const client = realClient();
+    expect(await client.listCredentials()).toEqual([]);
+    const minted = await client.mintCredential({ kind: "commander", label: "Alba push", seatId: "alba", pushTier: "A" });
+    if (minted.outcome !== "minted") throw new Error("the stand-in minted nothing");
+    expect(await client.mintCredential({ kind: "machine", label: "", machineUid: "m-1" })).toEqual({ outcome: "invalid" });
+    const mixed = { kind: "machine", label: "devbox", machineUid: "m-1", seatId: "alba", csrf: CSRF };
+    expect((await send("/captain/api/credentials", mixed)).status).toBe(400);
+    const listed = await client.listCredentials();
+    expect(listed).toMatchObject([{ credentialId: minted.credentialId, kind: "commander", seatId: "alba", pushTier: "A", revokedAt: null }]);
+    expect(JSON.stringify(listed)).not.toContain(minted.token);
+    expect(await client.revokeCredential(minted.credentialId)).toEqual({ outcome: "applied" });
+    expect((await client.listCredentials())[0]?.revokedAt).not.toBeNull();
+  });
+
   it("takes every write of the real client: answer, rank, proof fetch and machine fence", async () => {
-    const client = createHttpClient({
-      fetch: (path, init) => fetch(`${base}${path}`, init),
-      online: () => true,
-      onOnline: () => () => undefined,
-      later: () => () => undefined,
-      bootstrap: null,
-    });
+    const client = realClient();
     await client.meta();
     const before = await client.fleets();
     const card = before.cards.find((item) => item.id === CARD_DEPLOY);

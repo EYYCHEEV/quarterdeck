@@ -13,15 +13,17 @@ import {
   exampleAsks,
   exampleCards,
   exampleMachines,
+  isHostedOrigin,
   LEDGER_MAIN,
   plainTime,
   type QdClient,
+  SessionNeeded,
   sha256Hex,
   stamp,
   THEME_KEY,
   type World,
 } from "@quarterdeck/client-runtime";
-import { type Attachment, type Card, type Mode, STEP_UP_HREF } from "@quarterdeck/contracts";
+import { type Attachment, type Card, type Credential, type Mode, STEP_UP_HREF } from "@quarterdeck/contracts";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
@@ -199,6 +201,7 @@ const start = async (
     readonly width?: number;
     readonly height?: number;
     readonly mode?: Mode;
+    readonly place?: string;
     readonly before?: (world: World) => void;
     readonly wrap?: (client: QdClient) => QdClient;
   } = {},
@@ -220,6 +223,7 @@ const start = async (
     example: client,
     onMeta: () => undefined,
     eager: false,
+    hosted: isHostedOrigin(new URL(options.place ?? window.location.href)),
   });
   const router = makeRouter(createMemoryHistory({ initialEntries: [path] }));
   const host = document.createElement("div");
@@ -1076,4 +1080,172 @@ it("forward: when only some messages go through, the toast says how many and the
   await until("the partial toast", () => /Forwarded 1 of 2 to Dale\. 1 not sent\./.test(all("toast")[0]?.textContent ?? ""));
   expect((await one("forward-dialog")).textContent).toContain("Forward 1 message");
   expect(world.thread("dale")?.filter((message) => message.forwardedFrom !== null).length).toBe(1);
+});
+
+const signedOut = (client: QdClient): QdClient => ({
+  ...client,
+  meta: async () => {
+    throw new SessionNeeded();
+  },
+});
+
+it("locked on a hosted origin: the captain is asked to sign in with Google, not to open a local link", async () => {
+  await start("/", { place: "https://quarterdeck.example.test/", wrap: signedOut });
+  const locked = await one("locked");
+  const link = await one("hosted-sign-in", locked);
+  expect([link.tagName, link.getAttribute("href"), link.textContent, link.classList.contains("qd-key")]).toEqual([
+    "A",
+    "/captain/login",
+    "Sign in with Google",
+    true,
+  ]);
+  expect(locked.textContent).toContain("Sign in with your Captain Google account");
+  expect(locked.textContent).not.toContain("machine it runs on");
+});
+
+it("locked on a loopback origin: the local instructions stay, with no Google sign-in", async () => {
+  await start("/", { place: "http://127.0.0.1:8787/", wrap: signedOut });
+  expect((await one("locked")).textContent).toBe(
+    "This browser has no Quarterdeck session yet.Open Quarterdeck from the machine it runs on. The link it prints signs this browser in once.",
+  );
+  expect(all("hosted-sign-in")).toEqual([]);
+});
+
+const fillMint = async (label: string, testId: string, target: string): Promise<void> => {
+  await userEvent.fill(await one("mint-label"), label);
+  await userEvent.fill(await one(testId), target);
+};
+
+it("access tokens: a hosted captain mints a machine token and a commander token, sees each bearer once, and revokes one in two taps", async () => {
+  const copied: Array<string> = [];
+  vi.spyOn(navigator.clipboard, "writeText").mockImplementation(async (text) => {
+    copied.push(text);
+  });
+  const { app, world, host } = await start("/settings/machines", { mode: "hosted" });
+  await one("credentials-empty", await one("settings-credentials"));
+  const submit = (await one("mint-submit")) as HTMLButtonElement;
+  expect(submit.disabled).toBe(true);
+
+  await fillMint("devbox-s1 sync", "mint-machine-uid", "m-1");
+  await userEvent.click(submit);
+  const shown = await one("minted-token-once");
+  const machineToken = (await one("minted-token-value", shown)).textContent ?? "";
+  expect([shown.getAttribute("role"), machineToken.startsWith("qdb_")]).toEqual(["status", true]);
+  await userEvent.click(await one("minted-token-copy"));
+  await until("the bearer to be copied", () => copied.length === 1);
+  expect(copied).toEqual([machineToken]);
+  await until("the machine token's row", () => all("credential-row").length === 1);
+  expect(all("credential-row")[0]?.textContent).toContain("machine m-1");
+  expect(((await one("mint-label")) as HTMLInputElement).value).toBe("");
+  await userEvent.click(await one("minted-token-dismiss"));
+  await until("the bearer to go", () => all("minted-token-once").length === 0);
+  expect(host.textContent).not.toContain(machineToken);
+
+  await userEvent.selectOptions(await one("mint-kind"), "commander");
+  await fillMint("Alba push", "mint-seat-id", "alba");
+  await userEvent.selectOptions(await one("mint-push-tier"), "A");
+  await userEvent.click(submit);
+  const commanderToken = (await one("minted-token-value")).textContent ?? "";
+  expect(commanderToken.startsWith("qdb_") && commanderToken !== machineToken).toBe(true);
+  await until("the commander token's row", () => all("credential-row").length === 2);
+  expect(all("credential-row")[1]?.textContent).toContain("seat alba · push tier A");
+  const kept = JSON.stringify([{ ...window.localStorage }, { ...window.sessionStorage }, window.location.href, app.store.getState()]);
+  expect(kept.includes(commanderToken) || kept.includes(machineToken)).toBe(false);
+
+  await userEvent.click(await one("settings-nav-incidents"));
+  await one("settings-incidents");
+  await userEvent.click(await one("settings-nav-machines"));
+  await until("both rows after coming back", () => all("credential-row").length === 2);
+  expect(all("minted-token-once")).toEqual([]);
+  expect(host.textContent).not.toContain(commanderToken);
+
+  const row = all("credential-row")[1];
+  if (row === undefined) throw new Error("the commander token has no row");
+  const revoke = await one("credential-revoke-button", row);
+  await userEvent.click(revoke);
+  expect((await one("credential-revoke-armed", row)).textContent).toContain("Alba push");
+  expect(world.credentials().map((item) => item.revokedAt)).toEqual([null, null]);
+  await userEvent.click(revoke);
+  await until("the row to say revoked", () => all("credential-row")[1]?.dataset.state === "revoked");
+  expect(world.credentials().map((item) => [item.label, item.revokedAt === null])).toEqual([
+    ["devbox-s1 sync", true],
+    ["Alba push", false],
+  ]);
+  expect(all("credential-state").map((node) => node.textContent)).toEqual(["active", "revoked"]);
+  expect(all("credential-revoke-button").length).toBe(1);
+});
+
+it("access tokens: a mint or a revoke that needs a fresh sign-in offers the sign-in page, mints nothing and keeps the form", async () => {
+  const active: Credential = {
+    credentialId: "0123456789abcdef",
+    kind: "commander",
+    label: "Dale push",
+    seatId: "dale",
+    machineUid: null,
+    pushTier: "C",
+    createdAt: "2026-12-09T20:10:00.000Z",
+    revokedAt: null,
+  };
+  const gone: Credential = { ...active, credentialId: "fedcba9876543210", kind: "machine", label: "Old devbox", seatId: null, machineUid: "m-0", revokedAt: "2026-12-09T20:11:00.000Z" };
+  await start("/settings/machines", {
+    mode: "hosted",
+    wrap: (client) => ({
+      ...client,
+      listCredentials: async () => [active, gone],
+      mintCredential: async () => ({ outcome: "step_up_required", href: STEP_UP_HREF }),
+      revokeCredential: async () => ({ outcome: "step_up_required", href: STEP_UP_HREF }),
+    }),
+  });
+  await until("both rows", () => all("credential-row").length === 2);
+  expect(all("credential-row").map((row) => row.dataset.state)).toEqual(["active", "revoked"]);
+  expect(all("credential-row")[0]?.textContent).toContain("seat dale · push tier C");
+  expect(all("credential-row")[1]?.textContent).toContain("machine m-0");
+  expect(all("credential-revoke-button").length).toBe(1);
+
+  await fillMint("devbox-s1 sync", "mint-machine-uid", "m-1");
+  await userEvent.click(await one("mint-submit"));
+  const notice = await one("mint-notice");
+  expect(notice.textContent).toMatch(/fresh sign-in is needed.*No token was minted/);
+  const link = await one("step-up-link", notice);
+  expect([link.getAttribute("href"), link.getAttribute("target"), link.getAttribute("rel")]).toEqual([STEP_UP_HREF, "_blank", "noopener"]);
+  expect(all("minted-token-once")).toEqual([]);
+  expect(((await one("mint-label")) as HTMLInputElement).value).toBe("devbox-s1 sync");
+
+  const revoke = await one("credential-revoke-button");
+  await userEvent.click(revoke);
+  await userEvent.click(revoke);
+  const refused = await one("credential-revoke-notice");
+  expect(refused.textContent).toMatch(/fresh sign-in is needed/);
+  await one("step-up-link", refused);
+  expect(all("credential-row")[0]?.dataset.state).toBe("active");
+});
+
+it("access tokens: a local Quarterdeck shows none and asks for none, and a hosted one that lost its link cannot mint or revoke", async () => {
+  let asked = 0;
+  const local = await start("/settings/machines", {
+    mode: "local",
+    wrap: (client) => ({
+      ...client,
+      listCredentials: async () => {
+        asked += 1;
+        return client.listCredentials();
+      },
+    }),
+  });
+  await one("settings-machines");
+  expect([all("settings-credentials").length, all("mint-form").length, asked]).toEqual([0, 0, 0]);
+  leave(local);
+
+  await start("/settings/machines", {
+    mode: "hosted",
+    before: (seeded) => {
+      seeded.mint({ kind: "machine", label: "devbox-s1 sync", machineUid: "m-1" });
+    },
+  });
+  await fillMint("Alba push", "mint-machine-uid", "m-2");
+  const submit = (await one("mint-submit")) as HTMLButtonElement;
+  const revoke = (await one("credential-revoke-button")) as HTMLButtonElement;
+  expect([submit.disabled, revoke.disabled]).toEqual([false, false]);
+  window.dispatchEvent(new Event("offline"));
+  await until("the controls to lock", () => submit.disabled && revoke.disabled);
 });

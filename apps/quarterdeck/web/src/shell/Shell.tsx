@@ -1,4 +1,5 @@
 import { type CommandId, escapeLevel, resolveCommand } from "@quarterdeck/client-runtime";
+import { SIGN_IN_HREF } from "@quarterdeck/contracts";
 import { Outlet, useNavigate } from "@tanstack/react-router";
 import { useEffect } from "react";
 
@@ -164,8 +165,22 @@ export function Shell() {
       <main className="qd-main">
         {status === "locked" ? (
           <div className="qd-empty" role="alert" data-testid="locked">
-            <p>This browser has no Quarterdeck session yet.</p>
-            <p>Open Quarterdeck from the machine it runs on. The link it prints signs this browser in once.</p>
+            {app.hosted ? (
+              <>
+                <p>This browser is not signed in to Quarterdeck.</p>
+                <p>Sign in with your Captain Google account to open it.</p>
+                <p>
+                  <a href={SIGN_IN_HREF} className="qd-key qd-key-lit" data-testid="hosted-sign-in">
+                    Sign in with Google
+                  </a>
+                </p>
+              </>
+            ) : (
+              <>
+                <p>This browser has no Quarterdeck session yet.</p>
+                <p>Open Quarterdeck from the machine it runs on. The link it prints signs this browser in once.</p>
+              </>
+            )}
           </div>
         ) : status === "unreachable" ? (
           <div className="qd-empty" role="alert" data-testid="unreachable">

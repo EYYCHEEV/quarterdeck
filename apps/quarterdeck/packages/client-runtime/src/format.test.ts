@@ -15,6 +15,7 @@ import {
   holdRefusal,
   lastAttemptWords,
   looksLikeSender,
+  plainDateTime,
   plainTime,
   rankRefusal,
   sizeOf,
@@ -173,6 +174,12 @@ describe("small labels", () => {
     expect(sizeOf(900)).toBe("900 B");
     expect(sizeOf(1536)).toBe("1.5 KB");
     expect(plainTime(null)).toBe("an unknown time");
+  });
+
+  it("names the day with the time for something that can be days old", () => {
+    expect(plainDateTime(new Date(2026, 11, 9, 15, 4).toISOString())).toBe("2026-12-09 3:04 PM");
+    expect(plainDateTime(null)).toBe("an unknown time");
+    expect(plainDateTime("nonsense")).toBe("an unknown time");
   });
 
   it("says what became of the last attempt, with the ledger's reason when it gave one", () => {

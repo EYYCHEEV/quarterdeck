@@ -274,6 +274,35 @@ export type AnswerOutcome =
   | { readonly outcome: "step_up_required"; readonly href: string }
   | { readonly outcome: "unknown" };
 
+export type CredentialKind = "machine" | "commander" | "plain";
+export type PushTier = "A" | "B" | "C";
+
+export interface Credential {
+  readonly credentialId: string;
+  readonly kind: CredentialKind;
+  readonly label: string;
+  readonly seatId: string | null;
+  readonly machineUid: string | null;
+  readonly pushTier: PushTier;
+  readonly createdAt: string | null;
+  readonly revokedAt: string | null;
+}
+
+export type MintRequest =
+  | { readonly kind: "machine"; readonly label: string; readonly machineUid: string }
+  | {
+      readonly kind: "commander" | "plain";
+      readonly label: string;
+      readonly seatId: string;
+      readonly pushTier: PushTier;
+    };
+
+export type MintOutcome =
+  | { readonly outcome: "minted"; readonly credentialId: string; readonly token: string }
+  | { readonly outcome: "step_up_required"; readonly href: string }
+  | { readonly outcome: "invalid" }
+  | { readonly outcome: "unknown" };
+
 export type QdEvent =
   | { readonly kind: "message"; readonly message: Message }
   | { readonly kind: "seat"; readonly seat: Seat }
@@ -286,6 +315,7 @@ export type QdEvent =
 export const STAGES = ["align_plan", "execute", "verify", "review", "closure"] as const;
 export const LIFECYCLES = ["waiting", "active", "stalled", "done"] as const;
 export const STEP_UP_HREF = "/captain/step-up?next=%2Fcaptain%2Fchat";
+export const SIGN_IN_HREF = "/captain/login";
 export const RISK_AXES = [
   "Blast radius",
   "Behavior",
@@ -296,6 +326,8 @@ export const RISK_AXES = [
   "Dependencies",
 ] as const;
 export const THEMES = ["system", "light", "dark"] as const;
+export const CREDENTIAL_KINDS = ["machine", "commander", "plain"] as const;
+export const PUSH_TIERS = ["A", "B", "C"] as const;
 export const LEDGER_STATES = [
   "current",
   "syncing",
@@ -755,6 +787,35 @@ export const answerFromWire = (status: number, value: unknown): AnswerOutcome =>
   if (state === "superseded") return { outcome: "hold_superseded", currentRev: null };
   if (state === "unknown") return { outcome: "unknown" };
   return { outcome: "refused", state, reason: text(bag(from.detail)?.reason) };
+};
+
+const credentialFromWire = (value: unknown): Credential | null => {
+  const from = bag(value);
+  const credentialId = text(from?.credentialId);
+  if (from === null || credentialId === "") return null;
+  return {
+    credentialId,
+    kind: oneOf(from.kind, CREDENTIAL_KINDS, "plain"),
+    label: text(from.label, credentialId),
+    seatId: textOrNull(from.seatId),
+    machineUid: textOrNull(from.machineUid),
+    pushTier: oneOf(from.pushTier, PUSH_TIERS, "B"),
+    createdAt: instant(from.createdAt),
+    revokedAt: instant(from.revokedAt),
+  };
+};
+
+export const credentialsFromWire = (value: unknown): ReadonlyArray<Credential> =>
+  kept(list(bag(value)?.credentials).map(credentialFromWire));
+
+export const mintFromWire = (status: number, value: unknown): MintOutcome => {
+  const from = bag(value) ?? {};
+  const credentialId = text(from.credentialId);
+  const token = text(from.token);
+  if (status >= 200 && status < 300 && credentialId !== "" && token !== "") {
+    return { outcome: "minted", credentialId, token };
+  }
+  return status === 400 ? { outcome: "invalid" } : { outcome: "unknown" };
 };
 
 export const eventFromWire = (name: string, value: unknown): QdEvent | null => {

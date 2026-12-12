@@ -24,6 +24,12 @@ export const plainTime = (iso: string | null): string => {
   return `${hour}:${two(at.getMinutes())} ${at.getHours() < 12 ? "AM" : "PM"}`;
 };
 
+export const plainDateTime = (iso: string | null): string => {
+  const at = iso === null ? null : new Date(iso);
+  if (at === null || Number.isNaN(at.getTime())) return plainTime(null);
+  return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${plainTime(iso)}`;
+};
+
 export const age = (iso: string, now: number): string => {
   const minutes = Math.max(0, Math.floor((now - new Date(iso).getTime()) / 60_000));
   if (!Number.isFinite(minutes)) return "";

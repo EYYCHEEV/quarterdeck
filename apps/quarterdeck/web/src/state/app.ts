@@ -35,9 +35,12 @@ import type {
   Ask,
   Attachment,
   Card,
+  Credential,
   Machine,
   Message,
   Meta,
+  MintOutcome,
+  MintRequest,
   ProjectSummary,
   ProofItem,
   QdEvent,
@@ -111,6 +114,10 @@ export interface Notice {
   readonly stepUp: string | null;
 }
 
+export interface Minted {
+  readonly token: string;
+}
+
 export interface Find {
   readonly open: boolean;
   readonly query: string;
@@ -166,6 +173,7 @@ const ATTACHMENTS_MAX = 8;
 const ATTACHMENT_NAME_CHARS = 200;
 const LAND_MS = 2600;
 const UNKNOWN: AnswerOutcome = { outcome: "unknown" };
+const NOT_MINTED: MintOutcome = { outcome: "unknown" };
 
 const noticeOf = (outcome: AnswerOutcome, place: string): Notice | null => {
   switch (outcome.outcome) {
@@ -249,12 +257,14 @@ export interface AppOptions {
   readonly example: () => QdClient;
   readonly onMeta: () => void;
   readonly eager: boolean;
+  readonly hosted: boolean;
 }
 
 export interface App {
   readonly store: StoreApi<AppState>;
   readonly registry: AtomRegistry.AtomRegistry;
   readonly drafts: DraftStore;
+  readonly hosted: boolean;
   readonly boot: () => Promise<void>;
   readonly dispose: () => void;
   readonly mediaUrl: (sha256: string, realm?: string, download?: boolean) => string;
@@ -299,6 +309,9 @@ export interface App {
   readonly rankRefusalFor: (ask: Ask) => string | null;
   readonly rankAsk: (ask: Ask, captainRank: number) => Promise<Notice | null>;
   readonly fenceMachine: (machine: Machine) => Promise<Notice | null>;
+  readonly listCredentials: () => Promise<ReadonlyArray<Credential> | null>;
+  readonly mintCredential: (request: MintRequest) => Promise<Minted | Notice>;
+  readonly revokeCredential: (credential: Credential) => Promise<Notice | null>;
 }
 
 export const createApp = (options: AppOptions): App => {
@@ -789,6 +802,7 @@ export const createApp = (options: AppOptions): App => {
     store,
     registry,
     drafts,
+    hosted: options.hosted,
     boot,
     heardAtOf,
     dispose: () => {
@@ -1065,6 +1079,28 @@ export const createApp = (options: AppOptions): App => {
       const outcome = await client.fenceMachine(machine.machineUid).catch(() => UNKNOWN);
       void loadFleets().catch(() => undefined);
       return noticeOf(outcome, machine.label);
+    },
+    listCredentials: () => client.listCredentials().catch(() => null),
+    mintCredential: async (request) => {
+      const outcome = await client.mintCredential(request).catch(() => NOT_MINTED);
+      void loadFleets().catch(() => undefined);
+      switch (outcome.outcome) {
+        case "minted":
+          return { token: outcome.token };
+        case "step_up_required":
+          return { text: "A fresh sign-in is needed first. No token was minted.", stepUp: outcome.href };
+        case "invalid":
+          return { text: "The server refused that label or target. No token was minted.", stepUp: null };
+        case "unknown":
+          return {
+            text: "Outcome unknown. If a new token is listed here, its secret was lost: revoke it and mint another.",
+            stepUp: null,
+          };
+      }
+    },
+    revokeCredential: async (credential) => {
+      const outcome = await client.revokeCredential(credential.credentialId).catch(() => UNKNOWN);
+      return noticeOf(outcome, credential.label);
     },
   };
 };

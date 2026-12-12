@@ -177,6 +177,25 @@ describe("the example world", () => {
     expect(world.answer(CARD_DEPLOY, request)).toEqual({ outcome: "applied" });
   });
 
+  it("mints an access token once, lists it without the bearer, and revokes it once", () => {
+    const { world } = make();
+    expect(world.mint({ kind: "machine", label: "", machineUid: "m-1" })).toBeNull();
+    expect(world.mint({ kind: "plain", label: "Bot B", seatId: "no/such", pushTier: "B" })).toBeNull();
+    const machine = world.mint({ kind: "machine", label: "devbox", machineUid: "m-1" });
+    const commander = world.mint({ kind: "commander", label: "Bot A", seatId: "bot-a", pushTier: "A" });
+    if (machine === null || commander === null) throw new Error("the world refused a well-formed token");
+    expect(machine.token).not.toBe(commander.token);
+    expect(JSON.stringify(world.credentials())).not.toContain(machine.token);
+    expect(world.credentials().map((item) => [item.kind, item.machineUid, item.seatId, item.pushTier, item.revokedAt])).toEqual([
+      ["machine", "m-1", null, "B", null],
+      ["commander", null, "bot-a", "A", null],
+    ]);
+    expect(world.revoke(machine.credentialId)).toBe(true);
+    expect(world.revoke(machine.credentialId)).toBe(false);
+    expect(world.revoke("no-such-token")).toBe(false);
+    expect(world.credentials().map((item) => item.revokedAt)).toEqual(["2026-12-10T15:00:00.000Z", null]);
+  });
+
   it("shows an example file from its bundled copy whatever realm is named, and asks the named realm for any other file", () => {
     const client = createExampleClient(make().world);
     const bundled = EXAMPLE_MEDIA.diagram;
