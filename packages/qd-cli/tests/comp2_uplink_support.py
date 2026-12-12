@@ -19,6 +19,7 @@ from unittest import mock
 from qd_cli.command_verify import ALG_COMPOSITE, ALG_ED25519, KEY_FILE_FORMAT, KEYS_FORMAT
 from qd_cli.contracts import canonical_json
 from qd_cli.fsutil import sha256_hex
+from qd_cli.media_upload import MediaFacts
 from qd_cli.uplink import (
     CARD_RESOLVE,
     FENCE,
@@ -46,6 +47,7 @@ SERVER_NONCE = re.compile(r"[A-Za-z0-9_-]{8,80}")
 SNAPSHOT_BODY = frozenset({"session_nonce", "snapshot"})
 FLAT_FIELDS = {"rev": "expected_rev", "offer_hash": "expected_offer_hash"}
 ENVELOPE_KEYS = frozenset({"header", "payload", "signature_hex"})
+DIRECT_PLAN = b'{"expiresIn":0,"headers":{},"mode":"direct","url":null}'
 END = object()
 LEDGER_TABLES = (
     "PRAGMA journal_mode=WAL;"
@@ -371,6 +373,7 @@ class FakeServer:
         self.snapshots: list[tuple[str, dict[str, object]]] = []
         self.receipts: list[dict[str, object]] = []
         self.media: list[tuple[str, int, list[bytes]]] = []
+        self.described: list[MediaFacts] = []
         self.streams: list[FakeStream] = []
         self.fences: dict[str, list[object]] = {}
         self.refused_ledgers: set[str] = set()
@@ -407,11 +410,12 @@ class FakeServer:
         self.receipts.append(dict(receipt))
         self.receipt_seen.set()
 
-    def post_media(self, request_key: str, size: int, chunks: Iterable[bytes]) -> None:
+    def post_media(self, request_key: str, media: MediaFacts, chunks: Iterable[bytes]) -> None:
         if self.down:
             raise LinkDownError("the server is not reachable")
-        self.events.append(("media", request_key, size))
-        self.media.append((request_key, size, [bytes(chunk) for chunk in chunks]))
+        self.events.append(("media", request_key, media.size))
+        self.described.append(media)
+        self.media.append((request_key, media.size, [bytes(chunk) for chunk in chunks]))
 
     def snapshot_events(self) -> list[tuple[object, ...]]:
         return [event for event in self.events if event[0] == "snapshot"]
@@ -484,6 +488,7 @@ class LoopbackHttp:
             {
                 "do_GET": dispatch,
                 "do_POST": dispatch,
+                "do_PUT": dispatch,
                 "log_message": lambda *_args: None,
                 "protocol_version": "HTTP/1.1",
             },
@@ -533,6 +538,8 @@ class LoopbackHttp:
             status, payload = self.replies[route]
         elif route == ("POST", "/bot/fleet/snapshot"):
             status, payload = self.snapshot_reply(headers, parts.query, body)
+        elif route == ("POST", "/bot/media/plan"):
+            status, payload = 200, DIRECT_PLAN
         else:
             status, payload = 200, b'{"ok":true}'
         handler.send_response(status)

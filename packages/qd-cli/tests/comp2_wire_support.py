@@ -35,11 +35,14 @@ OLDEST_FIRST = [{"isAscending": True, "property": "receivedAt"}]
 RECEIPT_KEYS = frozenset({"at_unix", "format", "gen", "id", "kind", "msg_id", "seat_id", "state"})
 REPLY_KEYS = frozenset({"answers", "at_unix", "body", "client_id", "format", "gen", "id", "kind", "op", "seat_id"})
 CARD_KEYS = frozenset({"body", "card_id", "op", "options", "seat_id", "sent_at_unix", "title"})
+PLAN_KEYS = frozenset({"mime", "sha256", "size"})
 CLIENT_ID_RULE = re.compile(r"[A-Za-z0-9_-]{1,80}")
 LOCAL_CARD_ID = re.compile(r"[A-Za-z0-9._-]{1,80}")
 BODY_CHARS = 200_000
 PEER_PATIENCE_S = 5.0
 ACCEPT_POLL_S = 0.02
+DIRECT_PLAN = b'{"expiresIn":0,"headers":{},"mode":"direct","url":null}'
+PLANNED = {("POST", "/bot/media/plan"): (200, DIRECT_PLAN)}
 
 Json = dict[str, Any]
 Recorded = tuple[str, str, dict[str, str], bytes]
@@ -179,7 +182,8 @@ class LoopbackHttp:
                 status, payload = self.route(handler.command, handler.path, headers, body)
             else:
                 path = urllib.parse.urlsplit(handler.path).path
-                status, payload = self.replies.get((handler.command, path), (200, b"{}"))
+                route = (handler.command, path)
+                status, payload = self.replies.get(route, PLANNED.get(route, (200, b"{}")))
         handler.send_response(status)
         handler.send_header("Content-Length", str(len(payload)))
         handler.send_header("Connection", "close")
@@ -598,6 +602,7 @@ class FakeHosted:
         self.statuses: dict[str, int] = {}
         self.receipts: list[Json] = []
         self.uploads: list[bytes] = []
+        self.plans: list[Json] = []
         self.http = LoopbackHttp(self.route)
         self.session_url = f"{self.http.url}/jmap/session"
 
@@ -613,6 +618,8 @@ class FakeHosted:
             return self.statuses[parts.path], b"{}"
         if (method, parts.path) == ("POST", "/bot/chat/receipt"):
             return self.receipt(parts.query, headers, body)
+        if (method, parts.path) == ("POST", "/bot/media/plan"):
+            return self.plan(parts.query, headers, body)
         if (method, parts.path) == ("POST", "/bot/media"):
             return self.media(parts.query, headers, body)
         return 404, b"{}"
@@ -625,6 +632,15 @@ class FakeHosted:
             return 400, b"{}"
         self.receipts.append(document)
         return 200, json.dumps({"ok": True, "state": document["state"]}).encode("utf-8")
+
+    def plan(self, query: str, headers: Mapping[str, str], body: bytes) -> tuple[int, bytes]:
+        if query or headers.get("content-type") != "application/json":
+            return 400, b"{}"
+        document = json.loads(body)
+        if not isinstance(document, dict) or set(document) != PLAN_KEYS:
+            return 400, b"{}"
+        self.plans.append(document)
+        return 200, DIRECT_PLAN
 
     def media(self, query: str, headers: Mapping[str, str], body: bytes) -> tuple[int, bytes]:
         if query or "transfer-encoding" in headers or headers.get("content-length") != str(len(body)) or not body:

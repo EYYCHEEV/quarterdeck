@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import io
 import itertools
@@ -54,6 +55,7 @@ from qd_cli.command_verify import ALG_ED25519, KEY_FILE_FORMAT
 from qd_cli.contracts import canonical_json, default_contracts_dir
 from qd_cli.fsutil import sha256_hex
 from qd_cli.httpwire import Secret
+from qd_cli.media_upload import MediaFacts
 from qd_cli.uplink import (
     CARD_RESOLVE,
     FENCE,
@@ -116,7 +118,11 @@ LOW_ORDER_POINTS = (
     "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
     "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
 )
+SMALL = MediaFacts(sha256_hex(b"ok"), 2, "text/plain")
 REFUSING_STATUSES = (400, 401, 403, 404, 409, 413, 422, 429, 500, 502, 503)
+WEBM = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm" + bytes(range(256)) * 300
+PAGE = b"<!doctype html><html><body>pytest 99/99 passed</body></html>\n"
+TRANSPORT_HEADERS = frozenset({"accept-encoding", "host"})
 ANSWER_KEYS = {
     "answer_state",
     "ask_id",
@@ -1184,6 +1190,12 @@ class FetchProofTest(UplinkCase):
         self.assertEqual(b"".join(chunks), self.PROOF)
         self.assertEqual((self.sockets.calls, self.server.receipts), ([], []))
 
+    def test_the_proof_is_described_by_its_pinned_hash_its_listed_size_and_its_first_bytes(self) -> None:
+        self.assertEqual(self.fetch(), "proof_uploaded")
+        self.assertEqual(self.server.described, [MediaFacts(self.DIGEST, len(self.PROOF), "application/octet-stream")])
+        [(_, _, chunks)] = self.server.media
+        self.assertEqual(b"".join(chunks), self.PROOF)
+
     def test_a_dead_or_stopped_writer_never_keeps_a_listed_proof_from_the_captain(self) -> None:
         self.uplink.sockets = sockline.call
         self.assertEqual(promptly(self.fetch), "proof_uploaded")
@@ -1376,7 +1388,7 @@ class FetchProofTest(UplinkCase):
         self.assertEqual(self.open_descriptors(), before)
         self.server.down = False
 
-        def half_read(_request_key: str, _size: int, chunks: Iterable[bytes]) -> None:
+        def half_read(_request_key: str, _media: MediaFacts, chunks: Iterable[bytes]) -> None:
             next(iter(chunks))
             raise ServerRefusedError("HTTP 500")
 
@@ -1387,6 +1399,112 @@ class FetchProofTest(UplinkCase):
         self.assertEqual(self.uplink.outcomes, {"server_refused": 2})
         self.assertEqual(self.fetch(), "proof_uploaded")
         self.assertEqual(self.open_descriptors(), before)
+
+
+class PlannedProofTest(UplinkCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.http = LoopbackHttp()
+        self.addCleanup(self.http.close)
+        self.uplink.server = HttpUplinkServer(self.http.url, Secret(TOKEN))
+        self.uplink.sockets = never_asked
+        self.ledger = FakeLedger(self.root_a)
+        self.ledger.ask("a42")
+
+    def fetch(self, proof: bytes, request_key: str = "rk-proof") -> str:
+        digest = sha256_hex(proof)
+        key = f"tasks/a42/proofs/0001-{digest[:12]}"
+        write_atomic(self.root_a / "bucket" / key, proof)
+        self.ledger.put("a42", key, proof)
+        write_fleet(self.fleets_root, "main", fleet_document(LEDGER_A, fleet="main", proofs=[proof_entry(proof)]))
+        self.sync()
+        payload: dict[str, object] = {"ask_id": "a42", "proof_sha256": digest}
+        return self.uplink.handle({"command": self.signer.command(FETCH_PROOF, payload, request_key), "note": ""})
+
+    def presign(self, proof: bytes, mime: str, store: str | None = None) -> dict[str, str]:
+        digest = sha256_hex(proof)
+        headers = {
+            "content-length": str(len(proof)),
+            "content-type": mime,
+            "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(digest)).decode("ascii"),
+        }
+        url = f"{store or self.http.url}/store/{digest}?X-Amz-Expires=60"
+        plan = {"expiresIn": 60, "headers": headers, "mode": "presigned", "url": url}
+        self.http.replies[("POST", "/bot/media/plan")] = (200, canonical_json(plan).encode("utf-8"))
+        return headers
+
+    def media_requests(self) -> list[tuple[str, str, dict[str, str], bytes]]:
+        return [request for request in self.http.requests if request[1].startswith(("/bot/media", "/store"))]
+
+    def test_a_binary_proof_goes_straight_to_the_store_without_the_machines_token(self) -> None:
+        proofs = (("rk-clip", WEBM, "video/webm"), ("rk-dump", bytes(range(256)) * 600, "application/octet-stream"))
+        for request_key, proof, mime in proofs:
+            with self.subTest(mime=mime):
+                digest = sha256_hex(proof)
+                planned = self.presign(proof, mime)
+                self.http.requests.clear()
+                self.assertEqual(self.fetch(proof, request_key), "proof_uploaded")
+                asked, put, done = self.media_requests()
+                self.assertEqual(asked[:2], ("POST", "/bot/media/plan"))
+                self.assertEqual(
+                    json.loads(asked[3]),
+                    {"mime": mime, "request_key": request_key, "sha256": digest, "size": len(proof)},
+                )
+                self.assertEqual(asked[2]["Authorization"], f"Bearer {TOKEN}")
+                self.assertEqual((put[0], put[1], put[3]), ("PUT", f"/store/{digest}?X-Amz-Expires=60", proof))
+                sent = {name.lower(): value for name, value in put[2].items()}
+                self.assertEqual({name: sent[name] for name in sent if name not in TRANSPORT_HEADERS}, planned)
+                self.assertNotIn("authorization", sent)
+                self.assertNotIn(TOKEN, repr(put[1:3]))
+                self.assertEqual(done[:2], ("POST", f"/bot/media/{digest}/complete"))
+                self.assertEqual(json.loads(done[3]), {"request_key": request_key})
+                self.assertEqual(
+                    (done[2]["Content-Type"], done[2]["Authorization"]), ("application/json", f"Bearer {TOKEN}")
+                )
+        self.assertEqual(self.uplink.outcomes, {"proof_uploaded": 2})
+
+    def test_a_page_the_server_must_make_safe_is_posted_to_the_server_itself(self) -> None:
+        self.assertEqual(self.fetch(PAGE), "proof_uploaded")
+        asked, posted = self.media_requests()
+        self.assertEqual(asked[:2], ("POST", "/bot/media/plan"))
+        self.assertEqual(
+            json.loads(asked[3]),
+            {"mime": "text/html", "request_key": "rk-proof", "sha256": sha256_hex(PAGE), "size": len(PAGE)},
+        )
+        self.assertEqual((posted[0], posted[1], posted[3]), ("POST", "/bot/media?request_key=rk-proof", PAGE))
+        self.assertEqual(posted[2]["Authorization"], f"Bearer {TOKEN}")
+
+    def test_a_store_that_refuses_or_drops_the_proof_is_a_refusal_and_nothing_is_reported_stored(self) -> None:
+        self.presign(WEBM, "video/webm")
+        for status in (403, 400, 500, 302):
+            with self.subTest(status=status):
+                self.http.replies[("PUT", f"/store/{sha256_hex(WEBM)}")] = (status, b"")
+                self.assertEqual(self.fetch(WEBM), "server_refused")
+        gone = LoopbackHttp()
+        gone.close()
+        self.presign(WEBM, "video/webm", gone.url)
+        self.assertEqual(self.fetch(WEBM), "server_refused")
+        self.assertEqual([path for path in self.http.paths("POST") if path.endswith("/complete")], [])
+        self.assertEqual(self.uplink.outcomes, {"server_refused": 5})
+        del self.http.replies[("PUT", f"/store/{sha256_hex(WEBM)}")]
+        self.presign(WEBM, "video/webm")
+        self.assertEqual(self.fetch(WEBM), "proof_uploaded")
+
+    def test_a_plan_that_is_not_a_usable_upload_is_a_refusal_and_no_byte_leaves(self) -> None:
+        planned = self.presign(WEBM, "video/webm")
+        good = {"expiresIn": 60, "headers": planned, "mode": "presigned", "url": f"{self.http.url}/store/x"}
+        plans: dict[str, object] = {
+            "no mode": {},
+            "an unknown mode": {**good, "mode": "tape"},
+            "plain HTTP to another machine": {**good, "url": "http://example.test/store/x"},
+            "a header that is not text": {**good, "headers": {**planned, "x-extra": 7}},
+            "another size": {**good, "headers": {**planned, "content-length": "1"}},
+        }
+        for name, plan in plans.items():
+            with self.subTest(plan=name):
+                self.http.replies[("POST", "/bot/media/plan")] = (200, canonical_json(plan).encode("utf-8"))
+                self.assertEqual(self.fetch(WEBM), "server_refused")
+        self.assertEqual({request[1] for request in self.media_requests()}, {"/bot/media/plan"})
 
 
 class FleetIsolationTest(UplinkCase):
@@ -2193,10 +2311,20 @@ class HttpWireTest(HttpCase):
         receipt = {"answer_state": "applied", "detail": {}, "request_key": "rk-1"}
         self.client.post_answer_receipt(receipt)
         payload = bytes(range(256)) * 300
-        self.client.post_media("rk 2", len(payload), iter([payload[:65536], payload[65536:]]))
-        self.assertEqual(self.http.paths("POST"), ["/bot/fleet/answer-receipt", "/bot/media?request_key=rk+2"])
+        media = MediaFacts(sha256_hex(payload), len(payload), "application/octet-stream")
+        self.client.post_media("rk 2", media, iter([payload[:65536], payload[65536:]]))
+        self.assertEqual(
+            self.http.paths("POST"),
+            ["/bot/fleet/answer-receipt", "/bot/media/plan", "/bot/media?request_key=rk+2"],
+        )
         [(headers, body)] = self.http.posted("/bot/fleet/answer-receipt")
         self.assertEqual((json.loads(body), headers["Content-Type"]), (receipt, "application/json"))
+        [(headers, body)] = self.http.posted("/bot/media/plan")
+        self.assertEqual(
+            json.loads(body),
+            {"mime": media.mime, "request_key": "rk 2", "sha256": media.sha256, "size": media.size},
+        )
+        self.assertEqual((headers["Content-Type"], headers["Authorization"]), ("application/json", f"Bearer {TOKEN}"))
         [(headers, body)] = self.http.posted("/bot/media?request_key=rk+2")
         self.assertEqual(body, payload)
         self.assertEqual(
@@ -2209,7 +2337,8 @@ class HttpWireTest(HttpCase):
         posts: dict[str, Callable[[], object]] = {
             "/bot/fleet/snapshot": lambda: self.client.post_snapshot("nonce-0001", document),
             "/bot/fleet/answer-receipt": lambda: self.client.post_answer_receipt({"request_key": "rk-1"}),
-            "/bot/media": lambda: self.client.post_media("rk-1", 2, iter([b"ok"])),
+            "/bot/media/plan": lambda: self.client.post_media("rk-1", SMALL, iter([b"ok"])),
+            "/bot/media": lambda: self.client.post_media("rk-1", SMALL, iter([b"ok"])),
         }
         for route, post in posts.items():
             for status in REFUSING_STATUSES:
@@ -2217,6 +2346,9 @@ class HttpWireTest(HttpCase):
                     self.http.replies[("POST", route)] = (status, b'{"error":"no"}')
                     with self.assertRaisesRegex(ServerRefusedError, f"HTTP {status}"):
                         post()
+            if route == "/bot/media/plan":
+                del self.http.replies[("POST", route)]
+                continue
             self.http.replies[("POST", route)] = (204, b"")
             if route != "/bot/fleet/snapshot":
                 post()
@@ -2245,7 +2377,7 @@ class HttpWireTest(HttpCase):
             "commands": self.client.open_commands,
             "snapshot": lambda: self.client.post_snapshot("nonce-0001", fleet_document(LEDGER_A)),
             "receipt": lambda: self.client.post_answer_receipt({"request_key": "rk-1"}),
-            "media": lambda: self.client.post_media("rk-1", 2, iter([b"ok"])),
+            "media": lambda: self.client.post_media("rk-1", SMALL, iter([b"ok"])),
         }
         for label, call in calls.items():
             with self.subTest(call=label), self.assertRaises(LinkDownError):

@@ -34,6 +34,8 @@ from qd_cli.httpwire import (
     selector_of,
 )
 from qd_cli.media import CHUNK_BYTES, MAX_BYTES, is_sha256
+from qd_cli.media_upload import MediaFacts, MediaUploadError, upload_media
+from qd_cli.mime import SNIFF_BYTES, sniff_mime
 from qd_cli.seat_dir import FILE_MODE, TMP_PREFIX, fsync_dir, write_all
 
 FLEET_FORMAT = "fleet/1"
@@ -216,7 +218,7 @@ class UplinkServer(Protocol):
 
     def post_answer_receipt(self, receipt: Mapping[str, object]) -> None: ...
 
-    def post_media(self, request_key: str, size: int, chunks: Iterable[bytes]) -> None: ...
+    def post_media(self, request_key: str, media: MediaFacts, chunks: Iterable[bytes]) -> None: ...
 
 
 def new_nonce() -> str:
@@ -832,7 +834,10 @@ class Uplink:
         size = manifest_bytes(fleet.root, command, ask_id, proof_sha256)
         descriptor = open_proof(proof_sources(fleet.root, ask_id, proof_sha256), proof_sha256, size)
         try:
-            self.server.post_media(command.request_key, size, descriptor_chunks(descriptor))
+            head = os.read(descriptor, SNIFF_BYTES)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            media = MediaFacts(proof_sha256, size, sniff_mime(head))
+            self.server.post_media(command.request_key, media, descriptor_chunks(descriptor))
         finally:
             os.close(descriptor)
         return OUTCOME_UPLOADED
@@ -1095,7 +1100,8 @@ class HttpUplinkServer:
     def post_answer_receipt(self, receipt: Mapping[str, object]) -> None:
         self._post_json("/bot/fleet/answer-receipt", receipt)
 
-    def post_media(self, request_key: str, size: int, chunks: Iterable[bytes]) -> None:
-        query = urllib.parse.urlencode({"request_key": request_key})
-        headers = {"Content-Length": str(size), "Content-Type": "application/octet-stream"}
-        self._post(f"/bot/media?{query}", headers, chunks)
+    def post_media(self, request_key: str, media: MediaFacts, chunks: Iterable[bytes]) -> None:
+        try:
+            upload_media(self._post, self.call, media, chunks, {"request_key": request_key})
+        except MediaUploadError as error:
+            raise ServerRefusedError(str(error)) from error

@@ -21,7 +21,9 @@ from qd_cli.home import (
     StoredMedia,
 )
 from qd_cli.httpwire import LINK_ERRORS, HttpBody, HttpCall, Secret, check_origin, http_call, origin_of, read_secret
-from qd_cli.media import blob_size, read_chunks
+from qd_cli.media import read_chunks
+from qd_cli.media_upload import MediaFacts, MediaUploadError, upload_media
+from qd_cli.mime import SNIFF_BYTES, sniff_mime
 from qd_cli.seat_dir import DIR_MODE, FILE_MODE, SeatDir, fsync_dir
 from qd_cli.seat_socket import SeatSocketHome
 from qd_cli.sockline import reject_constant
@@ -51,7 +53,6 @@ CHAT_PROPERTIES = ["id", "messageId", "from", "sender", "subject", "receivedAt",
 CHAT_EXTRAS = ("attachments", "forwardedFrom", "quote")
 OLDEST_FIRST = [{"isAscending": True, "property": "receivedAt"}]
 RECEIPT_ROUTE = "/bot/chat/receipt"
-MEDIA_ROUTE = "/bot/media"
 REFUSED_STATUSES = frozenset({400, 422})
 DEFERRED_STATUSES = frozenset({404, 409, 413})
 REFUSED_DRAFTS = frozenset({"invalidEmail", "invalidProperties"})
@@ -138,6 +139,21 @@ def received_unix(value: object) -> int | None:
         return None
 
 
+def file_facts(path: pathlib.Path, name: str) -> MediaFacts:
+    digest = hashlib.sha256()
+    head = b""
+    size = 0
+    try:
+        for chunk in read_chunks(path):
+            if not size:
+                head = chunk[:SNIFF_BYTES]
+            digest.update(chunk)
+            size += len(chunk)
+    except OSError as error:
+        raise HomeRefusedError(f"the attachment bytes are missing ({type(error).__name__})") from error
+    return MediaFacts(digest.hexdigest(), size, sniff_mime(head, name))
+
+
 class BotRoutes:
     def __init__(self, base_url: str, token: Secret, call: HttpCall = http_call) -> None:
         check_origin(base_url)
@@ -158,9 +174,13 @@ class BotRoutes:
         body = canonical_json(dict(item)).encode("utf-8")
         self._post(RECEIPT_ROUTE, {"Content-Type": "application/json"}, body)
 
-    def put_media(self, path: pathlib.Path) -> StoredMedia:
-        headers = {"Content-Length": str(blob_size(path)), "Content-Type": "application/octet-stream"}
-        answer = parsed_object(self._post(MEDIA_ROUTE, headers, read_chunks(path)), "the media store")
+    def put_media(self, path: pathlib.Path, name: str | None = None) -> StoredMedia:
+        media = file_facts(path, path.name if name is None else name)
+        try:
+            stored = upload_media(self._post, self.call, media, read_chunks(path), {})
+        except MediaUploadError as error:
+            raise HomeStoreError(str(error)) from error
+        answer = parsed_object(stored, "the media store")
         sha256, mime, size = answer.get("sha256"), answer.get("mime"), answer.get("size")
         if not isinstance(sha256, str) or not isinstance(mime, str) or type(size) is not int:
             raise HomeStoreError("the media store's answer is malformed")
@@ -447,8 +467,8 @@ class HostedHome:
         else:
             raise HomeRefusedError(f"the hosted home store takes no {kind}")
 
-    def put_media(self, _name: str, path: pathlib.Path) -> StoredMedia:
-        return self.bot.put_media(path)
+    def put_media(self, name: str, path: pathlib.Path) -> StoredMedia:
+        return self.bot.put_media(path, name)
 
 
 def required(env: Mapping[str, str], name: str, needed_by: str) -> str:

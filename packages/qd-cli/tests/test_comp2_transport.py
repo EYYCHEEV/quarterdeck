@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import contextlib
 import copy
@@ -76,6 +77,9 @@ SLACK_S = 2.0
 TURN_WAIT_S = 0.3
 SLOW_ANSWER = b'{"ok":true,"padding":"' + b"x" * 60 + b'"}\n'
 STORED_PNG = sha256_hex(cleaned(PNG))
+WEBM = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm" + bytes(range(256)) * 300
+STORE_PATH = f"/store/qd-media/r/{'0' * 32}"
+TRANSPORT_HEADERS = frozenset({"accept-encoding", "host"})
 REFUSED_CODES = ("bad_request", "quote", "attachment", "picture_refused", "key_conflict")
 DEFERRED_CODES = ("not_addressed", "short_body", "too_large")
 DOWN_CODES = ("unknown_seat", "unknown_op", "forbidden", "internal", "")
@@ -693,16 +697,146 @@ class BotRoutesTest(WireCase):
         self.assertEqual(json.loads(body), self.receipt)
         self.assertEqual(set(json.loads(body)), RECEIPT_KEYS)
 
-    def test_media_is_posted_raw_with_no_query_and_the_stored_answer_is_returned(self) -> None:
+    def test_media_is_planned_then_posted_raw_with_no_query_and_the_stored_answer_is_returned(self) -> None:
         answer = {"mime": "image/png", "realm": "seat:bot-a", "sha256": STORED_PNG, "size": len(cleaned(PNG))}
         self.http.replies[("POST", "/bot/media")] = (200, json.dumps(answer).encode("utf-8"))
         stored = self.bot.put_media(self.picture)
-        [(method, target, headers, body)] = self.http.requests
+        [(_, planned, plan_headers, plan), (method, target, headers, body)] = self.http.requests
+        self.assertEqual(planned, "/bot/media/plan")
+        self.assertEqual(json.loads(plan), {"mime": "image/png", "sha256": sha256_hex(PNG), "size": len(PNG)})
+        self.assertEqual(
+            (plan_headers["content-type"], plan_headers["authorization"]), ("application/json", f"Bearer {BOT_TOKEN}")
+        )
         self.assertEqual((method, target, body), ("POST", "/bot/media", PNG))
         self.assertEqual(headers["content-length"], str(len(PNG)))
         self.assertNotIn("transfer-encoding", headers)
         self.assertEqual(headers["authorization"], f"Bearer {BOT_TOKEN}")
         self.assertEqual(stored, StoredMedia(sha256=STORED_PNG, mime="image/png", size_bytes=len(cleaned(PNG))))
+        self.assertEqual(self.http.targets("PUT"), [])
+
+    def plan(self, data: bytes, mime: str, store: str | None = None) -> Json:
+        sha256 = sha256_hex(data)
+        stored = {"mime": mime, "realm": "seat:bot-a", "sha256": sha256, "size": len(data)}
+        self.http.replies[("POST", f"/bot/media/{sha256}/complete")] = (200, json.dumps(stored).encode("utf-8"))
+        headers = {
+            "content-length": str(len(data)),
+            "content-type": mime,
+            "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(sha256)).decode("ascii"),
+        }
+        url = f"{store or self.http.url}{STORE_PATH}/{sha256}?X-Amz-Expires=60"
+        return {"expiresIn": 60, "headers": headers, "mode": "presigned", "url": url}
+
+    def offer(self, plan: object) -> None:
+        payload = plan if isinstance(plan, bytes) else json.dumps(plan).encode("utf-8")
+        self.http.replies[("POST", "/bot/media/plan")] = (200, payload)
+
+    def test_a_planned_video_goes_straight_to_the_store_without_the_seats_token(self) -> None:
+        sha256 = sha256_hex(WEBM)
+        plan = self.plan(WEBM, "video/webm")
+        self.offer(plan)
+        stored = self.bot.put_media(self.file("clip.webm", WEBM))
+        self.assertEqual(stored, StoredMedia(sha256=sha256, mime="video/webm", size_bytes=len(WEBM)))
+        asked, put, done = self.http.requests
+        self.assertEqual(asked[:2], ("POST", "/bot/media/plan"))
+        self.assertEqual(json.loads(asked[3]), {"mime": "video/webm", "sha256": sha256, "size": len(WEBM)})
+        self.assertEqual(asked[2]["authorization"], f"Bearer {BOT_TOKEN}")
+        self.assertEqual((put[0], put[1], put[3]), ("PUT", f"{STORE_PATH}/{sha256}?X-Amz-Expires=60", WEBM))
+        self.assertEqual(
+            {name: value for name, value in put[2].items() if name not in TRANSPORT_HEADERS}, plan["headers"]
+        )
+        self.assertNotIn("authorization", put[2])
+        self.assertNotIn(BOT_TOKEN, repr(put[1:3]))
+        self.assertEqual((done[0], done[1], done[3]), ("POST", f"/bot/media/{sha256}/complete", b"{}"))
+        self.assertEqual(
+            (done[2]["content-type"], done[2]["authorization"]), ("application/json", f"Bearer {BOT_TOKEN}")
+        )
+
+    def test_a_plan_that_names_no_length_still_sends_a_sized_body(self) -> None:
+        plan = self.plan(WEBM, "video/webm")
+        del plan["headers"]["content-length"]
+        self.offer(plan)
+        self.bot.put_media(self.file("clip.webm", WEBM))
+        [(_, _, headers, body)] = [request for request in self.http.requests if request[0] == "PUT"]
+        self.assertEqual((headers["content-length"], body), (str(len(WEBM)), WEBM))
+        self.assertNotIn("transfer-encoding", headers)
+
+    def test_the_name_settles_a_type_the_first_bytes_leave_open(self) -> None:
+        page = b"Proof of the fix\n<p>It passes.</p>\n"
+        held = self.file("held.blob", page)
+        answer = {"mime": "text/plain", "realm": "seat:bot-a", "sha256": sha256_hex(page), "size": len(page)}
+        self.http.replies[("POST", "/bot/media")] = (200, json.dumps(answer).encode("utf-8"))
+        for name in ("notes.html", "notes.txt", None):
+            self.bot.put_media(held, name)
+        plans = [json.loads(body)["mime"] for _, target, _, body in self.http.requests if target == "/bot/media/plan"]
+        self.assertEqual(plans, ["text/html", "text/plain", "text/plain"])
+
+    def test_a_store_that_refuses_or_drops_the_bytes_is_down_and_nothing_is_reported_stored(self) -> None:
+        clip = self.file("clip.webm", WEBM)
+        sha256 = sha256_hex(WEBM)
+        self.offer(self.plan(WEBM, "video/webm"))
+        for status in (403, 400, 404, 409, 413, 500, 302):
+            with self.subTest(status=status):
+                self.http.replies[("PUT", f"{STORE_PATH}/{sha256}")] = (status, b"")
+                with self.assertRaises(HomeStoreError) as failure:
+                    self.bot.put_media(clip)
+                self.assertIs(type(failure.exception), HomeStoreError)
+                self.assertIn(f"HTTP {status}", str(failure.exception))
+        gone = LoopbackHttp()
+        gone.close()
+        self.offer(self.plan(WEBM, "video/webm", gone.url))
+        with self.assertRaises(HomeStoreError) as failure:
+            self.bot.put_media(clip)
+        self.assertIs(type(failure.exception), HomeStoreError)
+        self.assertNotIn("X-Amz", str(failure.exception))
+        self.assertEqual(set(self.http.targets()), {"/bot/media/plan"})
+
+    def test_a_plan_that_is_not_a_usable_upload_is_the_store_being_down_and_no_byte_leaves(self) -> None:
+        clip = self.file("clip.webm", WEBM)
+        good = self.plan(WEBM, "video/webm")
+        path = good["url"].removeprefix(self.http.url)
+        plans: dict[str, object] = {
+            "not JSON": b"not json",
+            "NaN": b'{"mode":NaN}',
+            "a list": [],
+            "no mode": {},
+            "an unknown mode": {**good, "mode": "tape"},
+            "no address": {**good, "url": None},
+            "plain HTTP to another machine": {**good, "url": f"http://example.test{path}"},
+            "an address with a user": {**good, "url": f"https://user@example.test{path}"},
+            "headers in a list": {**good, "headers": []},
+            "a header that is not text": {**good, "headers": {**good["headers"], "x-extra": 7}},
+            "a header that starts another": {**good, "headers": {**good["headers"], "x-extra": "a\r\nX-More: b"}},
+            "a header with no name": {**good, "headers": {**good["headers"], "": "a"}},
+            "another size": {**good, "headers": {**good["headers"], "Content-Length": "1"}},
+        }
+        for name, plan in plans.items():
+            with self.subTest(plan=name):
+                self.offer(plan)
+                with self.assertRaises(HomeStoreError) as failure:
+                    self.bot.put_media(clip)
+                self.assertIs(type(failure.exception), HomeStoreError)
+        self.assertEqual(set(self.http.targets()), {"/bot/media/plan"})
+        self.assertEqual(self.http.targets("PUT"), [])
+
+    def test_a_refused_plan_or_completion_sorts_like_any_other_answer(self) -> None:
+        clip = self.file("clip.webm", WEBM)
+        plan = self.plan(WEBM, "video/webm")
+        table = (
+            *((status, HomeRefusedError) for status in REFUSED_STATUSES),
+            *((status, HomeDeferredError) for status in DEFERRED_STATUSES),
+            *((status, HomeStoreError) for status in DOWN_STATUSES),
+        )
+        for route in ("/bot/media/plan", f"/bot/media/{sha256_hex(WEBM)}/complete"):
+            for status, expected in table:
+                with self.subTest(route=route, status=status):
+                    self.offer(plan)
+                    kept = self.http.replies[("POST", route)]
+                    self.http.replies[("POST", route)] = (status, b"{}")
+                    with self.assertRaises(HomeStoreError) as failure:
+                        self.bot.put_media(clip)
+                    self.assertIs(type(failure.exception), expected)
+                    self.http.replies[("POST", route)] = kept
+        self.assertEqual(len(self.http.targets("PUT")), len(table))
 
     def test_a_media_answer_that_names_no_stored_file_is_the_store_being_down(self) -> None:
         for payload in (b"not json", b"[]", b'{"sha256":7,"mime":"image/png","size":64}', b'{"size":NaN}', b"{}"):
@@ -733,7 +867,7 @@ class BotRoutesTest(WireCase):
                 self.assertEqual(found, (expected, expected, expected))
         self.http.replies = {("POST", "/bot/chat/receipt"): (201, b"{}")}
         self.bot.receipt(self.receipt)
-        self.assertEqual(len(self.http.requests), 2 * len(table) + 1)
+        self.assertEqual(len(self.http.requests), 3 * len(table) + 1)
 
     def test_an_unreachable_home_store_is_down_not_refused(self) -> None:
         gone = LoopbackHttp()
@@ -1625,7 +1759,8 @@ class CliHostedTest(CliCase):
         self.jmap.add("in-1", "inbox", "qd.mail-1@example.test")
         acked = self.ok("ack", "qd.mail-1@example.test")
         self.assertEqual((list(acked), self.jmap.emails["in-1"]["keywords"]), (["ack_id"], {"qd-handled": True}))
-        self.assertEqual(self.bot_targets(), ["/bot/chat/receipt", "/bot/media"])
+        self.assertEqual(self.bot_targets(), ["/bot/chat/receipt", "/bot/media/plan", "/bot/media"])
+        self.assertEqual(self.hosted.plans, [{"mime": "image/png", "sha256": sha256_hex(PNG), "size": len(PNG)}])
         self.assertEqual((self.queued_ids(), self.refused_ids(), self.outbox_ids()), ([], [], []))
         self.assertEqual((self.journaled(ANSWER), self.ok("owed")), ([["m1", "c1"]], {"owed": []}))
 
