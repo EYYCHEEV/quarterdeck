@@ -174,11 +174,23 @@ const stepUpOf = (response: Response): string | null => {
 const outcomeOf = (reply: Reply): AnswerOutcome =>
   reply.stepUp === null ? answerFromWire(reply.status, reply.value) : { outcome: "step_up_required", href: reply.stepUp };
 
+export const createWriteQueue = (): (<T>(task: () => Promise<T>) => Promise<T>) => {
+  let tail: Promise<void> = Promise.resolve();
+  return (task) => {
+    const reply = tail.then(task);
+    tail = reply.then(
+      () => undefined,
+      () => undefined,
+    );
+    return reply;
+  };
+};
+
 export const createHttpClient = (deps: HttpDeps): QdClient => {
   let csrf: string | null = null;
   let csrfSpent = false;
   let bootstrap = deps.bootstrap;
-  let writes: Promise<unknown> = Promise.resolve();
+  const enqueue = createWriteQueue();
 
   const adopt = (value: unknown): boolean => {
     const issued = csrfFromWire(value);
@@ -233,11 +245,8 @@ export const createHttpClient = (deps: HttpDeps): QdClient => {
     return csrf === used ? first : attempt(method, path, body, keepalive);
   };
 
-  const write = (method: "POST" | "PUT", path: string, body: Body, keepalive = false): Promise<Reply> => {
-    const reply = writes.then(() => exchange(method, path, body, keepalive));
-    writes = reply.catch(() => undefined);
-    return reply;
-  };
+  const write = (method: "POST" | "PUT", path: string, body: Body, keepalive = false): Promise<Reply> =>
+    enqueue(() => exchange(method, path, body, keepalive));
 
   const sent = (reply: Reply, seatId: string): Message => {
     const page = reply.ok ? threadFromWire({ messages: [reply.value] }, seatId) : null;

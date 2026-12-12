@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   createHttpClient,
   createSseParser,
+  createWriteQueue,
   encodeColonPathId,
   fleetRealm,
   type HttpDeps,
@@ -131,6 +132,35 @@ describe("the origin", () => {
     const local = ["http://127.0.0.1:8787/", "http://localhost:5810/settings/machines", "http://[::1]:8787/"];
     expect(hosted.map((href) => isHostedOrigin(new URL(href)))).toEqual([true, true, true, true]);
     expect(local.map((href) => isHostedOrigin(new URL(href)))).toEqual([false, false, false]);
+  });
+});
+
+describe("the write queue", () => {
+  it("runs writes one at a time and keeps nothing of a reply, fulfilled or refused, for the next write", async () => {
+    const enqueue = createWriteQueue();
+    const minted = { outcome: "minted", credentialId: "fedcba9876543210", token: "example-bearer" };
+    const order: Array<string> = [];
+    const kept: Array<ReadonlyArray<unknown>> = [];
+    const first = enqueue(async () => {
+      await Promise.resolve();
+      order.push("first");
+      return minted;
+    });
+    const second = enqueue((...held: ReadonlyArray<unknown>) => {
+      kept.push(held);
+      order.push("second");
+      return Promise.reject(new Error("refused"));
+    });
+    const third = enqueue((...held: ReadonlyArray<unknown>) => {
+      kept.push(held);
+      order.push("third");
+      return Promise.resolve("done");
+    });
+    expect(await first).toBe(minted);
+    await expect(second).rejects.toThrow("refused");
+    expect(await third).toBe("done");
+    expect(order).toEqual(["first", "second", "third"]);
+    expect(kept).toEqual([[undefined], [undefined]]);
   });
 });
 
